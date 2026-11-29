@@ -855,6 +855,9 @@ struct ShaderStore::Impl {
     }
 
     void SaveLoop() {
+#if defined(_WIN32)
+        SetThreadDescription(GetCurrentThread(), L"OMS shader store saver");
+#endif
         std::unique_lock lock(saverMutex);
         while (!saverWake.wait_for(lock, options.saveInterval, [this] { return stopping; })) {
             lock.unlock();

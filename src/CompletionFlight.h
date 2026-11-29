@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ORGModuleServices/ServiceExecutor.h>
+#include <OpenRenderGraph/ThreadIdentity.h>
 
 #include <exception>
 #include <functional>
@@ -86,7 +87,10 @@ private:
 inline bool LaunchServiceTask(const ServiceSubmit& submit, ServiceTask task) {
     try {
         if (!submit) {
-            std::thread(std::move(task)).detach();
+            std::thread([task = std::move(task)]() mutable {
+                org::NameCurrentThread(L"OMS service task");
+                task();
+            }).detach();
             return true;
         }
         return submit(std::move(task));
