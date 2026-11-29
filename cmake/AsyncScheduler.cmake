@@ -20,7 +20,9 @@ add_library(ORGAsyncScheduler STATIC
 add_library(ORGModuleServices::AsyncScheduler ALIAS ORGAsyncScheduler)
 set_target_properties(ORGAsyncScheduler PROPERTIES EXPORT_NAME AsyncScheduler POSITION_INDEPENDENT_CODE ON)
 target_compile_features(ORGAsyncScheduler PUBLIC cxx_std_20)
-target_compile_definitions(ORGAsyncScheduler PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+# The fast leave policy (task_arena::leave_policy) is a oneTBB preview: the library must be built with the same macro
+# (CS's overlay port cmake/ports/tbb does).
+target_compile_definitions(ORGAsyncScheduler PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN __TBB_PREVIEW_PARALLEL_PHASE=1)
 target_link_libraries(ORGAsyncScheduler PUBLIC ORGModuleServices::AsyncPrimitives Threads::Threads PRIVATE TBB::tbb)
 # A Tracy zone on each enqueue from outside the arenas, when the host has Tracy (cpu-scheduling.md, Q-4).
 if(TARGET BasicTelemetry::Tracy)

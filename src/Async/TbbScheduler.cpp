@@ -204,11 +204,15 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
         admission.limit.store(backgroundNarrow, std::memory_order_relaxed);
         // oneTBB counts the thread that would call into it as one of the threads it allows.
         control = std::make_unique<tbb::global_control>(tbb::global_control::max_allowed_parallelism, workers + 1);
+        // Workers leave an arena as soon as it runs out of work. oneTBB's default keeps each one yielding for a millisecond
+        // first, and every enqueue into an idle arena calls in all the workers: with thousands of small jobs a second the
+        // workers spent about half a core each yielding (the census, 2026-11-29).
+        constexpr auto leave = tbb::task_arena::leave_policy::fast;
         frame = std::make_unique<tbb::task_arena>(static_cast<int>(workers + kFrameArenaMasters), kFrameArenaMasters,
-            tbb::task_arena::priority::high);
-        normal = std::make_unique<tbb::task_arena>(static_cast<int>(workers), 0, tbb::task_arena::priority::normal);
+            tbb::task_arena::priority::high, leave);
+        normal = std::make_unique<tbb::task_arena>(static_cast<int>(workers), 0, tbb::task_arena::priority::normal, leave);
         // Every worker may enter, so the limit can widen; Admission holds the narrow limit.
-        background = std::make_unique<tbb::task_arena>(static_cast<int>(workers), 0, tbb::task_arena::priority::low);
+        background = std::make_unique<tbb::task_arena>(static_cast<int>(workers), 0, tbb::task_arena::priority::low, leave);
         frame->initialize();
         normal->initialize();
         background->initialize();
