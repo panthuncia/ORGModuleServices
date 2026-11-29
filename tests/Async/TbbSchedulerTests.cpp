@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cassert>
 #include <cstdint>
+#include <cstdio>
 #include <future>
 #include <mutex>
 #include <set>
@@ -46,6 +47,13 @@ namespace
             std::this_thread::yield();
         }
         return a_done();
+    }
+
+    // Runs a test, naming it first, so a failing assertion's output says which one.
+    void Run(const char* a_name, void (*a_test)())
+    {
+        std::fprintf(stderr, "%s\n", a_name);
+        a_test();
     }
 
     Scheduler::Desc Workers(unsigned a_workers)
@@ -558,7 +566,8 @@ void TestWaitingPoolPlan()
     assert(apart.lanes == Scheduler::kDefaultStreamingWorkers && !apart.shared && apart.taskClass.domain == Scheduler::Streaming.domain);
 }
 
-// Dispatches from a thread outside every arena are counted by how long they took.
+// oneTBB enqueues from a thread outside every arena are counted by how long they took. A dispatch enqueues only when it
+// starts a runner, so there are at most as many as dispatches.
 void TestExternalEnqueues()
 {
     Scheduler scheduler(Workers(2));
@@ -570,7 +579,98 @@ void TestExternalEnqueues()
     std::uint64_t counted = 0;
     for (const auto bucket : stats.externalEnqueues)
         counted += bucket;
-    assert(counted == 100 && stats.maxExternalEnqueueNanoseconds > 0);
+    assert(counted >= 1 && counted <= 100 && counted == stats.runnerStarts[Scheduler::Preparation.domain] && stats.maxExternalEnqueueNanoseconds > 0);
+    assert(stats.runs[Scheduler::Preparation.domain] == 100);
+}
+
+// A class's jobs start in dispatch order, so a job that waits for the one dispatched before it never waits for one that has
+// not started, even with one worker (oneTBB's own queue reorders).
+void TestDispatchOrder()
+{
+    for (const unsigned workers : { 1u, 4u }) {
+        Scheduler scheduler(Workers(workers));
+        const auto scope = scheduler.CreateScope("order");
+        std::atomic<unsigned> done{ 0 };
+        std::atomic_bool inOrder{ true };
+        constexpr unsigned kJobs = 400;
+        for (unsigned i = 0; i != kJobs; ++i)
+            assert(scheduler.DispatchFrameCritical(scope, "chained", [&, i](const auto&) {
+                for (auto seen = done.load(); seen < i; seen = done.load())
+                    done.wait(seen);
+                if (done.load() != i)
+                    inOrder = false;
+                done.store(i + 1);
+                done.notify_all();
+            }));
+        scope->Wait();
+        assert(inOrder.load() && done.load() == kJobs);
+        const auto stats = scheduler.GetStatistics();
+        // Each runner a dispatch started took at least one job.
+        assert(stats.runnerStarts[Scheduler::kFrameCriticalRow] >= 1 && stats.runnerStarts[Scheduler::kFrameCriticalRow] <= kJobs);
+    }
+}
+
+// Host threads take Preparation jobs that no worker is free for, keeping one free for host jobs; a Background job that waits
+// for a Preparation job does not starve it with every worker held.
+void TestHostsTakePreparation()
+{
+    auto desc = Workers(2);
+    desc.hostThreads = 2;
+    Scheduler scheduler(desc);
+    const auto scope = scheduler.CreateScope("shared");
+    std::promise<void> release;
+    const auto gate = release.get_future().share();
+    std::atomic<unsigned> holding{ 0 };
+    // Both workers held, by Background jobs: host threads never take those.
+    scheduler.SetBackgroundWide(true);
+    for (unsigned i = 0; i != 2; ++i)
+        assert(scheduler.Dispatch(scope, Scheduler::Background, org::async::TaskDispatch::Cpu, "hold worker", [&](const auto&) {
+            holding.fetch_add(1);
+            gate.wait();
+        }));
+    assert(Eventually([&] { return holding.load() == 2; }));
+    std::promise<bool> onHost;
+    auto onHostResult = onHost.get_future();
+    std::promise<void> releaseHost;
+    const auto hostGate = releaseHost.get_future().share();
+    assert(scheduler.SubmitCpu(scope, 0, 1, "on a host", [&](const auto&) {
+        const auto cls = Scheduler::CurrentClass();
+        onHost.set_value(Scheduler::OnHostThread() && cls && cls->domain == Scheduler::Preparation.domain && !Scheduler::CurrentArenaSlot());
+        hostGate.wait();
+    }));
+    assert(Ready(onHostResult));
+    // The other host thread stays free for host jobs: another Preparation job waits, a host job runs at once.
+    std::atomic_bool waitedRan{ false };
+    assert(scheduler.SubmitCpu(scope, 0, 1, "waits", [&](const auto&) { waitedRan = true; }));
+    std::promise<void> hostJob;
+    auto hostJobDone = hostJob.get_future();
+    assert(scheduler.DispatchHostJob(scope, "host job", [&](const auto&) { hostJob.set_value(); }));
+    Ready(hostJobDone);
+    std::this_thread::sleep_for(20ms);
+    assert(!waitedRan.load());
+    releaseHost.set_value();
+    release.set_value();
+    scope->Wait();
+    assert(waitedRan.load());
+    const auto stats = scheduler.GetStatistics();
+    assert(stats.hostPreparationJobs >= 1);
+
+    // One worker, held by a Background job that waits for a Preparation job it dispatched: a host thread runs that one.
+    auto one = Workers(1);
+    one.hostThreads = 2;
+    Scheduler starved(one);
+    const auto starvedScope = starved.CreateScope("starved");
+    std::promise<void> finished;
+    auto finishedResult = finished.get_future();
+    assert(starved.Dispatch(starvedScope, Scheduler::Background, org::async::TaskDispatch::Cpu, "compile", [&](const auto&) {
+        std::promise<void> stage;
+        auto staged = stage.get_future();
+        assert(starved.SubmitCpu(starvedScope, 0, 1, "stage", [&](const auto&) { stage.set_value(); }));
+        Ready(staged);
+        finished.set_value();
+    }));
+    Ready(finishedResult);
+    starvedScope->Wait();
 }
 
 // A lane for the process's life, on a scheduler that is never destroyed either. Last: it keeps its worker limit.
@@ -590,18 +690,20 @@ void TestProcessLane()
 
 int main()
 {
-    TestClassesAndScopes();
-    TestStrandsAndFailures();
-    TestShutdown();
-    TestParallelFor();
-    TestParallelForIsolation();
-    TestFrameArenaFirst();
-    TestBackground();
-    TestCounts();
-    TestHostJobs();
-    TestLanes();
-    TestJobLane();
-    TestWaitingPoolPlan();
-    TestExternalEnqueues();
-    TestProcessLane();
+    Run("TestClassesAndScopes", TestClassesAndScopes);
+    Run("TestStrandsAndFailures", TestStrandsAndFailures);
+    Run("TestShutdown", TestShutdown);
+    Run("TestParallelFor", TestParallelFor);
+    Run("TestParallelForIsolation", TestParallelForIsolation);
+    Run("TestFrameArenaFirst", TestFrameArenaFirst);
+    Run("TestBackground", TestBackground);
+    Run("TestCounts", TestCounts);
+    Run("TestHostJobs", TestHostJobs);
+    Run("TestLanes", TestLanes);
+    Run("TestJobLane", TestJobLane);
+    Run("TestWaitingPoolPlan", TestWaitingPoolPlan);
+    Run("TestExternalEnqueues", TestExternalEnqueues);
+    Run("TestDispatchOrder", TestDispatchOrder);
+    Run("TestHostsTakePreparation", TestHostsTakePreparation);
+    Run("TestProcessLane", TestProcessLane);
 }

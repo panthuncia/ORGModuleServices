@@ -15,24 +15,29 @@
 
 namespace org::async {
 
-// A GraphScheduler on oneTBB. One fixed set of workers serves the arenas by priority:
+// A GraphScheduler on oneTBB. One fixed set of workers serves the job classes by priority:
 // - frame (high): frame-critical jobs (FrameJobs() at once), and the serial strands (Coordinator, Scene), each in an arena
 //   of one slot;
 // - normal: Preparation jobs (Workers(Preparation) at once);
 // - background (low): long jobs that cannot be split (Background), BackgroundLimit() at once;
 // - ParallelFor: arenas of 1, 3, 7, ... workers and all of them, at frame or normal priority; a loop enters the narrowest
 //   with a thread for each chunk.
-// oneTBB moves workers between arenas at task boundaries, highest priority first, so frame work never waits behind a
-// preparation queue, only behind running tasks. An enqueue into an idle arena calls in as many workers as it has slots,
-// which is why the job arenas are narrow and the loops pick their width. Workers leave an arena as soon as it runs out of
-// work (oneTBB's leave_policy::fast preview; the library must be built with __TBB_PREVIEW_PARALLEL_PHASE). Workers run at
-// normal OS priority, and at below normal while in a background arena.
+// A job class keeps its jobs in one FIFO queue of its own. Runners take them: a runner is a task in an arena of one worker
+// slot (a class has as many of these arenas as jobs it runs at once), runs one job, and enqueues itself again while jobs
+// wait. A dispatch starts a runner only when the jobs waiting outnumber the runners about to take one, so a job wakes at
+// most one worker, and a burst wakes as many as it can use: oneTBB calls in every slot of an arena that gets work while
+// idle, and each worker called in searches before it sleeps. oneTBB moves workers between arenas at task boundaries,
+// highest priority first, so frame work never waits behind a preparation queue, only behind running jobs. Workers leave an
+// arena as soon as it runs out of work (oneTBB's leave_policy::fast preview; the library must be built with
+// __TBB_PREVIEW_PARALLEL_PHASE). Workers run at normal OS priority, and at below normal while in a background arena.
 //
 // The worker count is the process's CPUs (its affinity at start) less the host's hot threads and host threads, at least one.
 // The blocking lane (Streaming) has its own threads at the lowest priority, outside that count: its jobs wait on files and
-// locks. The host threads (DispatchHostJob) are the scheduler's too, at normal priority and outside the arenas, and run only
-// host jobs: for a host whose jobs keep per-thread state that only a fixed set of threads may hold, such as a game's job lists.
-// Delayed jobs wait on one timer thread, which only hands them on when they are due.
+// locks. The host threads (DispatchHostJob) are the scheduler's too, at normal priority and outside the arenas, for a host
+// whose jobs keep per-thread state that only a fixed set of threads may hold, such as a game's job lists. They are part of
+// the same budget: a host thread runs host jobs first, and while none wait it takes Preparation jobs that no worker is free
+// for, keeping Desc::hostThreadsKeptFree of them for host jobs. Delayed jobs wait on one timer thread, which only hands them
+// on when they are due.
 //
 // Dispatch never runs a job inline. Exceptions a job throws go to its scope, whose Wait rethrows the first. Scope waits and
 // Shutdown are for teardown and tests, not for steady-state work.
@@ -71,9 +76,30 @@ public:
         // Thread names are "<namePrefix> task worker N", "<namePrefix> blocking worker N", "<namePrefix> host worker N",
         // "<namePrefix> scheduler timer".
         std::string namePrefix = "ORG";
+        // Host threads that never take Preparation jobs, so that a host job always finds one free at once: a Preparation
+        // job may run for milliseconds, and the host's jobs (a game's frame jobs) are waited for every frame. Ignored with
+        // no host threads; at least one host thread always may take them.
+        unsigned hostThreadsKeptFree = 1;
+        // The timer thread samples the scheduler's occupancy every millisecond (Statistics::occupancy). A diagnostic.
+        bool sampleOccupancy = false;
         // Runs once on each of the scheduler's threads, before its first job: a worker at its first arena entry, the
         // blocking, host and timer threads at start. For per-thread state the host's jobs need.
         std::function<void(ThreadRole, unsigned index)> onThreadStart;
+    };
+
+    // Desc::sampleOccupancy's counts: samples, and in how many of them a kind of thread sat idle while work it could take
+    // waited.
+    struct Occupancy {
+        std::uint64_t samples = 0;
+        // Host jobs waited while a worker was idle (workers cannot run host jobs: the host threads are too few).
+        std::uint64_t hostJobsWaitWorkerIdle = 0;
+        // Frame-critical or Preparation jobs waited while a worker was idle (a wake under way, or every runner taken).
+        std::uint64_t jobsWaitWorkerIdle = 0;
+        // Preparation jobs waited while a host thread that may take them was idle.
+        std::uint64_t preparationWaitsHostIdle = 0;
+        // Sums over the samples, for means: workers in a job or a loop's chunk, host threads in a host job, in a
+        // Preparation job, and jobs waiting (frame-critical and Preparation; host jobs).
+        std::uint64_t workersBusy = 0, hostsInHostJobs = 0, hostsInPreparation = 0, jobsWaiting = 0, hostJobsWaiting = 0;
     };
 
     struct Statistics {
@@ -83,6 +109,16 @@ public:
         // Dispatches from threads outside every arena, which oneTBB's market takes a lock for (cpu-scheduling.md, Q-4).
         std::array<std::uint64_t, kEnqueueBuckets> externalEnqueues{};
         std::uint64_t maxExternalEnqueueNanoseconds = 0;
+        // Per row (kRows), over the scheduler's life: jobs run, the time they ran, the time they waited between their
+        // dispatch (or their due time) and their start, and the longest wait.
+        std::vector<std::uint64_t> runs, runNanoseconds, waitNanoseconds, maxWaitNanoseconds;
+        // Runners started per job class (kRows; the strands, the blocking lane and host jobs have none): the workers called in.
+        std::vector<std::uint64_t> runnerStarts;
+        // Preparation jobs host threads ran, and their time.
+        std::uint64_t hostPreparationJobs = 0, hostPreparationNanoseconds = 0;
+        // Time workers spent in jobs and loop chunks, and host threads in host jobs.
+        std::uint64_t workerBusyNanoseconds = 0, hostJobNanoseconds = 0;
+        Occupancy occupancy;
     };
 
     // Cumulative statistics per ParallelFor name. A reporter takes deltas.
@@ -103,6 +139,8 @@ public:
 
     // The worker count for a host with a_hotThreads hot threads: the process's CPUs less those, at least one.
     [[nodiscard]] static unsigned DefaultWorkers(unsigned a_hotThreads);
+    // The process's CPUs as oneTBB sees them: its affinity mask when oneTBB first started.
+    [[nodiscard]] static unsigned ProcessCpus();
 
     [[nodiscard]] Scope CreateScope(std::string_view name) override;
     bool Dispatch(const Scope&, TaskClass, TaskDispatch, std::string_view, Task, TaskTraceMetadata = {}) override;
@@ -137,8 +175,9 @@ public:
     [[nodiscard]] unsigned FrameJobs() const noexcept;
     // How many host jobs run at once: the host threads.
     [[nodiscard]] unsigned HostJobs() const noexcept;
-    // The calling thread's slot in the arena it is in, below that arena's slot count (FrameJobs() in a frame-critical job),
-    // or none outside every arena. One thread at a time holds a slot.
+    // The calling thread's slot: in a job of a class, its runner's index, below the class's width (FrameJobs() in a
+    // frame-critical job); in a loop's chunk, its slot in that loop's arena; none outside every arena and in host threads'
+    // jobs. One thread at a time holds a slot.
     [[nodiscard]] static std::optional<unsigned> CurrentArenaSlot() noexcept;
 
     // Whether the calling thread is a worker, blocking, host or timer thread of a TbbScheduler.
