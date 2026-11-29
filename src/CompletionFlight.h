@@ -1,13 +1,11 @@
 #pragma once
 
 #include <ORGModuleServices/ServiceExecutor.h>
-#include <OpenRenderGraph/ThreadIdentity.h>
 
 #include <exception>
 #include <functional>
 #include <future>
 #include <mutex>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -82,17 +80,11 @@ private:
     std::vector<Callback> callbacks_;
 };
 
-// Runs task through submit, or on a new detached thread when submit is empty. False: the task will never run.
+// Runs task through submit. False: the task will never run, also when there is no submitter (a host must configure one).
 // A throwing submitter is treated as a refusal, so it must not have accepted the task before throwing.
 inline bool LaunchServiceTask(const ServiceSubmit& submit, ServiceTask task) {
+    if (!submit) return false;
     try {
-        if (!submit) {
-            std::thread([task = std::move(task)]() mutable {
-                org::NameCurrentThread(L"OMS service task");
-                task();
-            }).detach();
-            return true;
-        }
         return submit(std::move(task));
     } catch (...) {
         return false;

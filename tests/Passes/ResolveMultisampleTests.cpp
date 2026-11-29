@@ -295,6 +295,9 @@ int Run(int argc, char** argv) {
         return kSkipped;
     }
     org::services::PipelineRegistry registry;
+    // Work the services submit runs inline: the library starts no threads of its own.
+    compiler.Configure([](org::services::ServiceTask task) { task(); return true; });
+    registry.Configure([](org::services::ServiceTask task) { task(); return true; });
     {
         org::services::ProgramEnvironment environment;
         environment.shaderRoot = ORG_SERVICES_TEST_SHADER_DIR;
