@@ -110,8 +110,11 @@ public:
 
     // A job something waits on every frame, in the frame arena. Never runs inline.
     bool DispatchFrameCritical(const Scope& a_scope, std::string_view a_name, Task a_task);
-    // A host job, on the host threads in push order. Never runs inline.
-    bool DispatchHostJob(const Scope& a_scope, std::string_view a_name, Task a_task);
+    // Where a host job goes in the host threads' queue: after the queued ones, or ahead of them (a continuation that something
+    // waits on).
+    enum class HostOrder { Last, First };
+    // A host job, on the host threads in push order (or ahead, with HostOrder::First). Never runs inline.
+    bool DispatchHostJob(const Scope& a_scope, std::string_view a_name, Task a_task, HostOrder a_order = HostOrder::Last);
 
     // Runs a_body(begin, end) over [0, a_count) in chunks of a_grain, and returns once all ran. Chunks are exactly
     // [k * grain, min(count, (k + 1) * grain)), so callers may index results by a_begin / grain. The caller enters a

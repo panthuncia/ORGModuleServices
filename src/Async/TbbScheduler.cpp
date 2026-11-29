@@ -107,6 +107,7 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
         std::shared_ptr<SchedulerScope> scope;
         Task task;
         std::uint32_t cls = kNoClass;  // a domain, kFrameCritical or kHostJob
+        bool first = false;            // a host job that goes ahead of the queued ones
     };
     struct Timed {
         std::chrono::steady_clock::time_point due;
@@ -339,7 +340,7 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
             Push(blocking, a_job);
             return;
         case kHostJob:
-            Push(hosts, a_job);
+            Push(hosts, a_job, a_job->first);
             return;
         default:  // frame-critical
             Enqueue(frame, [self = shared_from_this(), a_job] { self->RunIsolated(a_job); });
@@ -374,10 +375,13 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
         }
     }
 
-    static void Push(ThreadLane& a_lane, Job* a_job) {
+    static void Push(ThreadLane& a_lane, Job* a_job, bool a_first = false) {
         {
             std::lock_guard lock(a_lane.mutex);
-            a_lane.queue.push_back(a_job);
+            if (a_first)
+                a_lane.queue.push_front(a_job);
+            else
+                a_lane.queue.push_back(a_job);
         }
         a_lane.wake.notify_one();
     }
@@ -424,7 +428,7 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
     }
 
     void Execute(Job& a_job);
-    bool Accept(const Scope& a_scope, std::uint32_t a_class, std::chrono::steady_clock::duration a_delay, Task a_task);
+    bool Accept(const Scope& a_scope, std::uint32_t a_class, std::chrono::steady_clock::duration a_delay, Task a_task, bool a_first = false);
 };
 
 struct TbbScheduler::State::SchedulerScope final : TaskScope {
@@ -548,7 +552,7 @@ void TbbScheduler::State::Execute(Job& a_job) {
     }
 }
 
-bool TbbScheduler::State::Accept(const Scope& a_scope, std::uint32_t a_class, std::chrono::steady_clock::duration a_delay, Task a_task) {
+bool TbbScheduler::State::Accept(const Scope& a_scope, std::uint32_t a_class, std::chrono::steady_clock::duration a_delay, Task a_task, bool a_first) {
     const auto own = std::dynamic_pointer_cast<SchedulerScope>(a_scope);
     const auto now = std::chrono::steady_clock::now();
     if (!own || own->owner.get() != this || !a_task || own->cancelled.load() ||
@@ -578,7 +582,7 @@ bool TbbScheduler::State::Accept(const Scope& a_scope, std::uint32_t a_class, st
         timerWake.notify_one();
         return true;
     }
-    Route(new Job{own, std::move(a_task), a_class});
+    Route(new Job{own, std::move(a_task), a_class, a_first});
     return true;
 }
 
@@ -614,12 +618,12 @@ bool TbbScheduler::DispatchFrameCritical(const Scope& a_scope, std::string_view,
     return state->Accept(a_scope, kFrameCritical, {}, std::move(a_task));
 }
 
-bool TbbScheduler::DispatchHostJob(const Scope& a_scope, std::string_view, Task a_task) {
+bool TbbScheduler::DispatchHostJob(const Scope& a_scope, std::string_view, Task a_task, HostOrder a_order) {
     if (!state->desc.hostThreads) {
         state->rejected.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    return state->Accept(a_scope, kHostJob, {}, std::move(a_task));
+    return state->Accept(a_scope, kHostJob, {}, std::move(a_task), a_order == HostOrder::First);
 }
 
 void TbbScheduler::ParallelFor(std::string_view a_name, std::size_t a_count, std::size_t a_grain,

@@ -447,6 +447,18 @@ void TestHostJobs()
         assert(serial.DispatchHostJob(serialScope, "order", [&order, i](const auto&) { order.push_back(i); }));
     serialScope->Wait();
     assert(order.size() == 32 && std::is_sorted(order.begin(), order.end()));
+
+    // A job pushed first goes ahead of the queued ones: the one thread is held while the others queue.
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    std::vector<int> ahead;
+    assert(serial.DispatchHostJob(serialScope, "hold", [released](const auto&) { released.wait(); }));
+    for (int i = 0; i != 3; ++i)
+        assert(serial.DispatchHostJob(serialScope, "last", [&ahead, i](const auto&) { ahead.push_back(i); }));
+    assert(serial.DispatchHostJob(serialScope, "first", [&ahead](const auto&) { ahead.push_back(-1); }, Scheduler::HostOrder::First));
+    release.set_value();
+    serialScope->Wait();
+    assert((ahead == std::vector<int>{ -1, 0, 1, 2 }));
 }
 
 // Wakes during a pass coalesce into one more pass; a drain that throws stops the lane and reports once; Stop does not report.
