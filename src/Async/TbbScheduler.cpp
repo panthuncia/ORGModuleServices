@@ -40,20 +40,26 @@ namespace {
 constexpr std::uint32_t kNoClass = ~0u;
 // The frame-critical jobs' class: a row of their own, no TaskClass.
 constexpr std::uint32_t kFrameCritical = static_cast<std::uint32_t>(TbbScheduler::kDomains);
-// Threads outside the scheduler that may enter the frame arena at once (ParallelFor callers: a render thread, a main thread,
-// a submission thread). A further one waits until a slot frees.
-constexpr unsigned kFrameArenaMasters = 4;
+// Threads that may enter one ParallelFor arena at once besides its workers (a render thread, a main thread, jobs that loop).
+// A further one waits until a slot frees.
+constexpr unsigned kEnteringSlots = 4;
+
+// An arena of the scheduler, and whether it is frame work (its ParallelFors then run at high priority).
+struct ArenaInfo {
+    tbb::task_arena* arena = nullptr;
+    bool frame = false;
+};
 
 // The scheduler whose job the calling thread runs, and that job's class.
 thread_local const void* t_scheduler = nullptr;
 thread_local std::uint32_t t_class = kNoClass;
 // One of a scheduler's own threads.
 thread_local bool t_schedulerThread = false;
-// A blocking-lane thread: its ParallelFors go to the normal arena, not the frame arena.
+// A blocking-lane thread: its ParallelFors run at normal priority, not frame priority.
 thread_local bool t_blockingLane = false;
 // The scheduler's arena the calling thread is in, or null. oneTBB's own thread index does not tell: a thread outside every
 // arena that enqueues is attached to an implicit arena of its own.
-thread_local const tbb::task_arena* t_arena = nullptr;
+thread_local const ArenaInfo* t_arena = nullptr;
 
 enum class OsPriority { Lowest, BelowNormal, Normal, AboveNormal };
 
@@ -110,27 +116,20 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
         std::atomic<std::size_t> queued{0}, active{0}, highWater{0};
     };
 
-    // One job at a time, in push order. The first push of an idle strand starts a drain in the frame arena, which runs
-    // every queued job and ends when the queue is empty.
+    // One job at a time, in push order, in an arena of its own with one slot. The first push of an idle strand starts a
+    // drain, which runs every queued job and ends when the queue is empty.
     struct Strand {
+        ArenaInfo arena;
         std::mutex mutex;
         std::deque<Job*> queue;
         bool draining = false;
     };
 
-    // The background arena's jobs, at most limit running at once. The rest wait here in order.
-    struct Admission {
-        std::mutex mutex;
-        std::deque<Job*> waiting;
-        unsigned running = 0;
-        std::atomic<unsigned> limit{1};
-    };
-
     // Enters an arena's workers: names the thread once, gives the host its start, sets the arena's OS priority.
     class Observer final : public tbb::task_scheduler_observer {
     public:
-        Observer(tbb::task_arena& a_arena, State& a_state, OsPriority a_priority) :
-            tbb::task_scheduler_observer(a_arena), arena(a_arena), state(a_state), priority(a_priority) {
+        Observer(const ArenaInfo& a_arena, State& a_state, OsPriority a_priority) :
+            tbb::task_scheduler_observer(*a_arena.arena), arena(a_arena), state(a_state), priority(a_priority) {
             observe(true);
         }
         ~Observer() override { observe(false); }
@@ -149,7 +148,7 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
         }
 
     private:
-        const tbb::task_arena& arena;
+        const ArenaInfo& arena;
         State& state;
         OsPriority priority;
     };
@@ -166,7 +165,8 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
 
     Desc desc;
     unsigned workers = 1;
-    unsigned backgroundNarrow = 1;
+    unsigned frameJobs = 1, preparationJobs = 1, backgroundNarrow = 1;
+    std::atomic_bool backgroundWide{false};
     std::atomic_bool stopping{false};
     // Accepted and not finished, delayed jobs included. Shutdown waits for zero.
     std::atomic<std::size_t> inflight{0};
@@ -178,10 +178,15 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
     tbb::concurrent_unordered_map<std::string, std::unique_ptr<ParallelForEntry>, NameHash, std::equal_to<>> parallelFor;
 
     std::unique_ptr<tbb::global_control> control;
-    std::unique_ptr<tbb::task_arena> frame, normal, background;
-    std::array<std::unique_ptr<Observer>, 3> observers;
+    // Every arena, owned, and its observer. The ArenaInfo members point into arenas.
+    std::vector<std::unique_ptr<tbb::task_arena>> arenas;
+    std::vector<std::unique_ptr<Observer>> observers;
+    ArenaInfo frame, preparation, backgroundNarrowArena, backgroundWideArena;
     std::array<Strand, 2> strands;  // Coordinator, Scene
-    Admission admission;
+    // ParallelFor's arenas, frame and normal priority, with 1, 3, 7, ... workers (one fewer than a power of two), the last
+    // with every worker. A loop of n chunks runs in the narrowest that gives each chunk a thread.
+    std::vector<unsigned> parallelWorkers;
+    std::array<std::vector<ArenaInfo>, 2> parallel;  // [frame]
 
     std::mutex blockingMutex;
     std::condition_variable blockingWake;
@@ -200,25 +205,52 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
 
     explicit State(Desc a_desc) : desc(std::move(a_desc)) {
         workers = desc.workers ? desc.workers : DefaultWorkers(desc.hotThreads);
+        // An enqueue into an idle arena calls in as many workers as the arena has slots, and each searches for work before it
+        // sleeps. So the arenas that take single jobs are narrow: the workers that a burst of small jobs wakes are the ones
+        // it can use (the census, 2026-11-29: 14-wide arenas kept about 4 cores of workers searching uncapped).
+        frameJobs = (std::max)(2u, workers / 4);
+        preparationJobs = (std::max)(2u, workers / 2);
         backgroundNarrow = (std::max)(1u, workers / 4);
-        admission.limit.store(backgroundNarrow, std::memory_order_relaxed);
+        frameJobs = (std::min)(frameJobs, workers);
+        preparationJobs = (std::min)(preparationJobs, workers);
         // oneTBB counts the thread that would call into it as one of the threads it allows.
         control = std::make_unique<tbb::global_control>(tbb::global_control::max_allowed_parallelism, workers + 1);
-        // Workers leave an arena as soon as it runs out of work. oneTBB's default keeps each one yielding for a millisecond
-        // first, and every enqueue into an idle arena calls in all the workers: with thousands of small jobs a second the
-        // workers spent about half a core each yielding (the census, 2026-11-29).
-        constexpr auto leave = tbb::task_arena::leave_policy::fast;
-        frame = std::make_unique<tbb::task_arena>(static_cast<int>(workers + kFrameArenaMasters), kFrameArenaMasters,
-            tbb::task_arena::priority::high, leave);
-        normal = std::make_unique<tbb::task_arena>(static_cast<int>(workers), 0, tbb::task_arena::priority::normal, leave);
-        // Every worker may enter, so the limit can widen; Admission holds the narrow limit.
-        background = std::make_unique<tbb::task_arena>(static_cast<int>(workers), 0, tbb::task_arena::priority::low, leave);
-        frame->initialize();
-        normal->initialize();
-        background->initialize();
-        observers[0] = std::make_unique<Observer>(*frame, *this, OsPriority::Normal);
-        observers[1] = std::make_unique<Observer>(*normal, *this, OsPriority::Normal);
-        observers[2] = std::make_unique<Observer>(*background, *this, OsPriority::BelowNormal);
+        using priority = tbb::task_arena::priority;
+        frame = MakeArena(frameJobs, 0, priority::high, true, OsPriority::Normal);
+        preparation = MakeArena(preparationJobs, 0, priority::normal, false, OsPriority::Normal);
+        backgroundNarrowArena = MakeArena(backgroundNarrow, 0, priority::low, false, OsPriority::BelowNormal);
+        backgroundWideArena = MakeArena(workers, 0, priority::low, false, OsPriority::BelowNormal);
+        for (auto& strand : strands)
+            strand.arena = MakeArena(1, 0, priority::high, true, OsPriority::Normal);
+        for (unsigned width = 1; width < workers; width = width * 2 + 1)
+            parallelWorkers.push_back(width);
+        parallelWorkers.push_back(workers);
+        for (const unsigned width : parallelWorkers) {
+            parallel[1].push_back(MakeArena(width, kEnteringSlots, priority::high, true, OsPriority::Normal));
+            parallel[0].push_back(MakeArena(width, kEnteringSlots, priority::normal, false, OsPriority::Normal));
+        }
+    }
+
+    // An arena with a_workers worker slots and a_entering slots for threads that enter it. Workers leave it as soon as it
+    // runs out of work: oneTBB's default keeps each one yielding for a millisecond first.
+    ArenaInfo MakeArena(unsigned a_workers, unsigned a_entering, tbb::task_arena::priority a_priority, bool a_frame, OsPriority a_os) {
+        auto& arena = arenas.emplace_back(std::make_unique<tbb::task_arena>(static_cast<int>(a_workers + a_entering), a_entering,
+            a_priority, tbb::task_arena::leave_policy::fast));
+        arena->initialize();
+        auto* info = new ArenaInfo{arena.get(), a_frame};
+        infos.emplace_back(info);
+        observers.push_back(std::make_unique<Observer>(*info, *this, a_os));
+        return *info;
+    }
+    // The observers keep these; they never move.
+    std::vector<std::unique_ptr<ArenaInfo>> infos;
+
+    // The narrowest ParallelFor arena with a worker for each chunk but the caller's, at a_frame's priority.
+    const ArenaInfo& ParallelArena(bool a_frame, std::size_t a_chunks) const {
+        std::size_t i = 0;
+        while (i + 1 < parallelWorkers.size() && parallelWorkers[i] + 1 < a_chunks)
+            ++i;
+        return parallel[a_frame ? 1 : 0][i];
     }
 
     void StartWorker() {
@@ -251,14 +283,14 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
 
     // Enqueues f into an arena. From a thread outside every arena it is timed: oneTBB's market takes a lock there.
     template <class F>
-    void Enqueue(tbb::task_arena& a_arena, F&& f) {
+    void Enqueue(const ArenaInfo& a_arena, F&& f) {
         if (t_arena) {
-            a_arena.enqueue(std::forward<F>(f));
+            a_arena.arena->enqueue(std::forward<F>(f));
             return;
         }
         ORG_SCHEDULER_ZONE("OMS.Scheduler.ExternalEnqueue");
         const auto start = std::chrono::steady_clock::now();
-        a_arena.enqueue(std::forward<F>(f));
+        a_arena.arena->enqueue(std::forward<F>(f));
         const std::uint64_t nanoseconds = NanosecondsSince(start);
         std::size_t bucket = 0;
         for (std::uint64_t micros = nanoseconds / 1000; micros && bucket + 1 < kEnqueueBuckets; micros >>= 1)
@@ -282,10 +314,11 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
             PushStrand(strands[a_job->cls == Coordinator.domain ? 0 : 1], a_job);
             return;
         case Preparation.domain:
-            Enqueue(*normal, [self = shared_from_this(), a_job] { self->RunIsolated(a_job); });
+            Enqueue(preparation, [self = shared_from_this(), a_job] { self->RunIsolated(a_job); });
             return;
         case Background.domain:
-            Admit(a_job);
+            Enqueue(backgroundWide.load(std::memory_order_relaxed) ? backgroundWideArena : backgroundNarrowArena,
+                [self = shared_from_this(), a_job] { self->RunIsolated(a_job); });
             return;
         case Streaming.domain: {
             {
@@ -296,7 +329,7 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
             return;
         }
         default:  // frame-critical
-            Enqueue(*frame, [self = shared_from_this(), a_job] { self->RunIsolated(a_job); });
+            Enqueue(frame, [self = shared_from_this(), a_job] { self->RunIsolated(a_job); });
             return;
         }
     }
@@ -309,7 +342,7 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
                 return;
             a_strand.draining = true;
         }
-        Enqueue(*frame, [self = shared_from_this(), strand = &a_strand] { self->DrainStrand(*strand); });
+        Enqueue(a_strand.arena, [self = shared_from_this(), strand = &a_strand] { self->DrainStrand(*strand); });
     }
 
     void DrainStrand(Strand& a_strand) {
@@ -326,43 +359,6 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
             }
             RunIsolated(job);
         }
-    }
-
-    void Admit(Job* a_job) {
-        {
-            std::lock_guard lock(admission.mutex);
-            if (admission.running >= admission.limit.load(std::memory_order_relaxed)) {
-                admission.waiting.push_back(a_job);
-                return;
-            }
-            ++admission.running;
-        }
-        StartBackground(a_job);
-    }
-
-    void StartBackground(Job* a_job) {
-        Enqueue(*background, [self = shared_from_this(), a_job] {
-            self->RunIsolated(a_job);
-            self->ReleaseAdmission();
-        });
-    }
-
-    // A background job ended, or the limit rose: start waiting jobs up to the limit.
-    void ReleaseAdmission(bool a_ended = true) {
-        std::vector<Job*> start;
-        {
-            std::lock_guard lock(admission.mutex);
-            if (a_ended)
-                --admission.running;
-            const unsigned limit = admission.limit.load(std::memory_order_relaxed);
-            while (admission.running < limit && !admission.waiting.empty()) {
-                start.push_back(admission.waiting.front());
-                admission.waiting.pop_front();
-                ++admission.running;
-            }
-        }
-        for (Job* job : start)
-            StartBackground(job);
     }
 
     void RunBlocking(unsigned a_index) {
@@ -628,14 +624,13 @@ void TbbScheduler::ParallelFor(std::string_view a_name, std::size_t a_count, std
             }, tbb::simple_partitioner{});
         });
     };
-    if (t_arena) {
-        run();
-    } else {
-        auto& arena = t_blockingLane ? *state->normal : *state->frame;
-        t_arena = &arena;
-        arena.execute(run);
-        t_arena = nullptr;
-    }
+    // The caller enters the narrowest arena with a thread for each chunk, at its own arena's priority: frame work, or a thread
+    // outside every arena, at frame priority; preparation, background and blocking-lane work at normal priority.
+    const bool frame = t_arena ? t_arena->frame : !t_blockingLane;
+    const auto& arena = state->ParallelArena(frame, chunks);
+    const auto* previous = std::exchange(t_arena, &arena);
+    arena.arena->execute(run);
+    t_arena = previous;
     entry.helperChunks.fetch_add(helperChunks.load(std::memory_order_relaxed), std::memory_order_relaxed);
     if (callerDone != std::chrono::steady_clock::time_point{}) {
         if (const std::uint64_t blocked = NanosecondsSince(callerDone); blocked > 0) {
@@ -648,13 +643,11 @@ void TbbScheduler::ParallelFor(std::string_view a_name, std::size_t a_count, std
         std::rethrow_exception(error);
 }
 
-void TbbScheduler::SetBackgroundWide(bool a_wide) {
-    const unsigned limit = a_wide ? state->workers : state->backgroundNarrow;
-    if (state->admission.limit.exchange(limit, std::memory_order_relaxed) < limit)
-        state->ReleaseAdmission(false);
-}
+void TbbScheduler::SetBackgroundWide(bool a_wide) { state->backgroundWide.store(a_wide, std::memory_order_relaxed); }
 
-unsigned TbbScheduler::BackgroundLimit() const noexcept { return state->admission.limit.load(std::memory_order_relaxed); }
+unsigned TbbScheduler::BackgroundLimit() const noexcept {
+    return state->backgroundWide.load(std::memory_order_relaxed) ? state->workers : state->backgroundNarrow;
+}
 
 unsigned TbbScheduler::Workers() const noexcept { return state->workers; }
 
@@ -664,7 +657,7 @@ unsigned TbbScheduler::Workers(std::uint32_t a_domain) const noexcept {
     case Scene.domain:
         return 1;
     case Preparation.domain:
-        return state->workers;
+        return state->preparationJobs;
     case Streaming.domain:
         return state->desc.streamingWorkers;
     case Background.domain:
@@ -674,7 +667,7 @@ unsigned TbbScheduler::Workers(std::uint32_t a_domain) const noexcept {
     }
 }
 
-unsigned TbbScheduler::FrameArenaSlots() const noexcept { return state->workers + kFrameArenaMasters; }
+unsigned TbbScheduler::FrameJobs() const noexcept { return state->frameJobs; }
 
 std::optional<unsigned> TbbScheduler::CurrentArenaSlot() noexcept {
     const int slot = tbb::this_task_arena::current_thread_index();
@@ -752,11 +745,9 @@ void TbbScheduler::Shutdown() {
     state->blockingWake.notify_all();
     for (auto& thread : state->blockingThreads)
         thread.join();
-    for (auto& observer : state->observers)
-        observer.reset();
-    state->frame->terminate();
-    state->normal->terminate();
-    state->background->terminate();
+    state->observers.clear();
+    for (auto& arena : state->arenas)
+        arena->terminate();
     state->control.reset();
     state->shutDown = true;
 }

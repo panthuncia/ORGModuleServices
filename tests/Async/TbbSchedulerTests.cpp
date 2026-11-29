@@ -323,7 +323,7 @@ void TestFrameArenaFirst()
     assert((order == std::vector<char>{ 'c', 'a' }));
 }
 
-// Background jobs: at most a quarter of the workers run at once, every worker once widened. Background workers run below
+// Background jobs: at most a quarter of the workers run at once, every worker for jobs dispatched once widened. Background workers run below
 // normal, preparation workers at normal and the blocking lane at the lowest priority.
 void TestBackground()
 {
@@ -348,8 +348,11 @@ void TestBackground()
     assert(Eventually([&] { return running.load() == 2; }));
     std::this_thread::sleep_for(20ms);
     assert(running.load() == 2 && scheduler.GetStatistics().queued[Scheduler::Background.domain] == 6);
+    // Widened, later jobs take the other workers too.
     scheduler.SetBackgroundWide(true);
     assert(scheduler.BackgroundLimit() == 8);
+    for (unsigned i = 0; i != 6; ++i)
+        assert(scheduler.Dispatch(scope, Scheduler::Background, org::async::TaskDispatch::Cpu, "long", job));
     assert(Eventually([&] { return running.load() == 8; }));
     release = true;
     scope->Wait();
@@ -366,14 +369,13 @@ void TestBackground()
 #endif
 }
 
-// The counts a host sizes pools from, and the frame arena's slots.
+// The counts a host sizes pools from, and the frame-job arena's slots.
 void TestCounts()
 {
     Scheduler scheduler(Workers(5));
-    assert(scheduler.Workers() == 5 && scheduler.Workers(Scheduler::Preparation.domain) == 5);
+    assert(scheduler.Workers() == 5 && scheduler.Workers(Scheduler::Preparation.domain) == 2 && scheduler.FrameJobs() == 2);
     assert(scheduler.Workers(Scheduler::Coordinator.domain) == 1 && scheduler.Workers(Scheduler::Scene.domain) == 1);
     assert(scheduler.Workers(Scheduler::Streaming.domain) == Scheduler::kDefaultStreamingWorkers && scheduler.Workers(9) == 0);
-    assert(scheduler.FrameArenaSlots() > 5);
     const auto layout = scheduler.SchedulingLayout();
     assert(layout.domainCount == Scheduler::kDomains && layout.Valid());
     assert(Scheduler::DefaultWorkers(1) >= 1 && Scheduler::DefaultWorkers(1000) == 1);
@@ -382,7 +384,7 @@ void TestCounts()
     for (unsigned i = 0; i != 64; ++i)
         assert(scheduler.DispatchFrameCritical(scope, "slot", [&](const auto&) {
             const auto slot = Scheduler::CurrentArenaSlot();
-            if (!slot || *slot >= scheduler.FrameArenaSlots())
+            if (!slot || *slot >= scheduler.FrameJobs())
                 inRange = false;
         }));
     scope->Wait();
@@ -477,12 +479,12 @@ void TestJobLane()
 // A pool whose jobs wait for work in their own domain leaves that work a thread.
 void TestWaitingPoolPlan()
 {
-    Scheduler four(Workers(4));
-    const auto halved = org::async::PlanWaitingPool(four, Scheduler::Preparation, Scheduler::Preparation.domain, Scheduler::Streaming);
+    Scheduler eight(Workers(8));  // four preparation slots
+    const auto halved = org::async::PlanWaitingPool(eight, Scheduler::Preparation, Scheduler::Preparation.domain, Scheduler::Streaming);
     assert(halved.lanes == 2 && halved.shared && halved.taskClass.domain == Scheduler::Preparation.domain);
-    const auto alone = org::async::PlanWaitingPool(four, Scheduler::Coordinator, Scheduler::Coordinator.domain, Scheduler::Streaming);
+    const auto alone = org::async::PlanWaitingPool(eight, Scheduler::Coordinator, Scheduler::Coordinator.domain, Scheduler::Streaming);
     assert(alone.lanes == 1 && !alone.shared && alone.taskClass.domain == Scheduler::Streaming.domain);
-    const auto apart = org::async::PlanWaitingPool(four, Scheduler::Streaming, Scheduler::Preparation.domain, Scheduler::Streaming);
+    const auto apart = org::async::PlanWaitingPool(eight, Scheduler::Streaming, Scheduler::Preparation.domain, Scheduler::Streaming);
     assert(apart.lanes == Scheduler::kDefaultStreamingWorkers && !apart.shared && apart.taskClass.domain == Scheduler::Streaming.domain);
 }
 

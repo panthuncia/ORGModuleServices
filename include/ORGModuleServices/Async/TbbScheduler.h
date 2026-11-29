@@ -15,13 +15,18 @@
 
 namespace org::async {
 
-// A GraphScheduler on oneTBB. One fixed set of workers serves three arenas by priority:
-// - frame (high): frame-critical jobs, the serial strands (Coordinator, Scene) and ParallelFor from threads outside any arena;
-// - normal: Preparation jobs;
-// - background (low): long jobs that cannot be split (Background). At most BackgroundLimit() run at once.
+// A GraphScheduler on oneTBB. One fixed set of workers serves the arenas by priority:
+// - frame (high): frame-critical jobs (FrameJobs() at once), and the serial strands (Coordinator, Scene), each in an arena
+//   of one slot;
+// - normal: Preparation jobs (Workers(Preparation) at once);
+// - background (low): long jobs that cannot be split (Background), BackgroundLimit() at once;
+// - ParallelFor: arenas of 1, 3, 7, ... workers and all of them, at frame or normal priority; a loop enters the narrowest
+//   with a thread for each chunk.
 // oneTBB moves workers between arenas at task boundaries, highest priority first, so frame work never waits behind a
-// preparation queue, only behind running tasks. Workers run at normal OS priority, and at below normal while in the
-// background arena.
+// preparation queue, only behind running tasks. An enqueue into an idle arena calls in as many workers as it has slots,
+// which is why the job arenas are narrow and the loops pick their width. Workers leave an arena as soon as it runs out of
+// work (oneTBB's leave_policy::fast preview; the library must be built with __TBB_PREVIEW_PARALLEL_PHASE). Workers run at
+// normal OS priority, and at below normal while in a background arena.
 //
 // The worker count is the process's CPUs (its affinity at start) less the host's hot threads, at least one. The blocking
 // lane (Streaming) has its own threads at the lowest priority, outside that count: its jobs wait on files and locks.
@@ -101,9 +106,9 @@ public:
     bool DispatchFrameCritical(const Scope& a_scope, std::string_view a_name, Task a_task);
 
     // Runs a_body(begin, end) over [0, a_count) in chunks of a_grain, and returns once all ran. Chunks are exactly
-    // [k * grain, min(count, (k + 1) * grain)), so callers may index results by a_begin / grain. It runs in the calling
-    // job's arena; a thread outside every arena enters the frame arena (a blocking-lane thread the normal arena). The caller
-    // runs chunks itself and, while it waits, only this call's chunks. When a chunk throws, the others still run and the
+    // [k * grain, min(count, (k + 1) * grain)), so callers may index results by a_begin / grain. The caller enters a
+    // ParallelFor arena at its job's priority (frame for frame work and for threads outside every arena, normal for the
+    // rest), runs chunks itself and, while it waits, only this call's chunks. When a chunk throws, the others still run and the
     // first exception is rethrown.
     void ParallelFor(std::string_view a_name, std::size_t a_count, std::size_t a_grain,
         const std::function<void(std::size_t, std::size_t)>& a_body);
@@ -115,12 +120,12 @@ public:
 
     // The worker count.
     [[nodiscard]] unsigned Workers() const noexcept;
-    // How many of a domain's jobs run at once at most: 1 for a strand, the blocking lane's threads, an arena's workers.
+    // How many of a domain's jobs run at once at most: 1 for a strand, the blocking lane's threads, an arena's slots.
     [[nodiscard]] unsigned Workers(std::uint32_t a_domain) const noexcept;
-    // The frame arena's slots: its workers and the threads that enter it (ParallelFor callers).
-    [[nodiscard]] unsigned FrameArenaSlots() const noexcept;
-    // The calling thread's slot in the arena it is in, below that arena's slot count, or none outside every arena. One
-    // thread at a time holds a slot.
+    // How many frame-critical jobs run at once: the frame-job arena's slots.
+    [[nodiscard]] unsigned FrameJobs() const noexcept;
+    // The calling thread's slot in the arena it is in, below that arena's slot count (FrameJobs() in a frame-critical job),
+    // or none outside every arena. One thread at a time holds a slot.
     [[nodiscard]] static std::optional<unsigned> CurrentArenaSlot() noexcept;
 
     // Whether the calling thread is a worker, blocking or timer thread of a TbbScheduler.
