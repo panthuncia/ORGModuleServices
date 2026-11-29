@@ -391,6 +391,64 @@ void TestCounts()
     assert(inRange.load());
 }
 
+// The host threads: off the caller and outside the arenas, on a fixed set of threads, in push order on one thread; refused
+// without any; they come out of the default worker count.
+void TestHostJobs()
+{
+    {
+        Scheduler scheduler(Workers(5));
+        assert(scheduler.HostJobs() == 0);
+        assert(!scheduler.DispatchHostJob(scheduler.CreateScope("none"), "host", [](const auto&) {}));
+    }
+    {
+        Scheduler::Desc desc;
+        desc.hotThreads = 1;
+        desc.hostThreads = 2;
+        Scheduler scheduler(desc);
+        const auto free = Scheduler::DefaultWorkers(1);
+        assert(scheduler.Workers() == (free > 2 ? free - 2 : 1u));
+    }
+    auto desc = Workers(5);
+    desc.hostThreads = 3;
+    Scheduler scheduler(desc);
+    assert(scheduler.HostJobs() == 3);
+    const auto scope = scheduler.CreateScope("host");
+    const auto caller = std::this_thread::get_id();
+    std::atomic_bool offCaller{ true }, onHost{ true };
+    std::atomic<unsigned> running{ 0 }, peak{ 0 };
+    std::mutex threadsMutex;
+    std::set<std::thread::id> threads;
+    for (unsigned i = 0; i != 64; ++i)
+        assert(scheduler.DispatchHostJob(scope, "host", [&](const auto&) {
+            if (std::this_thread::get_id() == caller)
+                offCaller = false;
+            if (!Scheduler::OnHostThread() || !Scheduler::OnSchedulerThread() || Scheduler::CurrentArenaSlot() || Scheduler::CurrentClass())
+                onHost = false;
+            {
+                std::lock_guard lock(threadsMutex);
+                threads.insert(std::this_thread::get_id());
+            }
+            const auto now = running.fetch_add(1) + 1;
+            for (auto seen = peak.load(); now > seen && !peak.compare_exchange_weak(seen, now);) {}
+            SpinFor(1ms);
+            running.fetch_sub(1);
+        }));
+    scope->Wait();
+    assert(offCaller.load() && onHost.load() && peak.load() <= 3 && threads.size() <= 3);
+    assert(scheduler.GetStatistics().highWater[Scheduler::kHostJobRow] >= 1);
+    assert(!Scheduler::OnHostThread());
+
+    auto one = Workers(2);
+    one.hostThreads = 1;
+    Scheduler serial(one);
+    const auto serialScope = serial.CreateScope("order");
+    std::vector<int> order;
+    for (int i = 0; i != 32; ++i)
+        assert(serial.DispatchHostJob(serialScope, "order", [&order, i](const auto&) { order.push_back(i); }));
+    serialScope->Wait();
+    assert(order.size() == 32 && std::is_sorted(order.begin(), order.end()));
+}
+
 // Wakes during a pass coalesce into one more pass; a drain that throws stops the lane and reports once; Stop does not report.
 void TestLanes()
 {
@@ -528,6 +586,7 @@ int main()
     TestFrameArenaFirst();
     TestBackground();
     TestCounts();
+    TestHostJobs();
     TestLanes();
     TestJobLane();
     TestWaitingPoolPlan();

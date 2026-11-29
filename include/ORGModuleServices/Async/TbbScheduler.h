@@ -28,8 +28,10 @@ namespace org::async {
 // work (oneTBB's leave_policy::fast preview; the library must be built with __TBB_PREVIEW_PARALLEL_PHASE). Workers run at
 // normal OS priority, and at below normal while in a background arena.
 //
-// The worker count is the process's CPUs (its affinity at start) less the host's hot threads, at least one. The blocking
-// lane (Streaming) has its own threads at the lowest priority, outside that count: its jobs wait on files and locks.
+// The worker count is the process's CPUs (its affinity at start) less the host's hot threads and host threads, at least one.
+// The blocking lane (Streaming) has its own threads at the lowest priority, outside that count: its jobs wait on files and
+// locks. The host threads (DispatchHostJob) are the scheduler's too, at normal priority and outside the arenas, and run only
+// host jobs: for a host whose jobs keep per-thread state that only a fixed set of threads may hold, such as a game's job lists.
 // Delayed jobs wait on one timer thread, which only hands them on when they are due.
 //
 // Dispatch never runs a job inline. Exceptions a job throws go to its scope, whose Wait rethrows the first. Scope waits and
@@ -47,26 +49,30 @@ public:
     static constexpr std::size_t kDomains = 5;
     static constexpr unsigned kDefaultStreamingWorkers = 2;
     static constexpr GraphSchedulingLayout Layout{1, kDomains, Coordinator, Coordinator};
-    // Statistics rows: one per domain, then frame-critical jobs.
+    // Statistics rows: one per domain, then frame-critical jobs, then host jobs.
     static constexpr std::size_t kFrameCriticalRow = kDomains;
-    static constexpr std::size_t kRows = kDomains + 1;
+    static constexpr std::size_t kHostJobRow = kDomains + 1;
+    static constexpr std::size_t kRows = kDomains + 2;
     // External enqueues: buckets of their duration, bucket b holding [2^(b-1), 2^b) microseconds (bucket 0: under 1 us).
     static constexpr std::size_t kEnqueueBuckets = 14;
 
     // What a thread is, for Desc::onThreadStart.
-    enum class ThreadRole { Worker, Blocking, Timer };
+    enum class ThreadRole { Worker, Blocking, Timer, Host };
 
     struct Desc {
         // Threads outside the scheduler that run most of the time (a game's main thread, a render thread). The workers are
         // the process's CPUs less these, at least one. Ignored when workers is set.
         unsigned hotThreads = 1;
-        // The worker count. Zero: from hotThreads.
+        // The worker count. Zero: the process's CPUs less hotThreads and hostThreads.
         unsigned workers = 0;
         unsigned streamingWorkers = kDefaultStreamingWorkers;
-        // Thread names are "<namePrefix> task worker N", "<namePrefix> blocking worker N", "<namePrefix> scheduler timer".
+        // The host threads, which run only host jobs. Zero: none, and DispatchHostJob refuses.
+        unsigned hostThreads = 0;
+        // Thread names are "<namePrefix> task worker N", "<namePrefix> blocking worker N", "<namePrefix> host worker N",
+        // "<namePrefix> scheduler timer".
         std::string namePrefix = "ORG";
         // Runs once on each of the scheduler's threads, before its first job: a worker at its first arena entry, the
-        // blocking and timer threads at start. For per-thread state the host's jobs need.
+        // blocking, host and timer threads at start. For per-thread state the host's jobs need.
         std::function<void(ThreadRole, unsigned index)> onThreadStart;
     };
 
@@ -104,6 +110,8 @@ public:
 
     // A job something waits on every frame, in the frame arena. Never runs inline.
     bool DispatchFrameCritical(const Scope& a_scope, std::string_view a_name, Task a_task);
+    // A host job, on the host threads in push order. Never runs inline.
+    bool DispatchHostJob(const Scope& a_scope, std::string_view a_name, Task a_task);
 
     // Runs a_body(begin, end) over [0, a_count) in chunks of a_grain, and returns once all ran. Chunks are exactly
     // [k * grain, min(count, (k + 1) * grain)), so callers may index results by a_begin / grain. The caller enters a
@@ -124,12 +132,16 @@ public:
     [[nodiscard]] unsigned Workers(std::uint32_t a_domain) const noexcept;
     // How many frame-critical jobs run at once: the frame-job arena's slots.
     [[nodiscard]] unsigned FrameJobs() const noexcept;
+    // How many host jobs run at once: the host threads.
+    [[nodiscard]] unsigned HostJobs() const noexcept;
     // The calling thread's slot in the arena it is in, below that arena's slot count (FrameJobs() in a frame-critical job),
     // or none outside every arena. One thread at a time holds a slot.
     [[nodiscard]] static std::optional<unsigned> CurrentArenaSlot() noexcept;
 
-    // Whether the calling thread is a worker, blocking or timer thread of a TbbScheduler.
+    // Whether the calling thread is a worker, blocking, host or timer thread of a TbbScheduler.
     [[nodiscard]] static bool OnSchedulerThread() noexcept;
+    // Whether the calling thread is a host thread of a TbbScheduler.
+    [[nodiscard]] static bool OnHostThread() noexcept;
     // The class of the job the calling thread runs, or none. Frame-critical jobs have none.
     [[nodiscard]] static std::optional<TaskClass> CurrentClass() noexcept;
 

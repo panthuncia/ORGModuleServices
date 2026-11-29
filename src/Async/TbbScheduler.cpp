@@ -1,4 +1,4 @@
-// TbbScheduler: three oneTBB arenas, two strands, the blocking lane, the timer thread, scopes and ParallelFor.
+// TbbScheduler: the oneTBB arenas, two strands, the blocking lane, the host threads, the timer thread, scopes and ParallelFor.
 #include <ORGModuleServices/Async/TbbScheduler.h>
 
 #include <algorithm>
@@ -38,8 +38,9 @@ namespace org::async {
 namespace {
 
 constexpr std::uint32_t kNoClass = ~0u;
-// The frame-critical jobs' class: a row of their own, no TaskClass.
-constexpr std::uint32_t kFrameCritical = static_cast<std::uint32_t>(TbbScheduler::kDomains);
+// The frame-critical and host jobs' classes: rows of their own, no TaskClass.
+constexpr std::uint32_t kFrameCritical = static_cast<std::uint32_t>(TbbScheduler::kFrameCriticalRow);
+constexpr std::uint32_t kHostJob = static_cast<std::uint32_t>(TbbScheduler::kHostJobRow);
 // Threads that may enter one ParallelFor arena at once besides its workers (a render thread, a main thread, jobs that loop).
 // A further one waits until a slot frees.
 constexpr unsigned kEnteringSlots = 4;
@@ -57,6 +58,8 @@ thread_local std::uint32_t t_class = kNoClass;
 thread_local bool t_schedulerThread = false;
 // A blocking-lane thread: its ParallelFors run at normal priority, not frame priority.
 thread_local bool t_blockingLane = false;
+// A host thread.
+thread_local bool t_hostThread = false;
 // The scheduler's arena the calling thread is in, or null. oneTBB's own thread index does not tell: a thread outside every
 // arena that enqueues is attached to an implicit arena of its own.
 thread_local const ArenaInfo* t_arena = nullptr;
@@ -103,7 +106,7 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
     struct Job {
         std::shared_ptr<SchedulerScope> scope;
         Task task;
-        std::uint32_t cls = kNoClass;  // a domain, or kFrameCritical
+        std::uint32_t cls = kNoClass;  // a domain, kFrameCritical or kHostJob
     };
     struct Timed {
         std::chrono::steady_clock::time_point due;
@@ -188,10 +191,14 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
     std::vector<unsigned> parallelWorkers;
     std::array<std::vector<ArenaInfo>, 2> parallel;  // [frame]
 
-    std::mutex blockingMutex;
-    std::condition_variable blockingWake;
-    std::deque<Job*> blockingQueue;
-    std::vector<std::thread> blockingThreads;
+    // Threads of their own that take jobs from one queue in push order: the blocking lane and the host threads.
+    struct ThreadLane {
+        std::mutex mutex;
+        std::condition_variable wake;
+        std::deque<Job*> queue;
+        std::vector<std::thread> threads;
+    };
+    ThreadLane blocking, hosts;
 
     std::mutex timerMutex;
     std::condition_variable timerWake;
@@ -204,7 +211,13 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
     bool shutDown = false;
 
     explicit State(Desc a_desc) : desc(std::move(a_desc)) {
-        workers = desc.workers ? desc.workers : DefaultWorkers(desc.hotThreads);
+        // The host threads run whenever the host's jobs do, so they come out of the default worker count.
+        if (desc.workers) {
+            workers = desc.workers;
+        } else {
+            const unsigned free = DefaultWorkers(desc.hotThreads);
+            workers = free > desc.hostThreads ? free - desc.hostThreads : 1u;
+        }
         // An enqueue into an idle arena calls in as many workers as the arena has slots, and each searches for work before it
         // sleeps. So the arenas that take single jobs are narrow: the workers that a burst of small jobs wakes are the ones
         // it can use (the census, 2026-11-29: 14-wide arenas kept about 4 cores of workers searching uncapped).
@@ -267,7 +280,9 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
 
     void StartThreads() {
         for (unsigned i = 0; i < desc.streamingWorkers; ++i)
-            blockingThreads.emplace_back([this, i] { RunBlocking(i); });
+            blocking.threads.emplace_back([this, i] { RunLane(blocking, ThreadRole::Blocking, i); });
+        for (unsigned i = 0; i < desc.hostThreads; ++i)
+            hosts.threads.emplace_back([this, i] { RunLane(hosts, ThreadRole::Host, i); });
         timerThread = std::thread([this] { RunTimer(); });
     }
 
@@ -320,14 +335,12 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
             Enqueue(backgroundWide.load(std::memory_order_relaxed) ? backgroundWideArena : backgroundNarrowArena,
                 [self = shared_from_this(), a_job] { self->RunIsolated(a_job); });
             return;
-        case Streaming.domain: {
-            {
-                std::lock_guard lock(blockingMutex);
-                blockingQueue.push_back(a_job);
-            }
-            blockingWake.notify_one();
+        case Streaming.domain:
+            Push(blocking, a_job);
             return;
-        }
+        case kHostJob:
+            Push(hosts, a_job);
+            return;
         default:  // frame-critical
             Enqueue(frame, [self = shared_from_this(), a_job] { self->RunIsolated(a_job); });
             return;
@@ -361,22 +374,39 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
         }
     }
 
-    void RunBlocking(unsigned a_index) {
+    static void Push(ThreadLane& a_lane, Job* a_job) {
+        {
+            std::lock_guard lock(a_lane.mutex);
+            a_lane.queue.push_back(a_job);
+        }
+        a_lane.wake.notify_one();
+    }
+
+    // Wakes a lane's threads, which leave once nothing is in flight while the scheduler stops.
+    static void WakeAll(ThreadLane& a_lane) {
+        { std::lock_guard lock(a_lane.mutex); }
+        a_lane.wake.notify_all();
+    }
+
+    // A blocking-lane thread at the lowest priority, or a host thread at normal priority.
+    void RunLane(ThreadLane& a_lane, ThreadRole a_role, unsigned a_index) {
+        const bool host = a_role == ThreadRole::Host;
         t_schedulerThread = true;
-        t_blockingLane = true;
-        NameThread(desc.namePrefix + " blocking worker " + std::to_string(a_index));
-        SetOsPriority(OsPriority::Lowest);
+        t_blockingLane = !host;
+        t_hostThread = host;
+        NameThread(desc.namePrefix + (host ? " host worker " : " blocking worker ") + std::to_string(a_index));
+        SetOsPriority(host ? OsPriority::Normal : OsPriority::Lowest);
         if (desc.onThreadStart)
-            desc.onThreadStart(ThreadRole::Blocking, a_index);
+            desc.onThreadStart(a_role, a_index);
         for (;;) {
             Job* job = nullptr;
             {
-                std::unique_lock lock(blockingMutex);
-                blockingWake.wait(lock, [&] { return !blockingQueue.empty() || (stopping.load() && inflight.load() == 0); });
-                if (blockingQueue.empty())
+                std::unique_lock lock(a_lane.mutex);
+                a_lane.wake.wait(lock, [&] { return !a_lane.queue.empty() || (stopping.load() && inflight.load() == 0); });
+                if (a_lane.queue.empty())
                     return;
-                job = blockingQueue.front();
-                blockingQueue.pop_front();
+                job = a_lane.queue.front();
+                a_lane.queue.pop_front();
             }
             std::unique_ptr<Job> owned(job);
             Execute(*owned);
@@ -511,9 +541,9 @@ void TbbScheduler::State::Execute(Job& a_job) {
     if (inflight.fetch_sub(1) == 1) {
         inflight.notify_all();
         if (stopping.load()) {
-            // The blocking threads leave once nothing is in flight.
-            { std::lock_guard lock(blockingMutex); }
-            blockingWake.notify_all();
+            // The lanes' threads leave once nothing is in flight.
+            WakeAll(blocking);
+            WakeAll(hosts);
         }
     }
 }
@@ -582,6 +612,14 @@ bool TbbScheduler::DispatchAfter(const Scope& a_scope, std::chrono::steady_clock
 
 bool TbbScheduler::DispatchFrameCritical(const Scope& a_scope, std::string_view, Task a_task) {
     return state->Accept(a_scope, kFrameCritical, {}, std::move(a_task));
+}
+
+bool TbbScheduler::DispatchHostJob(const Scope& a_scope, std::string_view, Task a_task) {
+    if (!state->desc.hostThreads) {
+        state->rejected.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    return state->Accept(a_scope, kHostJob, {}, std::move(a_task));
 }
 
 void TbbScheduler::ParallelFor(std::string_view a_name, std::size_t a_count, std::size_t a_grain,
@@ -669,6 +707,8 @@ unsigned TbbScheduler::Workers(std::uint32_t a_domain) const noexcept {
 
 unsigned TbbScheduler::FrameJobs() const noexcept { return state->frameJobs; }
 
+unsigned TbbScheduler::HostJobs() const noexcept { return state->desc.hostThreads; }
+
 std::optional<unsigned> TbbScheduler::CurrentArenaSlot() noexcept {
     const int slot = tbb::this_task_arena::current_thread_index();
     if (!t_arena || slot == tbb::task_arena::not_initialized)
@@ -677,6 +717,8 @@ std::optional<unsigned> TbbScheduler::CurrentArenaSlot() noexcept {
 }
 
 bool TbbScheduler::OnSchedulerThread() noexcept { return t_schedulerThread; }
+
+bool TbbScheduler::OnHostThread() noexcept { return t_hostThread; }
 
 std::optional<TaskClass> TbbScheduler::CurrentClass() noexcept {
     if (t_class >= kDomains)
@@ -739,12 +781,11 @@ void TbbScheduler::Shutdown() {
     // Queued jobs run as cancelled now, since every scope reports stopped.
     for (auto value = state->inflight.load(); value != 0; value = state->inflight.load())
         state->inflight.wait(value);
-    {
-        std::lock_guard lock(state->blockingMutex);
-    }
-    state->blockingWake.notify_all();
-    for (auto& thread : state->blockingThreads)
-        thread.join();
+    State::WakeAll(state->blocking);
+    State::WakeAll(state->hosts);
+    for (auto* lane : {&state->blocking, &state->hosts})
+        for (auto& thread : lane->threads)
+            thread.join();
     state->observers.clear();
     for (auto& arena : state->arenas)
         arena->terminate();
