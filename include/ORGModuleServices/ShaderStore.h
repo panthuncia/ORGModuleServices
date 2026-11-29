@@ -183,8 +183,12 @@ struct ShaderStoreOptions {
     // evicting a live shader would rebuild it on every start.
     uint64_t maxBytes{ 4ull << 30 };
     uint32_t keepGenerations{ 3 };
-    // How often a changed index is saved. Zero saves only on Flush and in the destructor, for tests.
+    // How often a changed index is saved, through scheduleAfter. Zero saves only on Flush and in the destructor, for tests.
     std::chrono::milliseconds saveInterval{ 5000 };
+    // The host's scheduler for the periodic save: runs the task once after the delay, on a thread that may block on a file
+    // write, and returns false when it never will. Empty: the index is saved only on Flush and in the destructor. The store
+    // starts no threads of its own.
+    std::function<bool(std::chrono::milliseconds, std::function<void()>)> scheduleAfter;
     // False reads and writes nothing on disk except source files. Requests always build.
     bool persistent{ true };
     // Reads the cache but never writes, evicts or claims it, for tools that inspect a live game's cache.
@@ -240,7 +244,7 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;  // shared with a periodic save while it runs
 };
 
 }  // namespace org::services

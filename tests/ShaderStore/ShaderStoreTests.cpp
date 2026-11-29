@@ -17,6 +17,8 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -777,11 +779,20 @@ void TestSaverRunsInTheBackground() {
     WriteBasicShaders(fixture);
     auto options = fixture.Options();
     options.saveInterval = std::chrono::milliseconds(10);
+    // The host's delayed tasks: a thread per task, which outlives the store harmlessly (a save holds the store only while it runs).
+    // Shared: a save that runs as the test ends may still schedule the next.
+    const auto scheduled = std::make_shared<std::atomic<int>>(0);
+    options.scheduleAfter = [scheduled](std::chrono::milliseconds delay, std::function<void()> task) {
+        ++*scheduled;
+        std::thread([delay, task = std::move(task)] { std::this_thread::sleep_for(delay); task(); }).detach();
+        return true;
+    };
     ShaderStore store(options);
     Run(store, fixture);
     // A process killed now keeps its work, because the index was saved without Flush or the destructor.
     for (int i = 0; i < 500 && store.IndexInfo().savedBytes == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     CHECK(store.IndexInfo().savedBytes > 0);
+    CHECK(*scheduled > 0);
 }
 
 void TestRememberedDiagnosticsAreCapped() {

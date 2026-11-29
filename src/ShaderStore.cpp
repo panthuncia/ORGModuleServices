@@ -21,7 +21,6 @@
 #include <optional>
 #include <shared_mutex>
 #include <system_error>
-#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -568,16 +567,11 @@ struct ShaderStore::Impl {
             dirty = true;
             // Compaction deleted packs, so save where their records went now.
             if (packsCompacted) Save();
-            if (this->options.saveInterval.count() > 0 && Writable()) saver = std::thread([this] { SaveLoop(); });
         }
     }
 
+    // No join: a periodic save holds the store only while it runs, so the last owner may be that save.
     ~Impl() {
-        if (saver.joinable()) {
-            { std::scoped_lock lock(saverMutex); stopping = true; }
-            saverWake.notify_all();
-            saver.join();
-        }
         Save();
 #if defined(_WIN32)
         if (indexMutex) CloseHandle(indexMutex);
@@ -854,16 +848,17 @@ struct ShaderStore::Impl {
         }
     }
 
-    void SaveLoop() {
-#if defined(_WIN32)
-        SetThreadDescription(GetCurrentThread(), L"OMS shader store saver");
-#endif
-        std::unique_lock lock(saverMutex);
-        while (!saverWake.wait_for(lock, options.saveInterval, [this] { return stopping; })) {
-            lock.unlock();
-            Save();
-            lock.lock();
-        }
+    // The periodic save, on the host's scheduler (ShaderStoreOptions::scheduleAfter). Each save schedules the next. A refused
+    // task ends the chain: the host is shutting down, and the destructor saves.
+    static void ScheduleSave(const std::shared_ptr<Impl>& a_impl) {
+        const auto& options = a_impl->options;
+        if (!options.scheduleAfter || options.saveInterval.count() <= 0 || !a_impl->Writable()) return;
+        (void)options.scheduleAfter(options.saveInterval, [weak = std::weak_ptr<Impl>(a_impl)] {
+            const auto live = weak.lock();
+            if (!live) return;
+            live->Save();
+            ScheduleSave(live);
+        });
     }
 
     // --- Packs -------------------------------------------------------------------------------------------------
@@ -1338,11 +1333,6 @@ struct ShaderStore::Impl {
     HANDLE indexMutex{};
 #endif
 
-    std::mutex saverMutex;
-    std::condition_variable saverWake;
-    bool stopping{};
-    std::thread saver;
-
     std::mutex compilingMutex;
     std::condition_variable compilingDone;
     std::unordered_set<ShaderStoreHash, HashOf> compiling;
@@ -1351,7 +1341,7 @@ struct ShaderStore::Impl {
     ShaderStoreStats stats;
 };
 
-ShaderStore::ShaderStore(ShaderStoreOptions options) : impl_(std::make_unique<Impl>(std::move(options))) {}
+ShaderStore::ShaderStore(ShaderStoreOptions options) : impl_(std::make_shared<Impl>(std::move(options))) { Impl::ScheduleSave(impl_); }
 ShaderStore::~ShaderStore() = default;
 
 ShaderStoreResult ShaderStore::Resolve(const ShaderVariantRequest& request) { return impl_->Resolve(request); }

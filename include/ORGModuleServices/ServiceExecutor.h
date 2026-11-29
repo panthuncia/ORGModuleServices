@@ -10,7 +10,7 @@ namespace org::services {
 // A submitter takes ownership of the task and runs it exactly once, on whichever thread it chooses. It returns false
 // (instead of throwing) when it will never run the task; the request then completes with an error artifact, which
 // still reaches the returned future and every completion callback, so no request is ever lost or left pending.
-// An empty submitter (the default) keeps the original behaviour: one new thread per request.
+// An empty submitter (the default) refuses every task: the library starts no threads, so a host must configure one.
 using ServiceTask = std::function<void()>;
 using ServiceSubmit = std::function<bool(ServiceTask)>;
 

@@ -89,7 +89,7 @@ public:
     // Synchronous, on the calling thread: a compile this call starts runs here, not through the submitter. One already in
     // flight for the same key is waited for. For a host thread that should not hand its work to the configured submitter.
     ShaderArtifact CompileHere(ShaderCompileRequest request);
-    // Installs the executor every compile is submitted to; empty restores the default (one new thread per compile).
+    // Installs the executor every compile is submitted to; empty (the default) refuses every compile.
     // Setup: call before the compiler is shared with other threads. Requests submitted earlier keep their executor.
     // Queued compiles keep the compiler's internals alive, so destroying the ShaderCompiler before they run is safe.
     void Configure(Submit submit);
