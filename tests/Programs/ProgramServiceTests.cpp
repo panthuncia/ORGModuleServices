@@ -50,9 +50,9 @@ void TestEnvironment() {
 }
 
 void TestSlots() {
-    org::async::Executor executor(4);
+    org::async::TbbScheduler scheduler({ .workers = 4 });
     std::vector<std::string> errors;
-    ProgramService service({ .executor = &executor, .laneName = "test programs", .onError = [&](std::string_view message) { errors.emplace_back(message); } });
+    ProgramService service({ .scheduler = &scheduler, .laneName = "test programs", .onError = [&](std::string_view message) { errors.emplace_back(message); } });
     // No host: nothing can be built, so a desc queues nothing.
     assert(!service.Available());
     assert(!service.Queue("test", org::services::ComputeProgram::Desc{ .source = "A.hlsl" }));

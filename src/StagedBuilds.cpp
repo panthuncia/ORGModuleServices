@@ -102,7 +102,7 @@ struct StagedBuilds::Impl {
 
     explicit Impl(Desc a_desc) :
         desc(std::move(a_desc)), staged(desc.staged.begin(), desc.staged.end()), laneOnly(desc.laneOnly.begin(), desc.laneOnly.end()),
-        lane(*desc.executor, desc.lane, [this](Job& job) { RunJob(std::move(job)); }) {}
+        lane(*desc.scheduler, desc.lane, [this](Job& job) { RunJob(std::move(job)); }) {}
 
     template <class... Args>
     void Log(BuildLogLevel level, std::format_string<Args...> format, Args&&... args) const {

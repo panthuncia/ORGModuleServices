@@ -1,0 +1,148 @@
+#pragma once
+
+#include <ORGModuleServices/Async/GraphScheduler.h>
+#include <ORGModuleServices/Async/GraphSchedulingLayout.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace org::async {
+
+// A GraphScheduler on oneTBB. One fixed set of workers serves three arenas by priority:
+// - frame (high): frame-critical jobs, the serial strands (Coordinator, Scene) and ParallelFor from threads outside any arena;
+// - normal: Preparation jobs;
+// - background (low): long jobs that cannot be split (Background). At most BackgroundLimit() run at once.
+// oneTBB moves workers between arenas at task boundaries, highest priority first, so frame work never waits behind a
+// preparation queue, only behind running tasks. Workers run at normal OS priority, and at below normal while in the
+// background arena.
+//
+// The worker count is the process's CPUs (its affinity at start) less the host's hot threads, at least one. The blocking
+// lane (Streaming) has its own threads at the lowest priority, outside that count: its jobs wait on files and locks.
+// Delayed jobs wait on one timer thread, which only hands them on when they are due.
+//
+// Dispatch never runs a job inline. Exceptions a job throws go to its scope, whose Wait rethrows the first. Scope waits and
+// Shutdown are for teardown and tests, not for steady-state work.
+class TbbScheduler final : public GraphScheduler {
+    struct State;
+
+public:
+    // The classes. TaskClass::lane is always 0.
+    static constexpr TaskClass Coordinator{0, 0};  // a strand in the frame arena: one job at a time, in dispatch order
+    static constexpr TaskClass Preparation{0, 1};  // the normal arena
+    static constexpr TaskClass Scene{0, 2};        // a second strand in the frame arena
+    static constexpr TaskClass Streaming{0, 3};    // the blocking lane: file reads, program builds, work that waits on locks
+    static constexpr TaskClass Background{0, 4};   // the background arena
+    static constexpr std::size_t kDomains = 5;
+    static constexpr unsigned kDefaultStreamingWorkers = 2;
+    static constexpr GraphSchedulingLayout Layout{1, kDomains, Coordinator, Coordinator};
+    // Statistics rows: one per domain, then frame-critical jobs.
+    static constexpr std::size_t kFrameCriticalRow = kDomains;
+    static constexpr std::size_t kRows = kDomains + 1;
+    // External enqueues: buckets of their duration, bucket b holding [2^(b-1), 2^b) microseconds (bucket 0: under 1 us).
+    static constexpr std::size_t kEnqueueBuckets = 14;
+
+    // What a thread is, for Desc::onThreadStart.
+    enum class ThreadRole { Worker, Blocking, Timer };
+
+    struct Desc {
+        // Threads outside the scheduler that run most of the time (a game's main thread, a render thread). The workers are
+        // the process's CPUs less these, at least one. Ignored when workers is set.
+        unsigned hotThreads = 1;
+        // The worker count. Zero: from hotThreads.
+        unsigned workers = 0;
+        unsigned streamingWorkers = kDefaultStreamingWorkers;
+        // Thread names are "<namePrefix> task worker N", "<namePrefix> blocking worker N", "<namePrefix> scheduler timer".
+        std::string namePrefix = "ORG";
+        // Runs once on each of the scheduler's threads, before its first job: a worker at its first arena entry, the
+        // blocking and timer threads at start. For per-thread state the host's jobs need.
+        std::function<void(ThreadRole, unsigned index)> onThreadStart;
+    };
+
+    struct Statistics {
+        std::uint64_t accepted = 0, completed = 0, cancelled = 0, rejected = 0, failed = 0;
+        // Per row (kRows): queued is accepted and not yet started, delayed jobs included.
+        std::vector<std::size_t> queued, active, highWater;
+        // Dispatches from threads outside every arena, which oneTBB's market takes a lock for (cpu-scheduling.md, Q-4).
+        std::array<std::uint64_t, kEnqueueBuckets> externalEnqueues{};
+        std::uint64_t maxExternalEnqueueNanoseconds = 0;
+    };
+
+    // Cumulative statistics per ParallelFor name. A reporter takes deltas.
+    struct ParallelForStatistics {
+        std::string name;
+        std::uint64_t calls = 0;                     // calls with a_count > 0
+        std::uint64_t chunks = 0, helperChunks = 0;  // every chunk, and those another thread ran
+        // Calls whose caller still waited after its last chunk, and how long: the time other threads held the rest.
+        std::uint64_t blocked = 0;
+        std::uint64_t blockedNanoseconds = 0, maxBlockedNanoseconds = 0;  // max since start, or since the last take
+    };
+
+    // Sets oneTBB's global worker limit for the scheduler's life.
+    explicit TbbScheduler(Desc a_desc = {});
+    ~TbbScheduler() override;
+    TbbScheduler(const TbbScheduler&) = delete;
+    TbbScheduler& operator=(const TbbScheduler&) = delete;
+
+    // The worker count for a host with a_hotThreads hot threads: the process's CPUs less those, at least one.
+    [[nodiscard]] static unsigned DefaultWorkers(unsigned a_hotThreads);
+
+    [[nodiscard]] Scope CreateScope(std::string_view name) override;
+    bool Dispatch(const Scope&, TaskClass, TaskDispatch, std::string_view, Task, TaskTraceMetadata = {}) override;
+    bool DispatchAfter(const Scope&, std::chrono::steady_clock::duration, TaskClass, std::string_view, Task) override;
+
+    // A job something waits on every frame, in the frame arena. Never runs inline.
+    bool DispatchFrameCritical(const Scope& a_scope, std::string_view a_name, Task a_task);
+
+    // Runs a_body(begin, end) over [0, a_count) in chunks of a_grain, and returns once all ran. Chunks are exactly
+    // [k * grain, min(count, (k + 1) * grain)), so callers may index results by a_begin / grain. It runs in the calling
+    // job's arena; a thread outside every arena enters the frame arena (a blocking-lane thread the normal arena). The caller
+    // runs chunks itself and, while it waits, only this call's chunks. When a chunk throws, the others still run and the
+    // first exception is rethrown.
+    void ParallelFor(std::string_view a_name, std::size_t a_count, std::size_t a_grain,
+        const std::function<void(std::size_t, std::size_t)>& a_body);
+
+    // Any thread. Background jobs may use every worker while a_wide, else a quarter of them (at least one). For a host
+    // whose frame work stops, such as a loading screen (cpu-scheduling.md, Q-2).
+    void SetBackgroundWide(bool a_wide);
+    [[nodiscard]] unsigned BackgroundLimit() const noexcept;
+
+    // The worker count.
+    [[nodiscard]] unsigned Workers() const noexcept;
+    // How many of a domain's jobs run at once at most: 1 for a strand, the blocking lane's threads, an arena's workers.
+    [[nodiscard]] unsigned Workers(std::uint32_t a_domain) const noexcept;
+    // The frame arena's slots: its workers and the threads that enter it (ParallelFor callers).
+    [[nodiscard]] unsigned FrameArenaSlots() const noexcept;
+    // The calling thread's slot in the arena it is in, below that arena's slot count, or none outside every arena. One
+    // thread at a time holds a slot.
+    [[nodiscard]] static std::optional<unsigned> CurrentArenaSlot() noexcept;
+
+    // Whether the calling thread is a worker, blocking or timer thread of a TbbScheduler.
+    [[nodiscard]] static bool OnSchedulerThread() noexcept;
+    // The class of the job the calling thread runs, or none. Frame-critical jobs have none.
+    [[nodiscard]] static std::optional<TaskClass> CurrentClass() noexcept;
+
+    [[nodiscard]] Statistics GetStatistics() const;
+    // Every ParallelFor name seen so far. a_takePeaks resets each maxBlockedNanoseconds once read.
+    [[nodiscard]] std::vector<ParallelForStatistics> GetParallelForStatistics(bool a_takePeaks = false) const;
+
+    [[nodiscard]] GraphSchedulingLayout SchedulingLayout() const noexcept { return Layout; }
+    [[nodiscard]] std::uint32_t DomainCount() const noexcept { return static_cast<std::uint32_t>(kDomains); }
+    // Where ParallelFor-shaped jobs go: Preparation.
+    [[nodiscard]] TaskClass ParallelClass() const noexcept { return Preparation; }
+
+    // Teardown. Later dispatches are refused, queued and delayed jobs run as cancelled, running ones finish. Calling it from
+    // a job of this scheduler is an error.
+    void Shutdown();
+
+private:
+    std::shared_ptr<State> state;
+};
+
+} // namespace org::async

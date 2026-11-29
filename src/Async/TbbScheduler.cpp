@@ -1,0 +1,760 @@
+// TbbScheduler: three oneTBB arenas, two strands, the blocking lane, the timer thread, scopes and ParallelFor.
+#include <ORGModuleServices/Async/TbbScheduler.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <exception>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <oneapi/tbb/blocked_range.h>
+#include <oneapi/tbb/concurrent_unordered_map.h>
+#include <oneapi/tbb/global_control.h>
+#include <oneapi/tbb/info.h>
+#include <oneapi/tbb/parallel_for.h>
+#include <oneapi/tbb/partitioner.h>
+#include <oneapi/tbb/task_arena.h>
+#include <oneapi/tbb/task_scheduler_observer.h>
+
+#ifdef _WIN32
+#include <Windows.h>
+#endif
+
+#ifdef ORG_ASYNC_TRACY
+#include <tracy/Tracy.hpp>
+#define ORG_SCHEDULER_ZONE(name) ZoneScopedN(name)
+#else
+#define ORG_SCHEDULER_ZONE(name)
+#endif
+
+namespace org::async {
+
+namespace {
+
+constexpr std::uint32_t kNoClass = ~0u;
+// The frame-critical jobs' class: a row of their own, no TaskClass.
+constexpr std::uint32_t kFrameCritical = static_cast<std::uint32_t>(TbbScheduler::kDomains);
+// Threads outside the scheduler that may enter the frame arena at once (ParallelFor callers: a render thread, a main thread,
+// a submission thread). A further one waits until a slot frees.
+constexpr unsigned kFrameArenaMasters = 4;
+
+// The scheduler whose job the calling thread runs, and that job's class.
+thread_local const void* t_scheduler = nullptr;
+thread_local std::uint32_t t_class = kNoClass;
+// One of a scheduler's own threads.
+thread_local bool t_schedulerThread = false;
+// A blocking-lane thread: its ParallelFors go to the normal arena, not the frame arena.
+thread_local bool t_blockingLane = false;
+// The scheduler's arena the calling thread is in, or null. oneTBB's own thread index does not tell: a thread outside every
+// arena that enqueues is attached to an implicit arena of its own.
+thread_local const tbb::task_arena* t_arena = nullptr;
+
+enum class OsPriority { Lowest, BelowNormal, Normal, AboveNormal };
+
+// Sets the calling thread's OS priority, skipping the call when it already has it.
+void SetOsPriority(OsPriority a_priority) {
+    thread_local int applied = -1;
+    if (applied == static_cast<int>(a_priority))
+        return;
+    applied = static_cast<int>(a_priority);
+#ifdef _WIN32
+    constexpr int kWin32[]{THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_ABOVE_NORMAL};
+    SetThreadPriority(GetCurrentThread(), kWin32[applied]);
+#endif
+}
+
+void NameThread(const std::string& a_name) {
+#ifdef _WIN32
+    const std::wstring wide(a_name.begin(), a_name.end());
+    SetThreadDescription(GetCurrentThread(), wide.c_str());
+#else
+    (void)a_name;
+#endif
+}
+
+template <class T>
+void RaiseTo(std::atomic<T>& a_max, T a_value) {
+    for (T seen = a_max.load(std::memory_order_relaxed);
+         a_value > seen && !a_max.compare_exchange_weak(seen, a_value, std::memory_order_relaxed);) {}
+}
+
+std::uint64_t NanosecondsSince(std::chrono::steady_clock::time_point a_start) {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - a_start).count());
+}
+
+} // namespace
+
+// The arenas' tasks hold the state, so a worker still leaving a task never outlives it.
+struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
+    struct SchedulerScope;
+    struct Job {
+        std::shared_ptr<SchedulerScope> scope;
+        Task task;
+        std::uint32_t cls = kNoClass;  // a domain, or kFrameCritical
+    };
+    struct Timed {
+        std::chrono::steady_clock::time_point due;
+        std::uint64_t sequence = 0;
+        Job job;
+    };
+    static bool Later(const Timed& a, const Timed& b) { return a.due == b.due ? a.sequence > b.sequence : a.due > b.due; }
+
+    struct Row {
+        std::atomic<std::size_t> queued{0}, active{0}, highWater{0};
+    };
+
+    // One job at a time, in push order. The first push of an idle strand starts a drain in the frame arena, which runs
+    // every queued job and ends when the queue is empty.
+    struct Strand {
+        std::mutex mutex;
+        std::deque<Job*> queue;
+        bool draining = false;
+    };
+
+    // The background arena's jobs, at most limit running at once. The rest wait here in order.
+    struct Admission {
+        std::mutex mutex;
+        std::deque<Job*> waiting;
+        unsigned running = 0;
+        std::atomic<unsigned> limit{1};
+    };
+
+    // Enters an arena's workers: names the thread once, gives the host its start, sets the arena's OS priority.
+    class Observer final : public tbb::task_scheduler_observer {
+    public:
+        Observer(tbb::task_arena& a_arena, State& a_state, OsPriority a_priority) :
+            tbb::task_scheduler_observer(a_arena), arena(a_arena), state(a_state), priority(a_priority) {
+            observe(true);
+        }
+        ~Observer() override { observe(false); }
+        void on_scheduler_entry(bool a_worker) override {
+            if (!a_worker)
+                return;
+            t_arena = &arena;
+            state.StartWorker();
+            SetOsPriority(priority);
+        }
+        void on_scheduler_exit(bool a_worker) override {
+            if (!a_worker)
+                return;
+            t_arena = nullptr;
+            SetOsPriority(OsPriority::Normal);
+        }
+
+    private:
+        const tbb::task_arena& arena;
+        State& state;
+        OsPriority priority;
+    };
+
+    // One per ParallelFor name. Never removed.
+    struct ParallelForEntry {
+        std::string name;
+        std::atomic<std::uint64_t> calls{0}, chunks{0}, helperChunks{0}, blocked{0}, blockedNanoseconds{0}, maxBlockedNanoseconds{0};
+    };
+    struct NameHash {
+        using transparent_key_equal = std::equal_to<>;  // lookup by string_view, so no string per call
+        std::size_t operator()(std::string_view a_name) const noexcept { return std::hash<std::string_view>{}(a_name); }
+    };
+
+    Desc desc;
+    unsigned workers = 1;
+    unsigned backgroundNarrow = 1;
+    std::atomic_bool stopping{false};
+    // Accepted and not finished, delayed jobs included. Shutdown waits for zero.
+    std::atomic<std::size_t> inflight{0};
+    std::atomic<std::uint64_t> accepted{0}, completed{0}, cancelled{0}, rejected{0}, failed{0};
+    std::array<Row, kRows> rows;
+    std::array<std::atomic<std::uint64_t>, kEnqueueBuckets> externalEnqueues{};
+    std::atomic<std::uint64_t> maxExternalEnqueue{0};
+    std::atomic<unsigned> namedWorkers{0};
+    tbb::concurrent_unordered_map<std::string, std::unique_ptr<ParallelForEntry>, NameHash, std::equal_to<>> parallelFor;
+
+    std::unique_ptr<tbb::global_control> control;
+    std::unique_ptr<tbb::task_arena> frame, normal, background;
+    std::array<std::unique_ptr<Observer>, 3> observers;
+    std::array<Strand, 2> strands;  // Coordinator, Scene
+    Admission admission;
+
+    std::mutex blockingMutex;
+    std::condition_variable blockingWake;
+    std::deque<Job*> blockingQueue;
+    std::vector<std::thread> blockingThreads;
+
+    std::mutex timerMutex;
+    std::condition_variable timerWake;
+    std::vector<Timed> timers;  // a heap, earliest first (Later)
+    std::uint64_t timerSequence = 0;
+    bool timerPurge = false;  // a scope was cancelled: its timers go now, not at their deadline
+    std::thread timerThread;
+
+    std::mutex shutdownMutex;
+    bool shutDown = false;
+
+    explicit State(Desc a_desc) : desc(std::move(a_desc)) {
+        workers = desc.workers ? desc.workers : DefaultWorkers(desc.hotThreads);
+        backgroundNarrow = (std::max)(1u, workers / 4);
+        admission.limit.store(backgroundNarrow, std::memory_order_relaxed);
+        // oneTBB counts the thread that would call into it as one of the threads it allows.
+        control = std::make_unique<tbb::global_control>(tbb::global_control::max_allowed_parallelism, workers + 1);
+        frame = std::make_unique<tbb::task_arena>(static_cast<int>(workers + kFrameArenaMasters), kFrameArenaMasters,
+            tbb::task_arena::priority::high);
+        normal = std::make_unique<tbb::task_arena>(static_cast<int>(workers), 0, tbb::task_arena::priority::normal);
+        // Every worker may enter, so the limit can widen; Admission holds the narrow limit.
+        background = std::make_unique<tbb::task_arena>(static_cast<int>(workers), 0, tbb::task_arena::priority::low);
+        frame->initialize();
+        normal->initialize();
+        background->initialize();
+        observers[0] = std::make_unique<Observer>(*frame, *this, OsPriority::Normal);
+        observers[1] = std::make_unique<Observer>(*normal, *this, OsPriority::Normal);
+        observers[2] = std::make_unique<Observer>(*background, *this, OsPriority::BelowNormal);
+    }
+
+    void StartWorker() {
+        thread_local bool started = false;
+        if (started)
+            return;
+        started = true;
+        t_schedulerThread = true;
+        const unsigned index = namedWorkers.fetch_add(1, std::memory_order_relaxed);
+        NameThread(desc.namePrefix + " task worker " + std::to_string(index));
+        if (desc.onThreadStart)
+            desc.onThreadStart(ThreadRole::Worker, index);
+    }
+
+    void StartThreads() {
+        for (unsigned i = 0; i < desc.streamingWorkers; ++i)
+            blockingThreads.emplace_back([this, i] { RunBlocking(i); });
+        timerThread = std::thread([this] { RunTimer(); });
+    }
+
+    ParallelForEntry& Entry(std::string_view a_name) {
+        if (const auto found = parallelFor.find(a_name); found != parallelFor.end())
+            return *found->second;
+        auto entry = std::make_unique<ParallelForEntry>();
+        entry->name = a_name;
+        return *parallelFor.emplace(std::string(a_name), std::move(entry)).first->second;  // a racing insert of the name wins
+    }
+
+    static std::size_t RowOf(std::uint32_t a_class) { return a_class; }
+
+    // Enqueues f into an arena. From a thread outside every arena it is timed: oneTBB's market takes a lock there.
+    template <class F>
+    void Enqueue(tbb::task_arena& a_arena, F&& f) {
+        if (t_arena) {
+            a_arena.enqueue(std::forward<F>(f));
+            return;
+        }
+        ORG_SCHEDULER_ZONE("OMS.Scheduler.ExternalEnqueue");
+        const auto start = std::chrono::steady_clock::now();
+        a_arena.enqueue(std::forward<F>(f));
+        const std::uint64_t nanoseconds = NanosecondsSince(start);
+        std::size_t bucket = 0;
+        for (std::uint64_t micros = nanoseconds / 1000; micros && bucket + 1 < kEnqueueBuckets; micros >>= 1)
+            ++bucket;
+        externalEnqueues[bucket].fetch_add(1, std::memory_order_relaxed);
+        RaiseTo(maxExternalEnqueue, nanoseconds);
+    }
+
+    // Runs a job owned by the arena task that calls it. Isolated: while the job waits inside its own ParallelFor, this
+    // thread takes only that ParallelFor's chunks, never another whole job.
+    void RunIsolated(Job* a_job) {
+        std::unique_ptr<Job> owned(a_job);
+        tbb::this_task_arena::isolate([&] { Execute(*owned); });
+    }
+
+    // Where a due job goes.
+    void Route(Job* a_job) {
+        switch (a_job->cls) {
+        case Coordinator.domain:
+        case Scene.domain:
+            PushStrand(strands[a_job->cls == Coordinator.domain ? 0 : 1], a_job);
+            return;
+        case Preparation.domain:
+            Enqueue(*normal, [self = shared_from_this(), a_job] { self->RunIsolated(a_job); });
+            return;
+        case Background.domain:
+            Admit(a_job);
+            return;
+        case Streaming.domain: {
+            {
+                std::lock_guard lock(blockingMutex);
+                blockingQueue.push_back(a_job);
+            }
+            blockingWake.notify_one();
+            return;
+        }
+        default:  // frame-critical
+            Enqueue(*frame, [self = shared_from_this(), a_job] { self->RunIsolated(a_job); });
+            return;
+        }
+    }
+
+    void PushStrand(Strand& a_strand, Job* a_job) {
+        {
+            std::lock_guard lock(a_strand.mutex);
+            a_strand.queue.push_back(a_job);
+            if (a_strand.draining)
+                return;
+            a_strand.draining = true;
+        }
+        Enqueue(*frame, [self = shared_from_this(), strand = &a_strand] { self->DrainStrand(*strand); });
+    }
+
+    void DrainStrand(Strand& a_strand) {
+        for (;;) {
+            Job* job = nullptr;
+            {
+                std::lock_guard lock(a_strand.mutex);
+                if (a_strand.queue.empty()) {
+                    a_strand.draining = false;
+                    return;
+                }
+                job = a_strand.queue.front();
+                a_strand.queue.pop_front();
+            }
+            RunIsolated(job);
+        }
+    }
+
+    void Admit(Job* a_job) {
+        {
+            std::lock_guard lock(admission.mutex);
+            if (admission.running >= admission.limit.load(std::memory_order_relaxed)) {
+                admission.waiting.push_back(a_job);
+                return;
+            }
+            ++admission.running;
+        }
+        StartBackground(a_job);
+    }
+
+    void StartBackground(Job* a_job) {
+        Enqueue(*background, [self = shared_from_this(), a_job] {
+            self->RunIsolated(a_job);
+            self->ReleaseAdmission();
+        });
+    }
+
+    // A background job ended, or the limit rose: start waiting jobs up to the limit.
+    void ReleaseAdmission(bool a_ended = true) {
+        std::vector<Job*> start;
+        {
+            std::lock_guard lock(admission.mutex);
+            if (a_ended)
+                --admission.running;
+            const unsigned limit = admission.limit.load(std::memory_order_relaxed);
+            while (admission.running < limit && !admission.waiting.empty()) {
+                start.push_back(admission.waiting.front());
+                admission.waiting.pop_front();
+                ++admission.running;
+            }
+        }
+        for (Job* job : start)
+            StartBackground(job);
+    }
+
+    void RunBlocking(unsigned a_index) {
+        t_schedulerThread = true;
+        t_blockingLane = true;
+        NameThread(desc.namePrefix + " blocking worker " + std::to_string(a_index));
+        SetOsPriority(OsPriority::Lowest);
+        if (desc.onThreadStart)
+            desc.onThreadStart(ThreadRole::Blocking, a_index);
+        for (;;) {
+            Job* job = nullptr;
+            {
+                std::unique_lock lock(blockingMutex);
+                blockingWake.wait(lock, [&] { return !blockingQueue.empty() || (stopping.load() && inflight.load() == 0); });
+                if (blockingQueue.empty())
+                    return;
+                job = blockingQueue.front();
+                blockingQueue.pop_front();
+            }
+            std::unique_ptr<Job> owned(job);
+            Execute(*owned);
+        }
+    }
+
+    void RunTimer();
+
+    void WakeTimer() {
+        {
+            std::lock_guard lock(timerMutex);
+            timerPurge = true;
+        }
+        timerWake.notify_one();
+    }
+
+    void Execute(Job& a_job);
+    bool Accept(const Scope& a_scope, std::uint32_t a_class, std::chrono::steady_clock::duration a_delay, Task a_task);
+};
+
+struct TbbScheduler::State::SchedulerScope final : TaskScope {
+    std::shared_ptr<State> owner;
+    std::atomic_bool cancelled{false};
+    std::atomic<std::size_t> pending{0};  // queued, delayed and running jobs
+    // The first failure. Written when a job throws and read by Wait, both off the hot path.
+    mutable std::mutex failureMutex;
+    std::exception_ptr failure;
+    explicit SchedulerScope(std::shared_ptr<State> a_owner) : owner(std::move(a_owner)) {}
+    bool StopRequested() const noexcept override { return cancelled.load() || owner->stopping.load(); }
+    void Cancel() noexcept override {
+        cancelled.store(true);
+        owner->WakeTimer();  // its delayed jobs go now, not at their deadline
+    }
+    void Wait() const override {
+        if (t_scheduler == owner.get())
+            throw std::logic_error("a scheduler's jobs cannot wait on its scopes");
+        for (auto value = pending.load(); value != 0; value = pending.load())
+            pending.wait(value);
+        std::exception_ptr error;
+        {
+            std::lock_guard lock(failureMutex);
+            error = failure;
+        }
+        if (error)
+            std::rethrow_exception(error);
+    }
+};
+
+void TbbScheduler::State::RunTimer() {
+    t_schedulerThread = true;
+    NameThread(desc.namePrefix + " scheduler timer");
+    // It only hands due jobs on, so it may run above the workers it feeds.
+    SetOsPriority(OsPriority::AboveNormal);
+    if (desc.onThreadStart)
+        desc.onThreadStart(ThreadRole::Timer, 0);
+    std::unique_lock lock(timerMutex);
+    for (;;) {
+        std::vector<Job*> ready, dropped;
+        const bool stop = stopping.load();
+        if (timerPurge || stop) {
+            timerPurge = false;
+            std::vector<Timed> kept;
+            for (auto& timed : timers) {
+                if (stop || timed.job.scope->StopRequested())
+                    dropped.push_back(new Job(std::move(timed.job)));
+                else
+                    kept.push_back(std::move(timed));
+            }
+            timers = std::move(kept);
+            std::make_heap(timers.begin(), timers.end(), Later);
+        }
+        const auto now = std::chrono::steady_clock::now();
+        while (!timers.empty() && timers.front().due <= now) {
+            std::pop_heap(timers.begin(), timers.end(), Later);
+            ready.push_back(new Job(std::move(timers.back().job)));
+            timers.pop_back();
+        }
+        if (!ready.empty() || !dropped.empty()) {
+            lock.unlock();
+            // A dropped job runs as cancelled here: its scope is stopped, so only its captures go.
+            for (Job* job : dropped) {
+                std::unique_ptr<Job> owned(job);
+                Execute(*owned);
+            }
+            for (Job* job : ready)
+                Route(job);
+            lock.lock();
+            continue;
+        }
+        if (stop)
+            return;
+        if (timers.empty())
+            timerWake.wait(lock);
+        else
+            timerWake.wait_until(lock, timers.front().due);
+    }
+}
+
+void TbbScheduler::State::Execute(Job& a_job) {
+    auto& row = rows[RowOf(a_job.cls)];
+    row.queued.fetch_sub(1, std::memory_order_relaxed);
+    row.active.fetch_add(1, std::memory_order_relaxed);
+    auto scope = std::move(a_job.scope);
+    std::exception_ptr error;
+    const bool wasCancelled = scope->StopRequested();
+    if (!wasCancelled) {
+        const auto* previousScheduler = std::exchange(t_scheduler, this);
+        const auto previousClass = std::exchange(t_class, a_job.cls);
+        try {
+            a_job.task({[scope] { return scope->StopRequested(); }});
+        } catch (...) {
+            error = std::current_exception();
+        }
+        t_scheduler = previousScheduler;
+        t_class = previousClass;
+    }
+    // Release captured resources before signalling completion, even when the job never started.
+    a_job.task = {};
+    row.active.fetch_sub(1, std::memory_order_relaxed);
+    if (error) {
+        failed.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard lock(scope->failureMutex);
+        if (!scope->failure)
+            scope->failure = error;
+    } else if (wasCancelled) {
+        cancelled.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        completed.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (scope->pending.fetch_sub(1, std::memory_order_acq_rel) == 1)
+        scope->pending.notify_all();
+    if (inflight.fetch_sub(1) == 1) {
+        inflight.notify_all();
+        if (stopping.load()) {
+            // The blocking threads leave once nothing is in flight.
+            { std::lock_guard lock(blockingMutex); }
+            blockingWake.notify_all();
+        }
+    }
+}
+
+bool TbbScheduler::State::Accept(const Scope& a_scope, std::uint32_t a_class, std::chrono::steady_clock::duration a_delay, Task a_task) {
+    const auto own = std::dynamic_pointer_cast<SchedulerScope>(a_scope);
+    const auto now = std::chrono::steady_clock::now();
+    if (!own || own->owner.get() != this || !a_task || own->cancelled.load() ||
+        a_delay > std::chrono::steady_clock::time_point::max() - now) {
+        rejected.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    // Counted before the stop check, so Shutdown's wait for zero also covers a dispatch that races it.
+    inflight.fetch_add(1);
+    if (stopping.load()) {
+        if (inflight.fetch_sub(1) == 1)
+            inflight.notify_all();
+        rejected.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    // Counted before the job is handed on, because a worker may finish it before this returns.
+    own->pending.fetch_add(1, std::memory_order_acq_rel);
+    accepted.fetch_add(1, std::memory_order_relaxed);
+    auto& row = rows[RowOf(a_class)];
+    RaiseTo(row.highWater, row.queued.fetch_add(1, std::memory_order_relaxed) + 1);
+    if (a_delay > std::chrono::steady_clock::duration::zero()) {
+        {
+            std::lock_guard lock(timerMutex);
+            timers.push_back({now + a_delay, timerSequence++, {own, std::move(a_task), a_class}});
+            std::push_heap(timers.begin(), timers.end(), Later);
+        }
+        timerWake.notify_one();
+        return true;
+    }
+    Route(new Job{own, std::move(a_task), a_class});
+    return true;
+}
+
+unsigned TbbScheduler::DefaultWorkers(unsigned a_hotThreads) {
+    const int cpus = tbb::info::default_concurrency();
+    return cpus > static_cast<int>(a_hotThreads) ? static_cast<unsigned>(cpus) - a_hotThreads : 1u;
+}
+
+TbbScheduler::TbbScheduler(Desc a_desc) : state(std::make_shared<State>(std::move(a_desc))) {
+    state->StartThreads();
+}
+
+TbbScheduler::~TbbScheduler() { Shutdown(); }
+
+Scope TbbScheduler::CreateScope(std::string_view) {
+    return std::make_shared<State::SchedulerScope>(state);
+}
+
+bool TbbScheduler::Dispatch(const Scope& a_scope, TaskClass a_class, TaskDispatch, std::string_view a_name, Task a_task, TaskTraceMetadata) {
+    return DispatchAfter(a_scope, {}, a_class, a_name, std::move(a_task));
+}
+
+bool TbbScheduler::DispatchAfter(const Scope& a_scope, std::chrono::steady_clock::duration a_delay, TaskClass a_class, std::string_view,
+    Task a_task) {
+    if (a_class.lane != 0 || a_class.domain >= kDomains) {
+        state->rejected.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    return state->Accept(a_scope, a_class.domain, a_delay, std::move(a_task));
+}
+
+bool TbbScheduler::DispatchFrameCritical(const Scope& a_scope, std::string_view, Task a_task) {
+    return state->Accept(a_scope, kFrameCritical, {}, std::move(a_task));
+}
+
+void TbbScheduler::ParallelFor(std::string_view a_name, std::size_t a_count, std::size_t a_grain,
+    const std::function<void(std::size_t, std::size_t)>& a_body) {
+    if (!a_count)
+        return;
+    auto& entry = state->Entry(a_name);
+    entry.calls.fetch_add(1, std::memory_order_relaxed);
+    const std::size_t grain = (std::max)(a_grain, std::size_t(1));
+    const std::size_t chunks = (a_count + grain - 1) / grain;
+    entry.chunks.fetch_add(chunks, std::memory_order_relaxed);
+    if (chunks == 1) {
+        a_body(0, a_count);
+        return;
+    }
+    const auto caller = std::this_thread::get_id();
+    std::atomic<std::uint64_t> helperChunks{0};
+    // When the caller finished its last chunk. Written and read by the caller only.
+    std::chrono::steady_clock::time_point callerDone{};
+    std::mutex errorMutex;
+    std::exception_ptr error;
+    const auto run = [&] {
+        // Isolated, so a thread waiting in it takes only this call's chunks. One range of one chunk per body call: the
+        // simple partitioner splits down to the grain of 1, so the chunk boundaries are exact.
+        tbb::this_task_arena::isolate([&] {
+            tbb::parallel_for(tbb::blocked_range<std::size_t>(0, chunks, 1), [&](const tbb::blocked_range<std::size_t>& a_range) {
+                for (std::size_t chunk = a_range.begin(); chunk != a_range.end(); ++chunk) {
+                    try {
+                        a_body(chunk * grain, (std::min)(a_count, (chunk + 1) * grain));
+                    } catch (...) {
+                        std::lock_guard lock(errorMutex);
+                        if (!error)
+                            error = std::current_exception();
+                    }
+                }
+                if (std::this_thread::get_id() == caller)
+                    callerDone = std::chrono::steady_clock::now();
+                else
+                    helperChunks.fetch_add(a_range.size(), std::memory_order_relaxed);
+            }, tbb::simple_partitioner{});
+        });
+    };
+    if (t_arena) {
+        run();
+    } else {
+        auto& arena = t_blockingLane ? *state->normal : *state->frame;
+        t_arena = &arena;
+        arena.execute(run);
+        t_arena = nullptr;
+    }
+    entry.helperChunks.fetch_add(helperChunks.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    if (callerDone != std::chrono::steady_clock::time_point{}) {
+        if (const std::uint64_t blocked = NanosecondsSince(callerDone); blocked > 0) {
+            entry.blocked.fetch_add(1, std::memory_order_relaxed);
+            entry.blockedNanoseconds.fetch_add(blocked, std::memory_order_relaxed);
+            RaiseTo(entry.maxBlockedNanoseconds, blocked);
+        }
+    }
+    if (error)
+        std::rethrow_exception(error);
+}
+
+void TbbScheduler::SetBackgroundWide(bool a_wide) {
+    const unsigned limit = a_wide ? state->workers : state->backgroundNarrow;
+    if (state->admission.limit.exchange(limit, std::memory_order_relaxed) < limit)
+        state->ReleaseAdmission(false);
+}
+
+unsigned TbbScheduler::BackgroundLimit() const noexcept { return state->admission.limit.load(std::memory_order_relaxed); }
+
+unsigned TbbScheduler::Workers() const noexcept { return state->workers; }
+
+unsigned TbbScheduler::Workers(std::uint32_t a_domain) const noexcept {
+    switch (a_domain) {
+    case Coordinator.domain:
+    case Scene.domain:
+        return 1;
+    case Preparation.domain:
+        return state->workers;
+    case Streaming.domain:
+        return state->desc.streamingWorkers;
+    case Background.domain:
+        return BackgroundLimit();
+    default:
+        return 0;
+    }
+}
+
+unsigned TbbScheduler::FrameArenaSlots() const noexcept { return state->workers + kFrameArenaMasters; }
+
+std::optional<unsigned> TbbScheduler::CurrentArenaSlot() noexcept {
+    const int slot = tbb::this_task_arena::current_thread_index();
+    if (!t_arena || slot == tbb::task_arena::not_initialized)
+        return std::nullopt;
+    return static_cast<unsigned>(slot);
+}
+
+bool TbbScheduler::OnSchedulerThread() noexcept { return t_schedulerThread; }
+
+std::optional<TaskClass> TbbScheduler::CurrentClass() noexcept {
+    if (t_class >= kDomains)
+        return std::nullopt;
+    return TaskClass{0, t_class};
+}
+
+TbbScheduler::Statistics TbbScheduler::GetStatistics() const {
+    Statistics stats;
+    stats.accepted = state->accepted.load();
+    stats.completed = state->completed.load();
+    stats.cancelled = state->cancelled.load();
+    stats.rejected = state->rejected.load();
+    stats.failed = state->failed.load();
+    stats.queued.resize(kRows);
+    stats.active.resize(kRows);
+    stats.highWater.resize(kRows);
+    for (std::size_t r = 0; r < kRows; ++r) {
+        stats.queued[r] = state->rows[r].queued.load(std::memory_order_relaxed);
+        stats.active[r] = state->rows[r].active.load(std::memory_order_relaxed);
+        stats.highWater[r] = state->rows[r].highWater.load(std::memory_order_relaxed);
+    }
+    for (std::size_t b = 0; b < kEnqueueBuckets; ++b)
+        stats.externalEnqueues[b] = state->externalEnqueues[b].load(std::memory_order_relaxed);
+    stats.maxExternalEnqueueNanoseconds = state->maxExternalEnqueue.load(std::memory_order_relaxed);
+    return stats;
+}
+
+std::vector<TbbScheduler::ParallelForStatistics> TbbScheduler::GetParallelForStatistics(bool a_takePeaks) const {
+    std::vector<ParallelForStatistics> result;
+    for (const auto& item : state->parallelFor) {  // safe beside concurrent inserts
+        const auto& entry = item.second;
+        auto& out = result.emplace_back();
+        out.name = entry->name;
+        out.calls = entry->calls.load(std::memory_order_relaxed);
+        out.chunks = entry->chunks.load(std::memory_order_relaxed);
+        out.helperChunks = entry->helperChunks.load(std::memory_order_relaxed);
+        out.blocked = entry->blocked.load(std::memory_order_relaxed);
+        out.blockedNanoseconds = entry->blockedNanoseconds.load(std::memory_order_relaxed);
+        out.maxBlockedNanoseconds = a_takePeaks ? entry->maxBlockedNanoseconds.exchange(0, std::memory_order_relaxed)
+                                                : entry->maxBlockedNanoseconds.load(std::memory_order_relaxed);
+    }
+    return result;
+}
+
+void TbbScheduler::Shutdown() {
+    if (t_scheduler == state.get())
+        throw std::logic_error("a scheduler's shutdown must run outside its jobs");
+    std::lock_guard shutdownLock(state->shutdownMutex);
+    if (state->shutDown)
+        return;
+    {
+        // Under the timer's lock, so the timer either sees the stop or is already waiting for this wake.
+        std::lock_guard lock(state->timerMutex);
+        state->stopping.store(true);
+    }
+    // The timer drops its jobs as cancelled and leaves.
+    state->timerWake.notify_one();
+    state->timerThread.join();
+    // Queued jobs run as cancelled now, since every scope reports stopped.
+    for (auto value = state->inflight.load(); value != 0; value = state->inflight.load())
+        state->inflight.wait(value);
+    {
+        std::lock_guard lock(state->blockingMutex);
+    }
+    state->blockingWake.notify_all();
+    for (auto& thread : state->blockingThreads)
+        thread.join();
+    for (auto& observer : state->observers)
+        observer.reset();
+    state->frame->terminate();
+    state->normal->terminate();
+    state->background->terminate();
+    state->control.reset();
+    state->shutDown = true;
+}
+
+} // namespace org::async

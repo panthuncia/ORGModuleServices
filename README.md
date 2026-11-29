@@ -11,10 +11,10 @@ Provided services:
 - One-shot asynchronous pipeline builds (`BuildPipeline`) and live pipeline slots for hot reload, with pinned versions and retirement (`PipelineRegistry`). Graph builds that pin a generation, carried in a recording tag (`PipelinePins`, `VersionFor`).
 - Stage reflection (`ShaderReflection.h`): inputs, used bindings, constant buffer members and outputs of DXC's SPIR-V (read word by word) and DXIL (through the loaded dxcompiler.dll, on Windows), with DXIL registers shifted onto the host's SPIR-V binding numbers. Tests: `tests/Reflection`.
 - Runtime-compiled programs (`Programs/`): `ComputeProgram` (a `ComputeKernel`) and `RasterProgram`, built from HLSL by
-  the shader compiler into live pipeline slots, and `ProgramService`, which builds them several at once on an executor
+  the shader compiler into live pipeline slots, and `ProgramService`, which builds them several at once on a scheduler
   and gates on them without waiting. The host gives the shader root, the backend, its defines and the pipeline version
   a recording binds through `ProgramEnvironment` (`Programs/ProgramBuild.h`).
-- Staged graph builds off the owner thread (`StagedBuilds`): rebuild requests are built on an executor lane, attached or staged at frame boundaries, and staged sets attach as one. Extensions defer work to a build's staging, attach or failure (`BuildContext.h`). Immutable build inputs with a serial, and which one is built and which attached (`BuildInputs.h`).
+- Staged graph builds off the owner thread (`StagedBuilds`): rebuild requests are built on a scheduler lane, attached or staged at frame boundaries, and staged sets attach as one. Extensions defer work to a build's staging, attach or failure (`BuildContext.h`). Immutable build inputs with a serial, and which one is built and which attached (`BuildInputs.h`).
 - Header-only async primitives: serialized task pumps, leased immutable array slots, and a bounded single-producer/single-consumer publication exchange.
 - Header-only containers in `Async/`: a latest-wins mailbox for any number of producers (`LatestSlot`), a lossless single-producer log with several consumer cursors (`PublicationLog`), generational slot tables freed after their last reference (`SlotTable`), and kept arrays: copy-on-write chunked arrays with change journals, so each mirroring buffer is sent only what it lacks (`KeptState.h`).
 - A host frame clock with the host's slot count (`Async/FrameClock.h`), a starvation rule for work asked for with no new input (`Async/StarvationWatch.h`), and a violation policy that makes rule violations fatal or counted (`ViolationPolicy.h`).
@@ -36,17 +36,19 @@ CPU-only consumers needing the compiled identity service include
 This static runtime must have one owner when exchanging identities across DLLs;
 independently linked copies do not provide cross-module uniqueness.
 
-The thread-pool scheduler is `ORGModuleServices::AsyncExecutor` (`cmake/AsyncExecutor.cmake`, CPU only, needs TBB):
+The scheduler is `ORGModuleServices::AsyncScheduler` (`cmake/AsyncScheduler.cmake`, CPU only, needs oneTBB):
 
-- `Async/Executor.h`: `org::async::Executor`, a `GraphScheduler` with per-domain worker pools, unbounded queues, timers,
-  cancellable scopes, `ParallelFor` with priority-boosted helpers, and frame-critical jobs that go first and can have
-  threads of their own. The domains, worker counts, thread start hook and priority callbacks come from `Executor::Desc`;
-  the default layout has a coordinator thread, a parallel pool, a serial thread and a small blocking pool.
+- `Async/TbbScheduler.h`: `org::async::TbbScheduler`, a `GraphScheduler` on oneTBB. One fixed set of workers (the
+  process's CPUs less the host's hot threads) serves three arenas by priority: frame (frame-critical jobs, the
+  Coordinator and Scene strands, ParallelFor from threads outside every arena), normal (Preparation) and background
+  (Background, a quarter of the workers unless widened). Streaming jobs run on a small blocking lane outside the worker
+  count; delayed jobs wait on one timer thread. Cancellable scopes; `ParallelFor` with exact chunks, run in the caller's
+  arena with the caller taking part.
 - `Async/Lanes.h`: `Lane` (one serial pass at a time, wakes coalesce), `JobLane<Job>` (posted jobs in order) and
-  `MakeLane` (a lane for the process's life), on an executor. `PlanWaitingPool` sizes a pool whose jobs wait for other
+  `MakeLane` (a lane for the process's life), on a scheduler. `PlanWaitingPool` sizes a pool whose jobs wait for other
   work in the same domain, so that work always has a thread.
-- `Async/ExecutorTaskService.h` (in `ORGModuleServices`, which links OpenRenderGraph): OpenRenderGraph's `ITaskService`
-  over an executor. A task that throws is reported through the host's `onTaskError` callback.
+- `Async/SchedulerTaskService.h` (in `ORGModuleServices`, which links OpenRenderGraph): OpenRenderGraph's `ITaskService`
+  over a scheduler. A task that throws is reported through the host's `onTaskError` callback.
 The CPU sphere cull (`Cpu/SphereCull.h`) is the separate `ORGModuleServices::SphereCull`
 target, from `cmake/SphereCull.cmake`. It tests sphere columns against a plane set with
 SSE2, AVX2 or AVX-512 kernels, picked at run time from CPUID, and every kernel gives the

@@ -1,7 +1,7 @@
 @PACKAGE_INIT@
 include(CMakeFindDependencyMacro)
 find_dependency(ORGAsyncRuntime CONFIG)
-find_dependency(ORGAsyncExecutor CONFIG)
+find_dependency(ORGAsyncScheduler CONFIG)
 find_dependency(BasicRHI CONFIG)
 find_dependency(OpenRenderGraph CONFIG)
 find_dependency(zstd CONFIG)

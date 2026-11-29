@@ -1,6 +1,6 @@
-// The OpenRenderGraph task service over the executor: where each priority runs, scope counting, delays, ParallelFor and
+// The OpenRenderGraph task service over the scheduler: where each priority runs, scope counting, delays, ParallelFor and
 // the report of a task that throws.
-#include <ORGModuleServices/Async/ExecutorTaskService.h>
+#include <ORGModuleServices/Async/SchedulerTaskService.h>
 
 #include <algorithm>
 #include <atomic>
@@ -14,16 +14,25 @@
 #include <thread>
 #include <vector>
 
-using Executor = org::async::Executor;
+using Scheduler = org::async::TbbScheduler;
 using org::runtime::TaskPriority;
 using namespace std::chrono_literals;
 
 namespace {
 
-// The domain of the executor thread this is, from its ThreadStart.
-thread_local std::uint32_t threadDomain = ~0u;
+Scheduler::Desc Workers(unsigned a_workers)
+{
+    Scheduler::Desc desc;
+    desc.workers = a_workers;
+    return desc;
+}
 
-void NoteDomain(org::async::TaskClass a_class, unsigned) { threadDomain = a_class.domain; }
+// The class of the job running here, or the frame-critical row.
+std::uint32_t RunningClass()
+{
+    const auto current = Scheduler::CurrentClass();
+    return current ? current->domain : static_cast<std::uint32_t>(Scheduler::kFrameCriticalRow);
+}
 
 template <class T>
 T Ready(std::future<T>& future)
@@ -57,10 +66,10 @@ public:
 // A throwing task is reported through the callback, counts as finished, and leaves its scope.
 void TestThrowReport()
 {
-    Executor executor(2);
+    Scheduler scheduler(Workers(2));
     std::mutex errorsMutex;
     std::vector<std::string> errors;
-    const auto service = org::async::CreateExecutorTaskService(executor, { [&](std::string_view a_error) {
+    const auto service = org::async::CreateSchedulerTaskService(scheduler, { [&](std::string_view a_error) {
         std::lock_guard lock(errorsMutex);
         errors.emplace_back(a_error);
     } });
@@ -73,8 +82,8 @@ void TestThrowReport()
         std::sort(errors.begin(), errors.end());
         assert((errors == std::vector<std::string>{ "other threw", "standard threw: boom" }));
     }
-    // Reported, so the executor saw them finish.
-    assert(Eventually([&] { return executor.GetStatistics().completed == 2; }) && executor.GetStatistics().failed == 0);
+    // Reported, so the scheduler saw them finish.
+    assert(Eventually([&] { return scheduler.GetStatistics().completed == 2; }) && scheduler.GetStatistics().failed == 0);
     // The service still runs work after a report.
     std::atomic_bool ran{ false };
     assert(service->Submit(scope, TaskPriority::Background, "after", [&] { ran = true; }));
@@ -82,59 +91,47 @@ void TestThrowReport()
     assert(ran.load());
 }
 
-// Without a callback, the exception goes to the executor, which counts a failed task; the scope is still left.
+// Without a callback, the exception goes to the scheduler, which counts a failed task; the scope is still left.
 void TestThrowUnreported()
 {
-    Executor executor(1);
-    const auto service = org::async::CreateExecutorTaskService(executor);
+    Scheduler scheduler(Workers(1));
+    const auto service = org::async::CreateSchedulerTaskService(scheduler);
     const auto scope = service->CreateScope("unreported");
     assert(service->Submit(scope, TaskPriority::Streaming, "throws", [] { throw std::runtime_error("boom"); }));
     scope->Wait();
-    assert(Eventually([&] { return executor.GetStatistics().failed == 1; }));
+    assert(Eventually([&] { return scheduler.GetStatistics().failed == 1; }));
 }
 
-// Frame-critical work takes the frame-critical queue, so a frame-critical thread runs it while the parallel pool is busy.
-// Streaming and background work run on the parallel domain, never on the blocking domain.
+// Frame-critical work goes to the frame arena, ahead of queued preparation work. Streaming and background work run in
+// Preparation, never on the blocking lane, and so does delayed frame-critical work.
 void TestRouting()
 {
-    Executor executor(1, NoteDomain, {}, 1);
-    const auto service = org::async::CreateExecutorTaskService(executor);
+    Scheduler scheduler(Workers(1));
+    const auto service = org::async::CreateSchedulerTaskService(scheduler);
     const auto scope = service->CreateScope("routing");
     for (const auto priority : { TaskPriority::Streaming, TaskPriority::Background }) {
         std::promise<std::uint32_t> domain;
         auto ranOn = domain.get_future();
-        assert(service->Submit(scope, priority, "parallel", [&] { domain.set_value(threadDomain); }));
-        assert(Ready(ranOn) == Executor::Preparation.domain);
+        assert(service->Submit(scope, priority, "parallel", [&] { domain.set_value(RunningClass()); }));
+        assert(Ready(ranOn) == Scheduler::Preparation.domain);
     }
-    // Hold the one parallel worker.
-    std::promise<void> release, held;
-    const auto gate = release.get_future().share();
-    auto holding = held.get_future();
-    assert(service->Submit(scope, TaskPriority::Streaming, "holding", [&] {
-        held.set_value();
-        gate.wait();
-    }));
-    Ready(holding);
     std::promise<std::uint32_t> critical;
     auto criticalOn = critical.get_future();
-    assert(service->Submit(scope, TaskPriority::FrameCritical, "critical", [&] { critical.set_value(threadDomain); }));
-    assert(Ready(criticalOn) == Executor::FrameCriticalThread.domain);
-    // A delayed frame-critical task goes to the parallel domain's ordinary queue, behind the held worker.
-    std::atomic_bool delayedRan{ false };
-    assert(service->ScheduleAfter(scope, 1ms, TaskPriority::FrameCritical, "delayed critical", [&] { delayedRan = true; }));
-    std::this_thread::sleep_for(20ms);
-    assert(!delayedRan.load());
-    release.set_value();
+    assert(service->Submit(scope, TaskPriority::FrameCritical, "critical", [&] { critical.set_value(RunningClass()); }));
+    assert(Ready(criticalOn) == Scheduler::kFrameCriticalRow);
+    std::promise<std::uint32_t> delayed;
+    auto delayedOn = delayed.get_future();
+    assert(service->ScheduleAfter(scope, 1ms, TaskPriority::FrameCritical, "delayed critical", [&] { delayed.set_value(RunningClass()); }));
+    assert(Ready(delayedOn) == Scheduler::Preparation.domain);
     scope->Wait();
-    assert(delayedRan.load());
 }
 
 // Scopes count queued and running tasks; a cancelled scope refuses new work and drops what has not started; foreign scopes
 // and empty tasks are refused; a null scope is accepted.
 void TestScopes()
 {
-    Executor executor(1);
-    const auto service = org::async::CreateExecutorTaskService(executor);
+    Scheduler scheduler(Workers(1));
+    const auto service = org::async::CreateSchedulerTaskService(scheduler);
     const auto scope = service->CreateScope("scope");
     std::promise<void> release, held;
     const auto gate = release.get_future().share();
@@ -172,8 +169,8 @@ void TestScopes()
 // Every index once; ParallelForLimited makes at most the given number of chunks.
 void TestParallelFor()
 {
-    Executor executor(3);
-    const auto service = org::async::CreateExecutorTaskService(executor);
+    Scheduler scheduler(Workers(3));
+    const auto service = org::async::CreateSchedulerTaskService(scheduler);
     std::vector<std::atomic_uint> hits(1000);
     service->ParallelFor("all", hits.size(), [&](std::size_t a_index) { hits[a_index].fetch_add(1); });
     for (const auto& hit : hits)
@@ -183,7 +180,7 @@ void TestParallelFor()
     for (const auto& hit : limited)
         assert(hit.load() == 1);
     service->ParallelFor("empty", 0, [](std::size_t) { assert(false); });
-    for (const auto& stats : executor.GetParallelForStatistics()) {
+    for (const auto& stats : scheduler.GetParallelForStatistics()) {
         if (stats.name == "limited")
             assert(stats.chunks == 3);
         if (stats.name == "all")

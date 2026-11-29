@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ORGModuleServices/Async/Executor.h>
+#include <ORGModuleServices/Async/TbbScheduler.h>
 #include <ORGModuleServices/Async/SerializedTaskPump.h>
 
 #include <atomic>
@@ -17,16 +17,16 @@ namespace org::async {
 // What a lane runs on.
 struct LaneDesc {
     std::string name;
-    TaskClass taskClass = Executor::Preparation;
+    TaskClass taskClass = TbbScheduler::Preparation;
     TaskDispatch dispatch = TaskDispatch::Cpu;
     // Runs when the lane stops by itself: its task was refused, or its drain threw. Empty: the lane stops silently.
     std::function<void()> refused;
 };
 
-// Where a pool of lanes runs when its jobs wait for other work on the same executor, such as builds that wait for their
+// Where a pool of lanes runs when its jobs wait for other work on the same scheduler, such as builds that wait for their
 // compiles. The dependency is stated, so the pool never takes every thread the work it waits for needs.
 struct WaitingPoolPlan {
-    TaskClass taskClass = Executor::Preparation;
+    TaskClass taskClass = TbbScheduler::Preparation;
     unsigned lanes = 1;
     // The jobs run in the domain of the work they wait for.
     bool shared = false;
@@ -35,14 +35,14 @@ struct WaitingPoolPlan {
 // The jobs run on runOn and wait for work in waitsOnDomain. When that is runOn's domain and it has two or more workers, the
 // pool takes at most half of them, so the work waited for always has a thread. With one worker there, a single lane runs on
 // fallback, which must be another domain. When the domains differ, the pool takes every worker of runOn's domain.
-WaitingPoolPlan PlanWaitingPool(const Executor& executor, TaskClass runOn, std::uint32_t waitsOnDomain, TaskClass fallback);
+WaitingPoolPlan PlanWaitingPool(const TbbScheduler& scheduler, TaskClass runOn, std::uint32_t waitsOnDomain, TaskClass fallback);
 
-// A lane: a_drain runs one pass at a time on an executor. Wakes coalesce, and a wake during a pass runs one more.
+// A lane: a_drain runs one pass at a time on a scheduler. Wakes coalesce, and a wake during a pass runs one more.
 // It has its own scope, so Stop drops its queued pass and waits for a running one.
 class Lane {
 public:
-    // The executor must outlive the lane.
-    Lane(Executor& a_executor, LaneDesc a_desc, std::function<void()> a_drain);
+    // The scheduler must outlive the lane.
+    Lane(TbbScheduler& a_scheduler, LaneDesc a_desc, std::function<void()> a_drain);
     // Stops the lane. Never destroy it on the lane itself.
     ~Lane();
     Lane(const Lane&) = delete;
@@ -62,7 +62,7 @@ public:
     void Stop();
 
 private:
-    Executor& executor;
+    TbbScheduler& scheduler;
     LaneDesc desc;
     Scope scope;
     std::atomic<bool> stopped{false};
@@ -70,16 +70,16 @@ private:
 };
 
 // A lane that lives as long as the process: it is never destroyed. Use it for work that a completion may still wake while
-// the process tears down. The executor must never be destroyed either. Returns its pump.
-SerializedTaskPump& MakeLane(Executor& a_executor, LaneDesc a_desc, std::function<void()> a_drain);
+// the process tears down. The scheduler must never be destroyed either. Returns its pump.
+SerializedTaskPump& MakeLane(TbbScheduler& a_scheduler, LaneDesc a_desc, std::function<void()> a_drain);
 
 // A lane with a queue: each posted job runs once, in post order, one at a time.
 // Stop drops the queued jobs and waits for a running one.
 template <class Job>
 class JobLane {
 public:
-    JobLane(Executor& a_executor, LaneDesc a_desc, std::function<void(Job&)> a_run) :
-        run(std::move(a_run)), lane(a_executor, std::move(a_desc), [this] { Drain(); }) {}
+    JobLane(TbbScheduler& a_scheduler, LaneDesc a_desc, std::function<void(Job&)> a_run) :
+        run(std::move(a_run)), lane(a_scheduler, std::move(a_desc), [this] { Drain(); }) {}
     ~JobLane() { Stop(); }
     JobLane(const JobLane&) = delete;
     JobLane& operator=(const JobLane&) = delete;
