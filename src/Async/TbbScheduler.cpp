@@ -263,9 +263,7 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
             const unsigned free = DefaultWorkers(desc.hotThreads);
             workers = free > desc.hostThreads ? free - desc.hostThreads : 1u;
         }
-        // An enqueue into an idle arena calls in as many workers as the arena has slots, and each searches for work before it
-        // sleeps. So the arenas that take single jobs are narrow: the workers that a burst of small jobs wakes are the ones
-        // it can use (the census, 2026-11-29: 14-wide arenas kept about 4 cores of workers searching uncapped).
+        // Each runner calls in one worker, so a class's limit caps how many workers a burst of small jobs wakes.
         frameJobs = (std::max)(2u, workers / 4);
         preparationJobs = (std::max)(2u, workers / 2);
         backgroundNarrow = (std::max)(1u, workers / 4);
@@ -340,13 +338,11 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
         t_schedulerThread = true;
         const unsigned index = namedWorkers.fetch_add(1, std::memory_order_relaxed);
         NameThread(desc.namePrefix + " task worker " + std::to_string(index));
-        if (desc.onThreadStart)
-            desc.onThreadStart(ThreadRole::Worker, index);
     }
 
     void StartThreads() {
         for (unsigned i = 0; i < desc.streamingWorkers; ++i)
-            blocking.threads.emplace_back([this, i] { RunLane(blocking, ThreadRole::Blocking, i); });
+            blocking.threads.emplace_back([this, i] { RunBlocking(i); });
         for (unsigned i = 0; i < desc.hostThreads; ++i)
             hosts.threads.emplace_back([this, i] { RunHost(i); });
         timerThread = std::thread([this] { RunTimer(); });
@@ -359,8 +355,6 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
         entry->name = a_name;
         return *parallelFor.emplace(std::string(a_name), std::move(entry)).first->second;  // a racing insert of the name wins
     }
-
-    static std::size_t RowOf(std::uint32_t a_class) { return a_class; }
 
     // Enqueues f into an arena. From a thread outside every arena it is timed: oneTBB's market takes a lock there.
     template <class F>
@@ -421,7 +415,7 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
             ++a_pool.waiting;
             ++a_pool.unstarted;
             runnersUnstarted.fetch_add(1, std::memory_order_relaxed);
-            rows[RowOf(a_pool.cls)].runnerStarts.fetch_add(1, std::memory_order_relaxed);
+            rows[a_pool.cls].runnerStarts.fetch_add(1, std::memory_order_relaxed);
             cover.lanes[cover.count++] = a_pool.freeLanes.back();
             a_pool.freeLanes.pop_back();
         }
@@ -496,7 +490,8 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
     // Where a due job goes.
     void Route(Job* a_job) {
         a_job->routed = std::chrono::steady_clock::now();
-        rows[RowOf(a_job->cls)].ready.fetch_add(1, std::memory_order_relaxed);
+        if (desc.sampleOccupancy)
+            rows[a_job->cls].ready.fetch_add(1, std::memory_order_relaxed);
         switch (a_job->cls) {
         case Coordinator.domain:
         case Scene.domain:
@@ -565,22 +560,20 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
     }
 
     // A blocking-lane thread, at the lowest priority.
-    void RunLane(ThreadLane& a_lane, ThreadRole a_role, unsigned a_index) {
+    void RunBlocking(unsigned a_index) {
         t_schedulerThread = true;
         t_blockingLane = true;
         NameThread(desc.namePrefix + " blocking worker " + std::to_string(a_index));
         SetOsPriority(OsPriority::Lowest);
-        if (desc.onThreadStart)
-            desc.onThreadStart(a_role, a_index);
         for (;;) {
             Job* job = nullptr;
             {
-                std::unique_lock lock(a_lane.mutex);
-                a_lane.wake.wait(lock, [&] { return !a_lane.queue.empty() || (stopping.load() && inflight.load() == 0); });
-                if (a_lane.queue.empty())
+                std::unique_lock lock(blocking.mutex);
+                blocking.wake.wait(lock, [&] { return !blocking.queue.empty() || (stopping.load() && inflight.load() == 0); });
+                if (blocking.queue.empty())
                     return;
-                job = a_lane.queue.front();
-                a_lane.queue.pop_front();
+                job = blocking.queue.front();
+                blocking.queue.pop_front();
             }
             std::unique_ptr<Job> owned(job);
             Execute(*owned);
@@ -595,8 +588,6 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
         t_hostThread = true;
         NameThread(desc.namePrefix + " host worker " + std::to_string(a_index));
         SetOsPriority(OsPriority::Normal);
-        if (desc.onThreadStart)
-            desc.onThreadStart(ThreadRole::Host, a_index);
         Pool& pool = preparationPool;
         for (;;) {
             Job* job = nullptr;
@@ -632,29 +623,36 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
                     if (stopping.load() && inflight.load() == 0)
                         return;
                     ++hostsIdle;
-                    hostsIdleNow.store(hostsIdle, std::memory_order_relaxed);
+                    if (desc.sampleOccupancy)
+                        hostsIdleNow.store(hostsIdle, std::memory_order_relaxed);
                     hosts.wake.wait(lock);
                     --hostsIdle;
-                    hostsIdleNow.store(hostsIdle, std::memory_order_relaxed);
+                    if (desc.sampleOccupancy)
+                        hostsIdleNow.store(hostsIdle, std::memory_order_relaxed);
                 }
             }
             Start(pool, cover);
             std::unique_ptr<Job> owned(job);
             const auto start = std::chrono::steady_clock::now();
+            const bool sample = desc.sampleOccupancy;
             if (preparation) {
-                hostsInPreparationNow.fetch_add(1, std::memory_order_relaxed);
+                if (sample)
+                    hostsInPreparationNow.fetch_add(1, std::memory_order_relaxed);
                 t_hostPreparation = true;
                 Execute(*owned);
                 t_hostPreparation = false;
-                hostsInPreparationNow.fetch_sub(1, std::memory_order_relaxed);
+                if (sample)
+                    hostsInPreparationNow.fetch_sub(1, std::memory_order_relaxed);
                 hostPreparationJobs.fetch_add(1, std::memory_order_relaxed);
                 hostPreparationNanoseconds.fetch_add(NanosecondsSince(start), std::memory_order_relaxed);
                 std::lock_guard lock(hosts.mutex);
                 --hostsInPreparation;
             } else {
-                hostsInHostJobs.fetch_add(1, std::memory_order_relaxed);
+                if (sample)
+                    hostsInHostJobs.fetch_add(1, std::memory_order_relaxed);
                 Execute(*owned);
-                hostsInHostJobs.fetch_sub(1, std::memory_order_relaxed);
+                if (sample)
+                    hostsInHostJobs.fetch_sub(1, std::memory_order_relaxed);
                 hostJobNanoseconds.fetch_add(NanosecondsSince(start), std::memory_order_relaxed);
             }
         }
@@ -708,8 +706,6 @@ void TbbScheduler::State::RunTimer() {
     NameThread(desc.namePrefix + " scheduler timer");
     // It only hands due jobs on, so it may run above the workers it feeds.
     SetOsPriority(OsPriority::AboveNormal);
-    if (desc.onThreadStart)
-        desc.onThreadStart(ThreadRole::Timer, 0);
     std::unique_lock lock(timerMutex);
     for (;;) {
         std::vector<Job*> ready, dropped;
@@ -784,11 +780,12 @@ void TbbScheduler::State::SampleOccupancy() {
 }
 
 void TbbScheduler::State::Execute(Job& a_job) {
-    auto& row = rows[RowOf(a_job.cls)];
+    auto& row = rows[a_job.cls];
     const auto start = std::chrono::steady_clock::now();
     row.queued.fetch_sub(1, std::memory_order_relaxed);
     if (a_job.routed != std::chrono::steady_clock::time_point{}) {
-        row.ready.fetch_sub(1, std::memory_order_relaxed);
+        if (desc.sampleOccupancy)
+            row.ready.fetch_sub(1, std::memory_order_relaxed);
         const std::uint64_t waited = NanosecondsBetween(a_job.routed, start);
         row.waitNanoseconds.fetch_add(waited, std::memory_order_relaxed);
         RaiseTo(row.maxWaitNanoseconds, waited);
@@ -836,7 +833,7 @@ void TbbScheduler::State::Execute(Job& a_job) {
 }
 
 bool TbbScheduler::State::Accept(const Scope& a_scope, std::uint32_t a_class, std::chrono::steady_clock::duration a_delay, Task a_task, bool a_first) {
-    const auto own = std::dynamic_pointer_cast<SchedulerScope>(a_scope);
+    auto own = std::dynamic_pointer_cast<SchedulerScope>(a_scope);
     const auto now = std::chrono::steady_clock::now();
     if (!own || own->owner.get() != this || !a_task || own->cancelled.load() ||
         a_delay > std::chrono::steady_clock::time_point::max() - now) {
@@ -854,18 +851,18 @@ bool TbbScheduler::State::Accept(const Scope& a_scope, std::uint32_t a_class, st
     // Counted before the job is handed on, because a worker may finish it before this returns.
     own->pending.fetch_add(1, std::memory_order_acq_rel);
     accepted.fetch_add(1, std::memory_order_relaxed);
-    auto& row = rows[RowOf(a_class)];
+    auto& row = rows[a_class];
     RaiseTo(row.highWater, row.queued.fetch_add(1, std::memory_order_relaxed) + 1);
     if (a_delay > std::chrono::steady_clock::duration::zero()) {
         {
             std::lock_guard lock(timerMutex);
-            timers.push_back({now + a_delay, timerSequence++, {own, std::move(a_task), a_class}});
+            timers.push_back({now + a_delay, timerSequence++, {std::move(own), std::move(a_task), a_class}});
             std::push_heap(timers.begin(), timers.end(), Later);
         }
         timerWake.notify_one();
         return true;
     }
-    Route(new Job{own, std::move(a_task), a_class, a_first});
+    Route(new Job{std::move(own), std::move(a_task), a_class, a_first});
     return true;
 }
 

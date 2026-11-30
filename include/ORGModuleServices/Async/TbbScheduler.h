@@ -46,11 +46,11 @@ class TbbScheduler final : public GraphScheduler {
 
 public:
     // The classes. TaskClass::lane is always 0.
-    static constexpr TaskClass Coordinator{0, 0};  // a strand in the frame arena: one job at a time, in dispatch order
-    static constexpr TaskClass Preparation{0, 1};  // the normal arena
-    static constexpr TaskClass Scene{0, 2};        // a second strand in the frame arena
+    static constexpr TaskClass Coordinator{0, 0};  // a strand: one job at a time, in dispatch order, at high priority
+    static constexpr TaskClass Preparation{0, 1};  // runners at normal priority
+    static constexpr TaskClass Scene{0, 2};        // a second strand
     static constexpr TaskClass Streaming{0, 3};    // the blocking lane: file reads, program builds, work that waits on locks
-    static constexpr TaskClass Background{0, 4};   // the background arena
+    static constexpr TaskClass Background{0, 4};   // runners at low priority
     static constexpr std::size_t kDomains = 5;
     static constexpr unsigned kDefaultStreamingWorkers = 2;
     static constexpr GraphSchedulingLayout Layout{1, kDomains, Coordinator, Coordinator};
@@ -61,12 +61,9 @@ public:
     // External enqueues: buckets of their duration, bucket b holding [2^(b-1), 2^b) microseconds (bucket 0: under 1 us).
     static constexpr std::size_t kEnqueueBuckets = 14;
 
-    // What a thread is, for Desc::onThreadStart.
-    enum class ThreadRole { Worker, Blocking, Timer, Host };
-
     struct Desc {
         // Threads outside the scheduler that run most of the time (a game's main thread, a render thread). The workers are
-        // the process's CPUs less these, at least one. Ignored when workers is set.
+        // the process's CPUs less these and the host threads, at least one. Ignored when workers is set.
         unsigned hotThreads = 1;
         // The worker count. Zero: the process's CPUs less hotThreads and hostThreads.
         unsigned workers = 0;
@@ -80,11 +77,9 @@ public:
         // job may run for milliseconds, and the host's jobs (a game's frame jobs) are waited for every frame. Ignored with
         // no host threads; at least one host thread always may take them.
         unsigned hostThreadsKeptFree = 1;
-        // The timer thread samples the scheduler's occupancy every millisecond (Statistics::occupancy). A diagnostic.
+        // The timer thread samples the scheduler's occupancy every millisecond (Statistics::occupancy). A diagnostic; the
+        // counts only it reads are kept only with it on.
         bool sampleOccupancy = false;
-        // Runs once on each of the scheduler's threads, before its first job: a worker at its first arena entry, the
-        // blocking, host and timer threads at start. For per-thread state the host's jobs need.
-        std::function<void(ThreadRole, unsigned index)> onThreadStart;
     };
 
     // Desc::sampleOccupancy's counts: samples, and in how many of them a kind of thread sat idle while work it could take
@@ -146,7 +141,7 @@ public:
     bool Dispatch(const Scope&, TaskClass, TaskDispatch, std::string_view, Task, TaskTraceMetadata = {}) override;
     bool DispatchAfter(const Scope&, std::chrono::steady_clock::duration, TaskClass, std::string_view, Task) override;
 
-    // A job something waits on every frame, in the frame arena. Never runs inline.
+    // A job something waits on every frame, on the frame-critical runners at high priority. Never runs inline.
     bool DispatchFrameCritical(const Scope& a_scope, std::string_view a_name, Task a_task);
     // Where a host job goes in the host threads' queue: after the queued ones, or ahead of them (a continuation that something
     // waits on).
@@ -192,9 +187,6 @@ public:
     [[nodiscard]] std::vector<ParallelForStatistics> GetParallelForStatistics(bool a_takePeaks = false) const;
 
     [[nodiscard]] GraphSchedulingLayout SchedulingLayout() const noexcept { return Layout; }
-    [[nodiscard]] std::uint32_t DomainCount() const noexcept { return static_cast<std::uint32_t>(kDomains); }
-    // Where ParallelFor-shaped jobs go: Preparation.
-    [[nodiscard]] TaskClass ParallelClass() const noexcept { return Preparation; }
 
     // Teardown. Later dispatches are refused, queued and delayed jobs run as cancelled, running ones finish. Calling it from
     // a job of this scheduler is an error.

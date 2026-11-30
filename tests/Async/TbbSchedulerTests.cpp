@@ -377,7 +377,7 @@ void TestBackground()
 #endif
 }
 
-// The counts a host sizes pools from, and the frame-job arena's slots.
+// The counts a host sizes pools from, and the frame-critical runner slots.
 void TestCounts()
 {
     Scheduler scheduler(Workers(5));
