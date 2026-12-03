@@ -92,7 +92,8 @@ ShaderCompileRequest MakeRequest(const std::filesystem::path& path, std::span<co
     if (environment.requestDefines)
         for (auto& [name, value] : environment.requestDefines())
             request.defines.push_back({ std::move(name), std::move(value) });
-    for (const auto& [name, value] : defines)
+    const ProgramDefines refreshed = environment.refreshDefines ? environment.refreshDefines(defines) : ProgramDefines{};
+    for (const auto& [name, value] : environment.refreshDefines ? refreshed : defines)
         request.defines.push_back({ name, value });
     if (BoundPushTables())
         request.defines.push_back({ L"ORG_BOUND_PUSH_TABLES", L"1" });

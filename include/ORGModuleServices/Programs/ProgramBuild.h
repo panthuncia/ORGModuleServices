@@ -47,6 +47,10 @@ struct ProgramEnvironment {
     // target such as "cs_6_6". Called where a program is queued or resolved (ResolveProgramDefines), never on a build
     // thread, so it may read state only that thread may read. Empty: the program's own defines alone.
     std::function<ProgramDefines(const ProgramDefines& own, std::wstring_view target)> commonDefines;
+    // Any thread. A program's defines, resolved earlier, as the host's defines are now: every stage request passes its
+    // program's defines through it, so a program resolved before the host's defines changed builds and rebuilds (a reload)
+    // with the new ones. Empty: the defines as resolved.
+    std::function<ProgramDefines(const ProgramDefines& defines)> refreshDefines;
     // Defines every request gets after the API define and before the program's own.
     std::function<ProgramDefines()> requestDefines;
     // Record time. The version of a slot a recording binds. Empty: the slot's newest version.

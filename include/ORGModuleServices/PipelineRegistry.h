@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -158,6 +159,16 @@ public:
     ReloadOutcome LastReload() const;
     // Any thread: the entries registered (live or not yet pruned).
     size_t EntryCount() const;
+    // The owner thread: the running reload's progress, with the ids of up to maxWaiting rebuilds not in yet. None when no reload runs.
+    struct RunningReload {
+        uint32_t entries{};
+        uint32_t remaining{};
+        double seconds{};
+        std::vector<std::string> waiting;
+    };
+    std::optional<RunningReload> Running(size_t maxWaiting = 8) const;
+    // Any thread: no reload is asked for or running.
+    bool Idle() const noexcept { return !asked_.load(std::memory_order_acquire) && !batchRunning_.load(std::memory_order_acquire); }
 
 private:
     struct Entry;
@@ -184,6 +195,7 @@ private:
     } request_;
     std::atomic<bool> asked_{ false };  // request_ or a stale registration
     std::shared_ptr<Batch> running_;     // the owner's
+    std::atomic<bool> batchRunning_{ false };  // running_ is set, for Idle
     std::vector<std::weak_ptr<const PipelinePin>> pins_;
     size_t prunePinsAt_{ 64 };
     uint64_t releasedTo_{ 0 };  // the oldest pinned generation at the last Release that dropped versions (owner)
