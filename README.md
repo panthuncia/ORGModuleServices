@@ -96,6 +96,84 @@ is used only when every file it read last time still has the same contents, so f
 rebuild has a stated reason. `ShaderCompiler` uses it for DXC, and a host can give it other compilers through
 `ShaderVariantBuild`. Tests: `tests/ShaderStore` (engine, with a fake compiler) and `tests/Services` (real DXC).
 
+## Shader slots and module shader roots
+
+`ORGModuleServices::ShaderSlots` (`ShaderSlots/ShaderSlots.h`, namespace `org::services::slots`) is the named-slot
+scanner. HLSL names the resources it reads by logical name, `ResourceDescriptorIndex(Hair::Camera)` or
+`OptionalResourceDescriptorIndex(Hair::Grid)`, never by heap index. On DXC's preprocessed text of a stage, the scanner:
+
+1. parses the text with tree-sitter;
+2. walks the call graph from the entry point, or from every `[Shader("...")]` function of a library;
+3. prunes the functions nothing reaches;
+4. collects the mandatory and optional names that remain;
+5. rewrites each call to a token, `ResourceDescriptorIndex0`, `1`, and so on.
+
+Mandatory names come first, then optional ones, each list sorted. The host binds slot names in that order.
+When the parse is not clean, a text scan of the unpruned source gives the same names and the same rewrite. `ScanOptions`
+holds two settings:
+
+- the name prefixes that must not survive the rewrite (BasicRenderer passes `Builtin::`, a module adds its own);
+- the token spelling.
+
+`kSlotScanVersion` belongs in any key derived from the rewritten text.
+
+The target is optional (`ORG_MODULE_SERVICES_SHADER_SLOTS`, default on), so the base library has no tree-sitter
+dependency. It needs the host's tree-sitter runtime (`find_package(unofficial-tree-sitter CONFIG)`, vcpkg port
+`tree-sitter`). It compiles the HLSL grammar from `ORG_MODULE_SERVICES_TREE_SITTER_HLSL_DIR`, a tree-sitter-hlsl
+checkout (default: the `tree-sitter-hlsl` folder beside this one). Configuring fails with a message when either is
+missing. Tests: `tests/ShaderSlots`.
+
+Virtual include prefixes (`Programs/ShaderIncludePrefixes.h`) give modules their own shader roots. A module registers
+a prefix such as `"Hair/"` for its shader folder (`RegisterShaderIncludePrefix`). A host registers one such as
+`"host/"` for the HLSL it supplies to a module's interfaces. A program source, or an `#include` relative to an
+include directory, that starts with a registered prefix is read from that folder instead:
+
+- `program_build::SourcePath` and `MakeRequest` read the table;
+- `ShaderCompileRequest::includePrefixes` carries it to the compiler's include handler;
+- the file actually read is what the shader store records, so editing it invalidates the artifact;
+- the table is part of the artifact key only when it is not empty.
+
+With nothing registered, every path resolves exactly as before.
+
+## Module host services
+
+`Modules/` (namespace `org::modules`) is what a host offers render graph modules: extensions shipped outside the host,
+such as hair. A module asks `IModuleHost` for each service by id and version (`GetService<T>()`, from each service's
+`kId` and `kVersion`) and keeps working without one: a missing service is `nullptr`.
+
+- **`ISettingsService`**: typed settings (bool, int, float, enum as an index, string) with a default, range, category and
+  description; get, set (converted and range-checked), and subscriptions that end with their `Registration`. Reading the
+  host's own settings by id goes through the same `GetSetting`.
+- **`ICommandService`**: named commands with JSON text in and out. They follow BasicRenderer's `ControlCommandRegistry`:
+  the request object, a reply of fields or an error, synchronous replies, and later results polled by another command.
+  JSON stays text, so this package needs no JSON library.
+- **`IReadbackService`**: the end-of-frame contents of a graph resource (by `org::Resource` or by name), delivered to a
+  callback as bytes and layouts.
+- **`IDebugPanelService`**: a named ImGui draw callback. **`IDeviceInfoService`**: backend, adapter, lane counts and
+  shader caps (`QueryDeviceInfo` fills them from a BasicRHI device). **`IUpscalerHintsService`**: the reactive mask.
+- **`IModulePipelineService`**: registers a module's shader root (a virtual prefix and its slot prefixes), then declares
+  compute pipelines, graphics pipelines and command signatures by description, in BasicRHI types. A `ModulePipeline`
+  converts to the payload `RecordingContext::Bind*Pipeline` takes; `AppendPipelineRevision` adds its build to a pass's
+  revision.
+
+The module shader ABI v1 is BasicRenderer's standard root layout: b4 holds 48 pass constants, b5 the 64 descriptor
+indices ORG fills from named slots, and b6 the 5 indirect constants, with point-clamp and linear-clamp samplers at s0
+and s1. `Modules/ModuleRootAbi.h` gives the root parameter indices and counts. `shaders/Modules/orgModuleAbi.hlsli`
+declares the HLSL side under BasicRenderer's names, and stands down when BasicRenderer's `cbuffers.hlsli` came first.
+`CreateModulePipelineLayout` (`Modules/ModuleRootLayout.h`) creates the layout on a host that has none.
+
+The scene contracts (`Modules/SceneContracts.h`, `shaders/Modules/orgSceneContracts.hlsli`, version 1) fix the shapes a
+host and its modules share:
+
+- the camera, the per-instance transform prefix (model, prevModel), and the skinning instance and bone palette rows,
+  each laid out as BasicRenderer lays out its own, so it binds its buffers directly;
+- row-vector matrices;
+- NDC motion vectors (current minus previous, unjittered);
+- the visibility key's depth field.
+
+`DefaultModuleHost` is an in-memory host with settings, commands (with a `Dispatch(name, json)` entry point), panels and
+device info. A host hands it the rest with `Provide`. Tests: `tests/Modules`.
+
 ## Growable buffer sets
 
 `GrowableBufferSet.h` holds growable GPU buffers that one sealed set names (a host's snapshot): requirement -> one growth batch as

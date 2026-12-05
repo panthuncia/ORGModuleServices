@@ -1,5 +1,6 @@
 #include <ORGModuleServices/Programs/ProgramBuild.h>
 
+#include <ORGModuleServices/Programs/ShaderIncludePrefixes.h>
 #include <ORGModuleServices/Programs/ShaderTarget.h>
 #include <ORGModuleServices/ShaderReflection.h>
 #include <ORGModuleServices/ShaderStore.h>
@@ -46,6 +47,9 @@ void Log(ProgramLogLevel level, std::string_view message) {
 }
 
 std::filesystem::path SourcePath(std::string_view source) {
+    const auto prefixes = ShaderIncludePrefixes();
+    if (auto resolved = ResolveShaderIncludePrefix(std::filesystem::path(source), prefixes))
+        return *resolved;
     return std::filesystem::path(CurrentProgramEnvironment().shaderRoot) / source;
 }
 
@@ -86,6 +90,7 @@ ShaderCompileRequest MakeRequest(const std::filesystem::path& path, std::span<co
     // several times larger, so the host can leave it out.
     request.debugInfo = !environment.debugInfo || environment.debugInfo();
     request.includeDirectories = { environment.shaderRoot };
+    request.includePrefixes = ShaderIncludePrefixes();
     // Storage images take their view's format. Without it DXC types every float4 RWTexture as Rgba32f, which must not be
     // written through an RGBA16F view. D3D12 always works this way.
     AddSpirvArgument(request, L"-fspv-use-unknown-image-format");

@@ -170,6 +170,127 @@ if(ORG_MODULE_SERVICES_BUILD_TESTS)
     endif()
 endif()
 
+# Shader slots and per-module shader roots.
+# Virtual include prefixes (Programs/ShaderIncludePrefixes.h) are part of the base library: with none registered, every
+# source and include resolves as before.
+target_sources(ORGModuleServices PRIVATE src/Programs/ShaderIncludePrefixes.cpp)
+# ORGModuleServices::ShaderSlots (ShaderSlots/ShaderSlots.h) is the named-slot scanner: it finds a stage's
+# ResourceDescriptorIndex(name) calls with tree-sitter and rewrites them to root constant tokens. It is its own target so the
+# base library stays free of tree-sitter. It needs the host's tree-sitter runtime (vcpkg port tree-sitter) and the HLSL
+# grammar's generated sources, which it compiles.
+option(ORG_MODULE_SERVICES_SHADER_SLOTS "Build the named-slot shader scanner (needs tree-sitter and tree-sitter-hlsl)" ON)
+set(ORG_MODULE_SERVICES_TREE_SITTER_HLSL_DIR "${CMAKE_CURRENT_LIST_DIR}/../tree-sitter-hlsl" CACHE PATH
+    "A tree-sitter-hlsl checkout: the folder holding src/parser.c and src/scanner.c")
+if(ORG_MODULE_SERVICES_SHADER_SLOTS)
+    if(NOT TARGET unofficial::tree-sitter::tree-sitter)
+        find_package(unofficial-tree-sitter CONFIG QUIET)
+    endif()
+    if(NOT TARGET unofficial::tree-sitter::tree-sitter)
+        message(FATAL_ERROR "ORGModuleServices: ORG_MODULE_SERVICES_SHADER_SLOTS is ON, but tree-sitter was not found "
+            "(find_package(unofficial-tree-sitter CONFIG), vcpkg port tree-sitter). Install it, or set "
+            "ORG_MODULE_SERVICES_SHADER_SLOTS=OFF to build without the named-slot scanner.")
+    endif()
+    set(_org_tree_sitter_hlsl_src "${ORG_MODULE_SERVICES_TREE_SITTER_HLSL_DIR}/src")
+    if(NOT EXISTS "${_org_tree_sitter_hlsl_src}/parser.c" OR NOT EXISTS "${_org_tree_sitter_hlsl_src}/scanner.c")
+        message(FATAL_ERROR "ORGModuleServices: ORG_MODULE_SERVICES_SHADER_SLOTS is ON, but ORG_MODULE_SERVICES_TREE_SITTER_HLSL_DIR "
+            "(${ORG_MODULE_SERVICES_TREE_SITTER_HLSL_DIR}) has no src/parser.c and src/scanner.c. Point it at a tree-sitter-hlsl "
+            "checkout, or set ORG_MODULE_SERVICES_SHADER_SLOTS=OFF.")
+    endif()
+    enable_language(C)
+    add_library(ORGTreeSitterHlsl STATIC "${_org_tree_sitter_hlsl_src}/parser.c" "${_org_tree_sitter_hlsl_src}/scanner.c")
+    set_target_properties(ORGTreeSitterHlsl PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(ORGTreeSitterHlsl PRIVATE "${_org_tree_sitter_hlsl_src}")
+    # Linked statically: tree_sitter_hlsl() is not exported from whatever links it.
+    target_compile_definitions(ORGTreeSitterHlsl PRIVATE TREE_SITTER_HIDE_SYMBOLS)
+    # Generated code: its warnings are not ours to fix.
+    if(MSVC)
+        target_compile_options(ORGTreeSitterHlsl PRIVATE /w)
+    else()
+        target_compile_options(ORGTreeSitterHlsl PRIVATE -w)
+    endif()
+    add_library(ORGShaderSlots STATIC
+        src/ShaderSlots/ShaderSlots.cpp
+        include/ORGModuleServices/ShaderSlots/ShaderSlots.h)
+    add_library(ORGModuleServices::ShaderSlots ALIAS ORGShaderSlots)
+    set_target_properties(ORGShaderSlots PROPERTIES EXPORT_NAME ShaderSlots POSITION_INDEPENDENT_CODE ON)
+    target_compile_features(ORGShaderSlots PUBLIC cxx_std_20)
+    target_include_directories(ORGShaderSlots PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>)
+    target_compile_definitions(ORGShaderSlots PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(ORGShaderSlots PRIVATE unofficial::tree-sitter::tree-sitter ORGTreeSitterHlsl)
+    if(ORG_MODULE_SERVICES_BUILD_TESTS)
+        enable_testing()
+        # Slot collection across helpers, the rewrite, pruning, and the leftover-prefix check. CPU only.
+        add_executable(ORGShaderSlotsTests tests/ShaderSlots/ShaderSlotsTests.cpp)
+        target_link_libraries(ORGShaderSlotsTests PRIVATE ORGModuleServices::ShaderSlots)
+        target_compile_options(ORGShaderSlotsTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+        add_test(NAME ORGShaderSlotsTests COMMAND ORGShaderSlotsTests)
+    endif()
+endif()
+if(ORG_MODULE_SERVICES_BUILD_TESTS)
+    # Virtual include prefixes: registration and path resolution. CPU only.
+    add_executable(ORGShaderIncludePrefixTests tests/ShaderSlots/ShaderIncludePrefixTests.cpp)
+    target_link_libraries(ORGShaderIncludePrefixTests PRIVATE ORGModuleServices::ORGModuleServices)
+    target_compile_options(ORGShaderIncludePrefixTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+    add_test(NAME ORGShaderIncludePrefixTests COMMAND ORGShaderIncludePrefixTests)
+endif()
+
+# Modules: the services a host offers render graph modules (include/ORGModuleServices/Modules/), the module shader ABI v1
+# (Modules/ModuleRootAbi.h, shaders/Modules/orgModuleAbi.hlsli), the shared scene contracts (Modules/SceneContracts.h,
+# shaders/Modules/orgSceneContracts.hlsli), the header-only record and revision helpers (Modules/RecordHelpers.h,
+# Modules/PassRevision.h) and an in-memory host for plain-ORG hosts (Modules/DefaultModuleHost.h).
+target_sources(ORGModuleServices PRIVATE
+    src/Modules/DefaultModuleHost.cpp
+    src/Modules/DeviceInfo.cpp
+    src/Modules/ModuleRootLayout.cpp)
+if(ORG_MODULE_SERVICES_BUILD_TESTS)
+    enable_testing()
+    # Service lookup, the default host's settings, commands and panels, and the contracts' layouts. CPU only.
+    add_executable(ORGModuleHostTests tests/Modules/ModuleHostTests.cpp)
+    target_link_libraries(ORGModuleHostTests PRIVATE ORGModuleServices::ORGModuleServices)
+    target_compile_definitions(ORGModuleHostTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_options(ORGModuleHostTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+    add_test(NAME ORGModuleHostTests COMMAND ORGModuleHostTests)
+endif()
+# ORGModuleServices::ModulePipelines (Modules/DefaultModulePipelineService.h): IModulePipelineService over the shader compiler
+# and the named-slot scan, for plain-ORG hosts. Its own target: it needs both DXC and the scanner's tree-sitter.
+if(TARGET ORGShaderSlots AND ORG_MODULE_SERVICES_DXC_INCLUDE_DIR)
+    add_library(ORGModulePipelines STATIC
+        src/Modules/DefaultModulePipelineService.cpp
+        include/ORGModuleServices/Modules/DefaultModulePipelineService.h)
+    add_library(ORGModuleServices::ModulePipelines ALIAS ORGModulePipelines)
+    set_target_properties(ORGModulePipelines PROPERTIES EXPORT_NAME ModulePipelines)
+    target_compile_features(ORGModulePipelines PUBLIC cxx_std_20)
+    target_compile_definitions(ORGModulePipelines PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(ORGModulePipelines PUBLIC ORGModuleServices::ORGModuleServices PRIVATE ORGModuleServices::ShaderSlots)
+endif()
+
+# The module facade (include/ORGModuleServices/Facade/, header-only; docs/module-facade.md) and its sample: ORG's contributor
+# sample written on the facade. The target is always defined, so a build can name it, but it builds by default only with the
+# tests. It runs without a device: the module's manifest and services, and the pass shapes the adapter deduces.
+add_executable(ORGModuleFacadeSample EXCLUDE_FROM_ALL tests/Facade/FacadeSample.cpp)
+target_link_libraries(ORGModuleFacadeSample PRIVATE ORGModuleServices::ORGModuleServices)
+target_compile_definitions(ORGModuleFacadeSample PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(ORGModuleFacadeSample PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+# BasicRHI's Streamline and PIX imports, as ORG's own test executables resolve them.
+if(WIN32 AND BASICRHI_ENABLE_STREAMLINE AND DEFINED OpenRenderGraph_SOURCE_DIR)
+    target_sources(ORGModuleFacadeSample PRIVATE "${OpenRenderGraph_SOURCE_DIR}/../BasicRHI/tests/StreamlineStubs.cpp")
+    if(TARGET Streamline::headers)
+        target_link_libraries(ORGModuleFacadeSample PRIVATE Streamline::headers)
+    endif()
+endif()
+if(WIN32 AND TARGET Pix::headers AND DEFINED OpenRenderGraph_SOURCE_DIR)
+    find_library(ORG_MODULE_SERVICES_PIX_RUNTIME NAMES WinPixEventRuntime HINTS "${OpenRenderGraph_SOURCE_DIR}/../BasicRenderer")
+    if(ORG_MODULE_SERVICES_PIX_RUNTIME)
+        target_link_libraries(ORGModuleFacadeSample PRIVATE "${ORG_MODULE_SERVICES_PIX_RUNTIME}")
+    endif()
+endif()
+if(ORG_MODULE_SERVICES_BUILD_TESTS)
+    set_target_properties(ORGModuleFacadeSample PROPERTIES EXCLUDE_FROM_ALL FALSE)
+    add_test(NAME ORGModuleFacadeSample COMMAND ORGModuleFacadeSample)
+endif()
+
 install(TARGETS ORGModuleServices ORGShaderStore EXPORT ORGModuleServicesTargets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})

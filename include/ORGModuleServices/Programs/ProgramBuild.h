@@ -35,7 +35,8 @@ enum class ProgramLogLevel : uint8_t { Info, Warning, Error };
 // What the programs read from their host. The host sets it once at setup, before the first program loads
 // (SetProgramEnvironment). Every callback but commonDefines may be called on any thread.
 struct ProgramEnvironment {
-    // The folder program sources are relative to. Also the compiler's include directory.
+    // The folder program sources are relative to. Also the compiler's include directory. A source or include starting with a
+    // registered virtual prefix (ShaderIncludePrefixes.h, e.g. a module's "Hair/") is read from that prefix's folder instead.
     std::string shaderRoot;
     // The device's backend, which picks the binary format (ShaderFormatFor). Empty: Vulkan.
     std::function<rhi::Backend()> backend;
@@ -79,7 +80,7 @@ ShaderCompiler* Compiler();
 // Logs through the environment, when it has a log.
 void Log(ProgramLogLevel level, std::string_view message);
 
-// source is relative to the environment's shader root.
+// source is relative to the environment's shader root, or to a registered prefix's folder when it starts with that prefix.
 std::filesystem::path SourcePath(std::string_view source);
 
 // The file's bytes, empty when it is missing.
@@ -94,7 +95,8 @@ uint64_t HashBinaries(std::span<const std::byte> first, std::span<const std::byt
 // own plus the environment's common defines for target. Call it where programs are queued, not from a build thread.
 ProgramDefines WithCommonDefines(const ProgramDefines& own, const wchar_t* target);
 
-// The compiler request for one stage, in the environment's format. source must outlive the request.
+// The compiler request for one stage, in the environment's format, with the registered include prefixes. source must outlive
+// the request.
 ShaderCompileRequest MakeRequest(const std::filesystem::path& path, std::span<const std::byte> source, const std::wstring& entry,
     const wchar_t* target, const ProgramDefines& defines);
 

@@ -17,6 +17,8 @@
 #endif
 
 #include <fstream>
+#include <iterator>
+#include <memory>
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -108,7 +110,8 @@ std::string LibraryIdentity(ModuleHandle module) {
 // DXC tries the including file's folder and then each -I folder, and moves on when this returns a failure.
 class StoreIncludeHandler final : public IDxcIncludeHandler {
 public:
-    StoreIncludeHandler(IDxcUtils& utils, ShaderIncludeTracker& includes) : utils_(utils), includes_(includes) {}
+    StoreIncludeHandler(IDxcUtils& utils, ShaderIncludeTracker& includes, std::span<const std::filesystem::path> bases,
+        std::span<const ShaderIncludePrefix> prefixes) : utils_(utils), includes_(includes), bases_(bases), prefixes_(prefixes) {}
     virtual ~StoreIncludeHandler() = default;
     // This object lives on the stack for one Compile call.
     ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
@@ -122,7 +125,10 @@ public:
     HRESULT STDMETHODCALLTYPE LoadSource(LPCWSTR fileName, IDxcBlob** source) override {
         if (!source) return E_POINTER;
         *source = nullptr;
-        const auto* bytes = includes_.Open(std::filesystem::path(fileName));
+        std::filesystem::path path(fileName);
+        // A virtual prefix reads the module's or host's folder instead; the tracker records the file actually read.
+        if (auto redirected = RedirectShaderInclude(path, bases_, prefixes_)) path = std::move(*redirected);
+        const auto* bytes = includes_.Open(path);
         if (!bytes) return E_FAIL;
         ComPtr<IDxcBlobEncoding> blob;
         const HRESULT result = utils_.CreateBlob(bytes->data(), static_cast<UINT32>(bytes->size()), DXC_CP_UTF8, &blob);
@@ -133,6 +139,8 @@ public:
 private:
     IDxcUtils& utils_;
     ShaderIncludeTracker& includes_;
+    std::span<const std::filesystem::path> bases_;
+    std::span<const ShaderIncludePrefix> prefixes_;
 };
 
 // A compile's arguments, in the order DXC receives them. Only "shared" and "extra" must match for two variants to
@@ -142,6 +150,10 @@ struct CompileArguments {
     std::vector<std::wstring> perVariant;
     std::vector<std::wstring> extra;
     std::wstring rootName;
+    // Not passed to DXC: the include handler's virtual prefixes, the include folders they are relative to, and their key text.
+    std::vector<std::filesystem::path> includeBases;
+    std::vector<ShaderIncludePrefix> includePrefixes;
+    std::vector<std::wstring> includePrefixKey;
 };
 
 CompileArguments BuildArguments(const ShaderCompileRequest& request) {
@@ -165,6 +177,12 @@ CompileArguments BuildArguments(const ShaderCompileRequest& request) {
     arguments.extra = request.arguments;
     // The positional argument names the main file for diagnostics, debug info and relative includes.
     arguments.rootName.assign(request.sourceName.begin(), request.sourceName.end());
+    if (!request.includePrefixes.empty()) {
+        arguments.includeBases = request.includeDirectories;
+        arguments.includePrefixes = request.includePrefixes;
+        for (const auto& entry : request.includePrefixes)
+            arguments.includePrefixKey.push_back(std::wstring(entry.prefix.begin(), entry.prefix.end()) + L"=" + entry.directory.generic_wstring());
+    }
     return arguments;
 }
 
@@ -227,6 +245,8 @@ public:
         AddList(key, arguments.perVariant);
         AddList(key, arguments.extra);
         key.Add(std::wstring_view(arguments.rootName));
+        // Which folder a prefix reads decides the text; without prefixes the key is what it always was.
+        if (!arguments.includePrefixKey.empty()) AddList(key, arguments.includePrefixKey);
         return key.Finish();
     }
 
@@ -270,7 +290,7 @@ public:
         for (const auto* list : { &arguments.shared, &arguments.perVariant, &arguments.extra })
             for (const auto& value : *list) raw.push_back(value.c_str());
         if (!arguments.rootName.empty()) raw.push_back(arguments.rootName.c_str());
-        StoreIncludeHandler handler(*utils_.Get(), includes);
+        StoreIncludeHandler handler(*utils_.Get(), includes, arguments.includeBases, arguments.includePrefixes);
         ComPtr<IDxcResult> compileResult;
         if (FAILED(compiler_->Compile(&buffer, raw.data(), static_cast<UINT32>(raw.size()), &handler, IID_PPV_ARGS(&compileResult)))) {
             invocation.diagnostics = "DXC invocation failed";
@@ -404,6 +424,41 @@ public:
     std::unordered_map<uint64_t, std::shared_ptr<Flight>> flights_;
     Submit submit_;
 };
+
+namespace {
+
+// Preprocess's include reader: files from disk, each read once and kept for the call.
+class DiskIncludeTracker final : public ShaderIncludeTracker {
+public:
+    const std::string* Open(const std::filesystem::path& path) override {
+        auto& file = files_[path.lexically_normal().generic_string()];
+        if (!file) {
+            std::ifstream stream(path, std::ios::binary);
+            if (!stream) return nullptr;
+            file = std::make_unique<std::string>((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+        }
+        return file.get();
+    }
+
+private:
+    std::unordered_map<std::string, std::unique_ptr<std::string>> files_;
+};
+
+}
+
+ShaderPreprocessOutput ShaderCompiler::Preprocess(const ShaderCompileRequest& request) {
+    ShaderPreprocessOutput output;
+    if (!impl_ || !impl_->compiler_ || !impl_->utils_) { output.diagnostics = "dxcompiler.dll is unavailable"; return output; }
+    const auto arguments = BuildArguments(request);
+    const std::string root(reinterpret_cast<const char*>(request.source.data()), request.source.size());
+    DiskIncludeTracker includes;
+    auto invocation = impl_->Invoke(arguments, &root, includes, true);
+    output.succeeded = invocation.succeeded;
+    output.transientFailure = !invocation.succeeded && (!invocation.started || invocation.diagnostics.empty());
+    output.text = std::move(invocation.text);
+    output.diagnostics = std::move(invocation.diagnostics);
+    return output;
+}
 
 ShaderCompiler::ShaderCompiler(std::filesystem::path cacheDirectory, std::filesystem::path compilerDirectory, std::shared_ptr<ShaderStore> store) :
     impl_(std::make_shared<Impl>(cacheDirectory, compilerDirectory, std::move(store))) {}

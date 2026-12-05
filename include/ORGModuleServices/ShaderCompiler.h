@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include <ORGModuleServices/Programs/ShaderIncludePrefixes.h>
 #include <ORGModuleServices/ServiceExecutor.h>
 #include <ORGModuleServices/ShaderStore.h>
 
@@ -28,6 +29,9 @@ struct ShaderCompileRequest {
     std::vector<ShaderDefine> defines;
     std::vector<std::wstring> arguments;
 	std::vector<std::filesystem::path> includeDirectories;
+    // Virtual include prefixes (ShaderIncludePrefixes.h): an include whose path below one of includeDirectories starts with a
+    // prefix is read from the prefix's folder. Part of the artifact key when not empty. Empty: includes resolve as before.
+    std::vector<ShaderIncludePrefix> includePrefixes;
     ShaderBinaryFormat format{ ShaderBinaryFormat::Dxil };
     // DXC -HV: 2018 keeps the pre-2021 semantics (vector ternaries, ...) that FXC-era sources rely on.
     std::wstring languageVersion{ L"2021" };
@@ -89,6 +93,10 @@ public:
     // Synchronous, on the calling thread: a compile this call starts runs here, not through the submitter. One already in
     // flight for the same key is waited for. For a host thread that should not hand its work to the configured submitter.
     ShaderArtifact CompileHere(ShaderCompileRequest request);
+    // DXC's preprocessor (-P) over the request, on the calling thread: the text a host scans before it compiles (named
+    // slots, ShaderSlots.h). Neither the store nor the memory cache takes part, and includes are read from disk through the
+    // request's include directories and prefixes. Fails, with diagnostics, without a compiler.
+    ShaderPreprocessOutput Preprocess(const ShaderCompileRequest& request);
     // Installs the executor every compile is submitted to; empty restores the default (one new thread per compile).
     // Setup: call before the compiler is shared with other threads. Requests submitted earlier keep their executor.
     // Queued compiles keep the compiler's internals alive, so destroying the ShaderCompiler before they run is safe.
