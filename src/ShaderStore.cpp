@@ -563,6 +563,7 @@ struct ShaderStore::Impl {
             start = std::chrono::steady_clock::now();
             Evict();
             Compact();
+            RemoveOrphanVariants();
             compactMicroseconds = MicrosecondsSince(start);
             dirty = true;
             // Compaction deleted packs, so save where their records went now.
@@ -932,7 +933,7 @@ struct ShaderStore::Impl {
         // A retired pack that is gone needs nothing more.
         indexedPacks.clear();
         // Entries in packs that are gone, or past a pack's whole records, cannot be read.
-        std::erase_if(artifacts, [&](const auto& item) {
+        droppedAtStart = std::erase_if(artifacts, [&](const auto& item) {
             const auto pack = packs.find(item.second.pack);
             return pack == packs.end() || item.second.offset < sizeof(PackHeader) || item.second.offset + item.second.RecordBytes() > pack->second->end;
         });
@@ -1005,24 +1006,31 @@ struct ShaderStore::Impl {
 
     // True only for a whole artifact with the right key, format and contents.
     bool ReadArtifact(const ShaderStoreHash& key, uint8_t format, std::vector<std::byte>& binary) const {
-        if (!options.persistent) return false;
+        return !ReadArtifactFault(key, format, binary);
+    }
+
+    // Reads one artifact. Nothing on success, else why it could not be read.
+    std::optional<ShaderStoreArtifactFault> ReadArtifactFault(const ShaderStoreHash& key, uint8_t format, std::vector<std::byte>& binary) const {
+        if (!options.persistent) return ShaderStoreArtifactFault::NoEntry;
         ArtifactEntry entry;
         std::shared_ptr<const Pack> pack;
         {
             std::shared_lock lock(tableMutex);
             const auto found = artifacts.find(key);
-            if (found == artifacts.end() || found->second.format != format) return false;
+            if (found == artifacts.end()) return ShaderStoreArtifactFault::NoEntry;
+            if (found->second.format != format) return ShaderStoreArtifactFault::Format;
             entry = found->second;
             const auto owner = packs.find(entry.pack);
-            if (owner == packs.end()) return false;
+            if (owner == packs.end()) return ShaderStoreArtifactFault::PackMissing;
             // The pointer keeps the file open even if Clear drops the pack meanwhile.
             pack = owner->second;
         }
         std::vector<std::byte> record;
-        if (!ReadRecord(*pack, entry, key, record)) return false;
+        if (!ReadRecord(*pack, entry, key, record)) return ShaderStoreArtifactFault::RecordCheck;
         RecordHeader header{};
         std::memcpy(&header, record.data(), sizeof(header));
-        return DecodeRecord(header, std::span<const std::byte>(record).subspan(sizeof(header)), binary);
+        if (!DecodeRecord(header, std::span<const std::byte>(record).subspan(sizeof(header)), binary)) return ShaderStoreArtifactFault::Decode;
+        return std::nullopt;
     }
 
     // Compresses outside any lock, then appends. A record never names an artifact that was not written.
@@ -1140,6 +1148,15 @@ struct ShaderStore::Impl {
         reclaimedBytes = reclaimedBytes > compactedBytes ? reclaimedBytes - compactedBytes : 0;
     }
 
+    // Runs once at startup, after Compact. A built variant whose artifact is gone (its pack was lost or cut short, or
+    // compaction found its record damaged) would only ever miss, so its record goes and the next request builds it anew.
+    void RemoveOrphanVariants() {
+        if (!Writable()) return;
+        orphanVariantsAtStart = std::erase_if(variants, [&](const auto& item) {
+            return item.second.status == VariantStatus::Ok && !artifacts.contains(item.second.compileKey);
+        });
+    }
+
     // --- Lookup ------------------------------------------------------------------------------------------------
 
     void Count(ShaderStoreOutcome outcome, ShaderStoreMiss miss, const std::string& changedFile) {
@@ -1220,7 +1237,8 @@ struct ShaderStore::Impl {
                 return result;
             }
             if (compileKey) {
-                if (ReadArtifact(*compileKey, request.format, result.binary)) {
+                const auto fault = ReadArtifactFault(*compileKey, request.format, result.binary);
+                if (!fault) {
                     result.outcome = ShaderStoreOutcome::Hit;
                     result.miss = ShaderStoreMiss::None;
                     result.compileKey = *compileKey;
@@ -1228,6 +1246,8 @@ struct ShaderStore::Impl {
                     return result;
                 }
                 result.miss = ShaderStoreMiss::ArtifactInvalid;
+                std::scoped_lock lock(statsMutex);
+                ++stats.artifactFaults[static_cast<size_t>(*fault)];
             }
         }
 
@@ -1315,7 +1335,7 @@ struct ShaderStore::Impl {
     std::map<uint32_t, IndexedPack> indexedPacks;  // From the index, until OpenPacks reads it.
     uint32_t startCount{};
     uint64_t artifactsAtStart{}, artifactBytesAtStart{}, artifactsEvicted{}, overCapBytes{};
-    uint64_t packsAtStart{}, packBytesAtStart{}, recoveredAtStart{};
+    uint64_t packsAtStart{}, packBytesAtStart{}, recoveredAtStart{}, droppedAtStart{}, orphanVariantsAtStart{};
     uint64_t packsCompacted{}, compactedBytes{}, reclaimedBytes{};
     uint64_t indexLoadMicroseconds{}, packScanMicroseconds{}, compactMicroseconds{};
 
@@ -1383,6 +1403,8 @@ ShaderStoreIndexInfo ShaderStore::IndexInfo() const {
     info.packsAtStart = impl_->packsAtStart;
     info.packBytesAtStart = impl_->packBytesAtStart;
     info.recoveredAtStart = impl_->recoveredAtStart;
+    info.droppedAtStart = impl_->droppedAtStart;
+    info.orphanVariantsAtStart = impl_->orphanVariantsAtStart;
     info.packsCompacted = impl_->packsCompacted;
     info.compactedBytes = impl_->compactedBytes;
     info.reclaimedBytes = impl_->reclaimedBytes;
@@ -1405,6 +1427,12 @@ std::string ShaderStore::Summary() const {
         std::to_string(stats.notSaved) + " not saved. " + std::to_string(stats.preprocessed) + " preprocessed, " + std::to_string(stats.sourceFilesRead) +
         " source files read. Misses: " + miss(ShaderStoreMiss::NoRecord) + " no record, " + miss(ShaderStoreMiss::RootChanged) + " root changed, " +
         miss(ShaderStoreMiss::DependencyChanged) + " dependency changed, " + miss(ShaderStoreMiss::ArtifactInvalid) + " artifact invalid.";
+    if (stats.misses[static_cast<size_t>(ShaderStoreMiss::ArtifactInvalid)]) {
+        const auto fault = [&](ShaderStoreArtifactFault reason) { return std::to_string(stats.artifactFaults[static_cast<size_t>(reason)]); };
+        text += " Invalid: " + fault(ShaderStoreArtifactFault::NoEntry) + " no entry, " + fault(ShaderStoreArtifactFault::Format) + " other format, " +
+            fault(ShaderStoreArtifactFault::PackMissing) + " pack missing, " + fault(ShaderStoreArtifactFault::RecordCheck) + " record check, " +
+            fault(ShaderStoreArtifactFault::Decode) + " decode.";
+    }
     if (!stats.firstChangedFile.empty()) text += " First changed file: " + stats.firstChangedFile;
     return text;
 }

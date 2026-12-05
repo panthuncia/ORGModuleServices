@@ -482,7 +482,11 @@ void TestCorruptArtifactCompilesAgain() {
     std::error_code ec;
     fs::remove_all(fixture.cache() / "packs", ec);
     Boot(fixture, [&](ShaderStore& store) {
+        // The startup says what it lost, and drops the variant record that pointed at it.
+        CHECK(store.IndexInfo().droppedAtStart == 1);
+        CHECK(store.IndexInfo().orphanVariantsAtStart == 1);
         const auto result = Run(store, fixture);
+        CHECK(result.miss == ShaderStoreMiss::NoRecord);
         CHECK(result.outcome == ShaderStoreOutcome::Compiled);
         CHECK(!result.binary.empty());
     });
@@ -1181,7 +1185,9 @@ void TestCompactionReclaimsSpace() {
             CHECK(Text(result) == texts[i]);
         }
         CHECK(g_compiles == 0);
-        for (int i = kKept; i < kCount; ++i) CHECK(Run(store, fixture, variant(i)).miss == ShaderStoreMiss::ArtifactInvalid);
+        // Their variant records went at startup with the artifacts.
+        CHECK(info.orphanVariantsAtStart == kCount - kKept);
+        for (int i = kKept; i < kCount; ++i) CHECK(Run(store, fixture, variant(i)).miss == ShaderStoreMiss::NoRecord);
     });
     CHECK(PackBytes(fixture.cache()) < before * 2);
     Boot(options, [&](ShaderStore& store) {

@@ -152,10 +152,21 @@ struct ShaderStoreResult {
     std::string diagnostics;
 };
 
+// Why a variant's artifact could not be read (ShaderStoreMiss::ArtifactInvalid).
+enum class ShaderStoreArtifactFault : uint8_t {
+    NoEntry,      // The table has no artifact for the compile key.
+    Format,       // The artifact has another format.
+    PackMissing,  // The artifact's pack is not open.
+    RecordCheck,  // The record failed its read or its check.
+    Decode,       // The record did not decode.
+    Count,
+};
+
 struct ShaderStoreStats {
     uint64_t requests{}, hits{}, absorbed{}, compiled{}, failed{}, failuresFromCache{}, notSaved{}, preprocessed{};
     uint64_t sourceFilesRead{};
     std::array<uint64_t, static_cast<size_t>(ShaderStoreMiss::Count)> misses{};
+    std::array<uint64_t, static_cast<size_t>(ShaderStoreArtifactFault::Count)> artifactFaults{};
     std::string firstChangedFile;
 };
 
@@ -167,6 +178,9 @@ struct ShaderStoreIndexInfo {
     // The pack files at startup: how many, their bytes on disk, and the artifacts found past the saved index,
     // which a killed process appended.
     uint64_t packsAtStart{}, packBytesAtStart{}, recoveredAtStart{};
+    // Index entries dropped at startup because their pack is gone or ends before them, and the variant records
+    // that pointed at an artifact the store no longer has and were removed with them.
+    uint64_t droppedAtStart{}, orphanVariantsAtStart{};
     // Compaction at startup: the packs rewritten, the live bytes copied out of them, and the bytes freed.
     uint64_t packsCompacted{}, compactedBytes{}, reclaimedBytes{};
     // Startup time: reading the index, opening the packs and reading their unsaved tails, and eviction with compaction.
