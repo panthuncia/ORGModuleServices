@@ -313,11 +313,22 @@ std::shared_ptr<const RasterProgram> RasterProgram::Load(rhi::Device device, con
 #endif
 }
 
-bool RasterProgram::Draw(org::RecordingContext& recording, const DrawDesc& draw) const {
-    // A skipped draw leaves its targets as they were, and its reason is logged once.
+namespace {
+// A skipped draw's reason, logged once.
+SkipLog& Skipped() {
     static SkipLog skipped;
+    return skipped;
+}
+bool SameSlot(const rhi::DescriptorSlot& a, const rhi::DescriptorSlot& b) noexcept {
+    return a.index == b.index && a.heap.index == b.heap.index && a.heap.generation == b.heap.generation;
+}
+bool SameResource(rhi::ResourceHandle a, rhi::ResourceHandle b) noexcept { return a.index == b.index && a.generation == b.generation; }
+} // namespace
+
+bool RasterProgram::Attachments(org::RecordingContext& recording, const DrawDesc& draw, std::array<rhi::ColorAttachment, 8>& colours,
+    rhi::DepthAttachment& depth) const {
     const auto skip = [&](std::string_view reason) {
-        skipped.Report(reason, draw.debugName ? draw.debugName : "");
+        Skipped().Report(reason, draw.debugName ? draw.debugName : "");
         return false;
     };
     if (draw.colours.size() != targetCount)
@@ -332,7 +343,6 @@ bool RasterProgram::Draw(org::RecordingContext& recording, const DrawDesc& draw)
         return skip("no pipeline slot");
     if (draw.indirectBuffer.valid() && !drawSignature)
         return skip("an indirect buffer without the program's draw signature");
-    std::array<rhi::ColorAttachment, 8> colours{};
     for (std::uint32_t i = 0; i < targetCount; ++i) {
         const auto& colour = draw.colours[i];
         if (!colour.view)
@@ -345,7 +355,6 @@ bool RasterProgram::Draw(org::RecordingContext& recording, const DrawDesc& draw)
         attachment.clear.type = rhi::ClearValueType::Color;
         std::copy(colour.clear.begin(), colour.clear.end(), attachment.clear.rgba);
     }
-    rhi::DepthAttachment depth{};
     if (draw.depth) {
         if (!draw.depth->view)
             return skip("a depth target without a view");
@@ -361,24 +370,13 @@ bool RasterProgram::Draw(org::RecordingContext& recording, const DrawDesc& draw)
         depth.clear.depthStencil.depth = draw.depth->clear;
         depth.clear.depthStencil.stencil = 0;
     }
-    rhi::PassBeginInfo begin{};
-    begin.colors = { colours.data(), targetCount };
-    begin.depth = draw.depth ? &depth : nullptr;
-    begin.x = draw.viewport.x;
-    begin.y = draw.viewport.y;
-    begin.width = draw.viewport.width;
-    begin.height = draw.viewport.height;
-    begin.minDepth = draw.viewport.minDepth;
-    begin.maxDepth = draw.viewport.maxDepth;
-    begin.debugName = draw.debugName;
+    return true;
+}
+
+void RasterProgram::RecordDraw(org::RecordingContext& recording, const DrawDesc& draw) const {
     auto& commands = recording.Commands();
-    commands.BeginPass(begin);
-    commands.SetPrimitiveTopology(rhi::PrimitiveTopology::TriangleList);
-    commands.BindLayout(layout->GetHandle());
-    commands.BindPipeline(Pipeline(recording));
     // Set every draw, since the reference holds across the list's passes.
     commands.SetStencilRef(draw.stencilReference);
-    // BeginPass set viewport 0 and the scissor to the render area. A draw's own replace them inside this pass.
     if (draw.dynamicViewport)
         commands.SetViewports({ &*draw.dynamicViewport, 1 });
     if (draw.scissor) {
@@ -410,8 +408,107 @@ bool RasterProgram::Draw(org::RecordingContext& recording, const DrawDesc& draw)
         commands.Draw(draw.vertexCount, draw.instanceCount, 0, 0);
     if (counted)
         commands.EndQuery(draw.occlusionPool, draw.occlusionIndex);
+}
+
+namespace {
+rhi::PassBeginInfo BeginInfo(std::span<rhi::ColorAttachment> colours, const rhi::DepthAttachment* depth, const RasterProgram::Viewport& area,
+    const char* debugName) {
+    rhi::PassBeginInfo begin{};
+    begin.colors = { colours.data(), static_cast<std::uint32_t>(colours.size()) };
+    begin.depth = depth;
+    begin.x = area.x;
+    begin.y = area.y;
+    begin.width = area.width;
+    begin.height = area.height;
+    begin.minDepth = area.minDepth;
+    begin.maxDepth = area.maxDepth;
+    begin.debugName = debugName;
+    return begin;
+}
+} // namespace
+
+bool RasterProgram::Draw(org::RecordingContext& recording, const DrawDesc& draw) const {
+    std::array<rhi::ColorAttachment, 8> colours{};
+    rhi::DepthAttachment depth{};
+    if (!Attachments(recording, draw, colours, depth))
+        return false;
+    auto& commands = recording.Commands();
+    // BeginPass sets viewport 0 and the scissor to the render area. A draw's own replace them inside this pass.
+    commands.BeginPass(BeginInfo({ colours.data(), targetCount }, draw.depth ? &depth : nullptr, draw.viewport, draw.debugName));
+    commands.SetPrimitiveTopology(rhi::PrimitiveTopology::TriangleList);
+    commands.BindLayout(layout->GetHandle());
+    commands.BindPipeline(Pipeline(recording));
+    RecordDraw(recording, draw);
     commands.EndPass();
     return true;
+}
+
+bool RasterProgram::Draw(PassRun& run, const DrawDesc& draw) const {
+    auto& recording = *run.m_recording;
+    std::array<rhi::ColorAttachment, 8> colours{};
+    rhi::DepthAttachment depth{};
+    if (!Attachments(recording, draw, colours, depth))
+        return false;
+    auto& commands = recording.Commands();
+    const auto sameArea = [&] {
+        const auto& a = run.m_area;
+        const auto& b = draw.viewport;
+        return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height && a.minDepth == b.minDepth && a.maxDepth == b.maxDepth;
+    };
+    bool continues = run.m_open && run.m_colourCount == targetCount && run.m_hasDepth == (draw.depth != nullptr) && sameArea();
+    for (std::uint32_t i = 0; continues && i < targetCount; ++i)
+        continues = colours[i].loadOp == rhi::LoadOp::Load && SameSlot(colours[i].rtv, run.m_colours[i].rtv)
+            && SameResource(colours[i].resource, run.m_colours[i].resource);
+    if (continues && draw.depth)
+        continues = depth.depthLoad == rhi::LoadOp::Load && depth.stencilLoad == rhi::LoadOp::Load && depth.readOnly == run.m_depth.readOnly
+            && SameSlot(depth.dsv, run.m_depth.dsv) && SameResource(depth.resource, run.m_depth.resource);
+    if (continues) {
+        // The render area's viewport and scissor again, where the last draw replaced them and this one does not.
+        if (run.m_viewportChanged && !draw.dynamicViewport) {
+            const rhi::Viewport area{ static_cast<float>(run.m_area.x), static_cast<float>(run.m_area.y), static_cast<float>(run.m_area.width),
+                static_cast<float>(run.m_area.height), run.m_area.minDepth, run.m_area.maxDepth };
+            commands.SetViewports({ &area, 1 });
+        }
+        if (run.m_scissorChanged && !draw.scissor) {
+            const rhi::ScissorRect area{ .x = static_cast<std::int32_t>(run.m_area.x), .y = static_cast<std::int32_t>(run.m_area.y),
+                .width = run.m_area.width, .height = run.m_area.height };
+            commands.SetScissors({ &area, 1 });
+        }
+    } else {
+        run.End();
+        commands.BeginPass(BeginInfo({ colours.data(), targetCount }, draw.depth ? &depth : nullptr, draw.viewport, draw.debugName));
+        commands.SetPrimitiveTopology(rhi::PrimitiveTopology::TriangleList);
+        run.m_open = true;
+        run.m_colours = colours;
+        run.m_colourCount = targetCount;
+        run.m_depth = depth;
+        run.m_hasDepth = draw.depth != nullptr;
+        run.m_area = draw.viewport;
+        run.m_layout = {};
+        run.m_pipeline = {};
+    }
+    const auto layoutHandle = layout->GetHandle();
+    if (layoutHandle.index != run.m_layout.index || layoutHandle.generation != run.m_layout.generation) {
+        commands.BindLayout(layoutHandle);
+        run.m_layout = layoutHandle;
+        run.m_pipeline = {};
+    }
+    const auto pipeline = Pipeline(recording);
+    if (pipeline.index != run.m_pipeline.index || pipeline.generation != run.m_pipeline.generation) {
+        commands.BindPipeline(pipeline);
+        run.m_pipeline = pipeline;
+    }
+    RecordDraw(recording, draw);
+    run.m_viewportChanged = draw.dynamicViewport.has_value();
+    run.m_scissorChanged = draw.scissor.has_value();
+    return true;
+}
+
+void RasterProgram::PassRun::End() {
+    if (!m_open)
+        return;
+    m_recording->Commands().EndPass();
+    m_open = false;
 }
 
 } // namespace org::services

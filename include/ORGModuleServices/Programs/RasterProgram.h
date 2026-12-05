@@ -138,6 +138,43 @@ struct RasterProgram {
     // Record time. Begins a render pass, binds the program, pushes constants, draws and ends the pass. Returns false and
     // records nothing when the draw does not match the program or its viewport is empty. A skipped draw's reason is logged once.
     bool Draw(org::RecordingContext& recording, const DrawDesc& draw) const;
+
+    // Consecutive draws in one rendering pass. Draw(run, ...) continues the run's open pass when the draw has the same
+    // attachments (views and resources), render area and depth range, and loads every attachment (LoadOp::Load). Otherwise it
+    // ends the open pass and begins its own. Programs may differ between the draws. Nothing else may be recorded into the list
+    // while a pass is open: call End first (the destructor ends it too).
+    class PassRun {
+    public:
+        explicit PassRun(org::RecordingContext& recording) noexcept : m_recording(&recording) {}
+        ~PassRun() { End(); }
+        PassRun(const PassRun&) = delete;
+        PassRun& operator=(const PassRun&) = delete;
+        // Ends the open pass, if any.
+        void End();
+
+    private:
+        friend struct RasterProgram;
+        org::RecordingContext* m_recording;
+        bool m_open = false;
+        std::array<rhi::ColorAttachment, 8> m_colours{};
+        std::uint32_t m_colourCount = 0;
+        rhi::DepthAttachment m_depth{};
+        bool m_hasDepth = false;
+        Viewport m_area{};
+        // The open pass's state a draw set: the next draw sets its own or restores the render area's.
+        bool m_viewportChanged = false;
+        bool m_scissorChanged = false;
+        rhi::PipelineLayoutHandle m_layout{};
+        rhi::PipelineHandle m_pipeline{};
+    };
+    bool Draw(PassRun& run, const DrawDesc& draw) const;
+
+private:
+    // Draw's checks and attachments. False (logged once) when the draw is skipped.
+    bool Attachments(org::RecordingContext& recording, const DrawDesc& draw, std::array<rhi::ColorAttachment, 8>& colours,
+        rhi::DepthAttachment& depth) const;
+    // The draw's commands inside an open pass: state the pass does not set, constants, the query and the draw.
+    void RecordDraw(org::RecordingContext& recording, const DrawDesc& draw) const;
 };
 
 } // namespace org::services
