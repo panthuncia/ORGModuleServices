@@ -432,9 +432,9 @@ pipeline:
 
 | Shader | Names in the file's union |
 |---|---|
-| `ClusterLOD/pathTrace.lib.hlsl` | 81 |
+| `PathTracing/pathTrace.lib.hlsl` | 81 |
 | `ClusterLOD/DeepVisibilityResolve.hlsl` | 80 |
-| `ClusterLOD/rayTracedReflectionShade.hlsl` | 78 |
+| `Reflections/rayTracedReflectionShade.hlsl` | 78 |
 | `ClusterLOD/AVBOITShade.hlsl` | 78 |
 | `ClusterLOD/workGraphCulling.hlsl` | 74 |
 | `ClusterLOD/computeCulling.hlsl` | 74 |
@@ -463,7 +463,7 @@ where one exists. They do not include the facade's Backend B itself, which is li
 |---|---|---|
 | 1 | `basicrhi_c_borrowed_recorder_v2`. Appends: `uav_barrier`, `buffer_barrier(binding, before, after)`, `clear_uav_uint/float(binding, values)`, `set_primitive_topology`, `set_viewports`, `set_scissors`, `begin_pass(bindings, load ops, clear values)`, `end_pass`, `begin_event`, `end_event`. A pass flag opts out of the host's automatic render pass. | 4 |
 | 2 | Named slots. `ORGResourceAccessDesc` gains `slotName`, and `ContributorPass` calls `NameUse` with it. A recorder entry `bind_module_pipeline(handle)` calls `RecordingContext::BindComputePipeline`/`BindGraphicsPipeline`, which fill b5 exactly as natively. The borrowed recorder's context must carry the `RecordingContext`. | 3 |
-| 3 | `org.modules.pipelines` as a C table: register a shader root, declare compute and graphics pipelines and command signatures from descriptions, and return handles item 2 binds. ContributorHost implements it over the host's `IModulePipelineService`. | 5 |
+| 3 | `org.modules.pipelines` as a C table: register a shader root, declare compute and graphics pipelines and command signatures from descriptions, request pipelines built on demand (`RequestPipeline`, bound once `Ready`), build work graph programs (`BuildWorkGraph`), and return handles item 2 binds. ContributorHost implements it over the host's `IModulePipelineService`. | 5 |
 | 4 | OMS services as C tables, each implemented in ContributorHost over the host's `IModuleHost`: settings (1), commands (1, already JSON text), readback (2, callback with bytes and footprints), device info (0.5), shader interfaces (1), upscaler hints (1, the mask named by binding or export). | 6.5 |
 | 5 | Debug panels. The table is easy (1). The hard part is that ImGui in a DLL needs the host's context and allocator (`ImGui::SetCurrentContext`, `SetAllocatorFunctions`), and both sides must use the same ImGui version. | 3 |
 | 6 | Per-pass dynamic declarations. `ORGPassDesc` gains `declarationChanged(userData)`, polled each frame and mapped to `IDynamicDeclaredResources::DeclaredResourcesChanged`. The pass's accesses and resources are then redeclared alone. Resizing a `DeclareResource` resource becomes a new description under the same id. | 5 |

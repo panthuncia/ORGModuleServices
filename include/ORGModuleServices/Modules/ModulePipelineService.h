@@ -66,6 +66,30 @@ struct GraphicsPipelineDesc {
     std::optional<rhi::PrimitiveTopology> topology;
 };
 
+// A work graph program on the ABI v1 compute layout, its nodes in one shader library (target lib_6_8 unless set; the entry is
+// unused). Exports and entry points name the library's node functions and nodes.
+struct WorkGraphPipelineDesc {
+    struct EntryPoint {
+        std::string node;
+        uint32_t arrayIndex = 0;
+    };
+    PipelineShaderSource library;
+    std::vector<PipelineShaderDefine> defines;
+    std::vector<std::string> exports;
+    std::vector<EntryPoint> entryPoints;
+    std::string programName;
+    rhi::WorkGraphFlags flags = rhi::WorkGraphFlags::WorkGraphFlagsIncludeAllAvailableNodes;
+    std::string name;
+};
+
+// A built work graph program and its descriptor slots: a payload with no pipeline whose resources and layout resolve from a
+// pass's declarations as a pipeline's do (bind the layout, then the slots' indices, then dispatch the graph).
+struct ModuleWorkGraph {
+    std::shared_ptr<rhi::WorkGraphPtr> graph;
+    std::shared_ptr<const org::PipelineStatePayload> slots;
+    explicit operator bool() const noexcept { return graph && slots; }
+};
+
 // A command signature on an ABI v1 layout. A Constant argument writes the indirect root parameter
 // (abi::IndirectCommandSignatureRootSignatureIndex).
 struct CommandSignatureDesc {
@@ -97,6 +121,9 @@ public:
     // One device's current payload, or null when that device has none (yet). A host with one device may leave the default,
     // which answers for every device with the primary's built payload (Bound: it waits, and throws when there is none).
     virtual std::shared_ptr<const org::PipelineStatePayload> PayloadFor(org::BackendInstanceId) const { return Bound(); }
+    // Whether the primary device's build is ready to bind without waiting. A pipeline a graph build declared (DeclarePipeline)
+    // is ready by the graph's first frame, so the default answers true; a requested one (RequestPipeline) answers its build.
+    virtual bool Ready() const noexcept { return true; }
 };
 
 // The host's side of a command signature handle. BasicRenderer wraps a br::CommandSignatureState.
@@ -116,6 +143,8 @@ public:
 
     // Whether the host declared it; a declared pipeline may still be building.
     explicit operator bool() const noexcept { return static_cast<bool>(m_source); }
+    // Whether it can be bound now without waiting (IPipelineSource::Ready). False when none was declared.
+    bool Ready() const noexcept { return m_source && m_source->Ready(); }
 
     std::shared_ptr<const org::PipelineStatePayload> Bound() const {
         if (!m_source) throw std::runtime_error("ModulePipeline: no pipeline was declared");
@@ -180,6 +209,17 @@ public:
     virtual ModulePipeline DeclarePipeline(const ComputePipelineDesc& desc) = 0;
     virtual ModulePipeline DeclarePipeline(const GraphicsPipelineDesc& desc) = 0;
     virtual ModuleCommandSignature DeclareCommandSignature(const CommandSignatureDesc& desc) = 0;
+
+    // A pipeline built on demand: the build starts now and nothing waits for it, not the graph build either. Bind it only once
+    // ModulePipeline::Ready() (a pass skips the work that needs it until then), so call these where the variants a frame
+    // needs become known (a pass's Prepare, say). Requesting the same description again returns the same pipeline, and a
+    // description a pass also declares is the same pipeline. An empty handle when the host cannot build on demand.
+    virtual ModulePipeline RequestPipeline(const ComputePipelineDesc& desc) { (void)desc; return {}; }
+    virtual ModulePipeline RequestPipeline(const GraphicsPipelineDesc& desc) { (void)desc; return {}; }
+
+    // Builds a work graph program now, waiting for its compile; each call builds anew (a reload calls it again). An empty
+    // result when the host has no work graphs or the build failed (the host reports why).
+    virtual ModuleWorkGraph BuildWorkGraph(const WorkGraphPipelineDesc& desc) { (void)desc; return {}; }
 };
 
 inline ComputePipelineDesc ComputePipeline(std::wstring path, std::wstring entry, std::string name,
