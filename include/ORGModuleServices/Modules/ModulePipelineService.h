@@ -13,6 +13,7 @@
 #include <rhi.h>
 
 #include "Render/PipelineState.h"
+#include "Render/QueueKind.h"
 
 #include <ORGModuleServices/Modules/ModuleRootAbi.h>
 #include <ORGModuleServices/Modules/ModuleRootLayout.h>
@@ -93,6 +94,9 @@ public:
     virtual std::shared_ptr<const org::PipelineStatePayload> Bound() const = 0;
     // The current payload, built or not, without waiting. Only compared: it identifies the build.
     virtual const org::PipelineStatePayload* Peek() const noexcept = 0;
+    // One device's current payload, or null when that device has none (yet). A host with one device may leave the default,
+    // which answers for every device with the primary's built payload (Bound: it waits, and throws when there is none).
+    virtual std::shared_ptr<const org::PipelineStatePayload> PayloadFor(org::BackendInstanceId) const { return Bound(); }
 };
 
 // The host's side of a command signature handle. BasicRenderer wraps a br::CommandSignatureState.
@@ -120,6 +124,10 @@ public:
     operator std::shared_ptr<const org::PipelineStatePayload>() const { return Bound(); }
 
     const org::PipelineStatePayload* PeekPayload() const noexcept { return m_source ? m_source->Peek() : nullptr; }
+    // One device's current payload (IPipelineSource::PayloadFor); null when none was declared.
+    std::shared_ptr<const org::PipelineStatePayload> PayloadFor(org::BackendInstanceId device) const {
+        return m_source ? m_source->PayloadFor(device) : nullptr;
+    }
     uint64_t GetGeneration() const noexcept {
         const auto* payload = PeekPayload();
         return payload ? payload->generation : 0;
