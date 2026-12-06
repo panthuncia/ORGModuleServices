@@ -27,6 +27,8 @@ add_library(ORGModuleServices STATIC
     src/BackingPoolBinding.cpp
     src/BufferImage.cpp
     src/BufferJournal.cpp
+    src/Buffers/BufferView.cpp
+    src/Buffers/DynamicBuffer.cpp
     src/BuildContext.cpp
     src/BufferChains.cpp
     src/ComposedVersions.cpp

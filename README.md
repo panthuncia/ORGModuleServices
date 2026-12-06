@@ -337,3 +337,12 @@ ctest --test-dir build/buffers-tests -C Release --output-on-failure
 The only mandatory library dependency is `BasicRHI::BasicRHI`. DXC is discovered from `dxcapi.h`, loaded dynamically, and can be disabled with `ORG_MODULE_SERVICES_ENABLE_DXC=OFF`. Vulkan headers and libraries are not required unless a host separately enables a Vulkan implementation.
 
 Consumers use the exported `ORGModuleServices::ORGModuleServices` CMake target. Hosts install these services into their graph execution context; graph scheduling remains entirely owned by ORG.
+
+## Dynamic buffers
+
+`Buffers/DynamicBuffer.h` (`org::DynamicBuffer`, moved from BasicRenderer): a GPU buffer of rows that grows, with views
+(`Buffers/BufferView.h`) handed out per allocation, paged allocation, a CPU shadow, bulk writes and asynchronous reserves. A host
+can attach a backing pool and journal so its versions publish through the versioned-buffer pool above
+(`SetVersionedGraphBackingPool`, `CaptureVersionedGraphState`). `Buffers/StructuredBackingFlags.h` gives the flags a structured
+buffer of a stride needs on D3D12 (a resource of its own when the stride does not divide 512). BasicRenderer keeps forwarding
+headers at `BasicRenderer/Extensions/Buffers/`.
