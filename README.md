@@ -162,6 +162,11 @@ and s1. `Modules/ModuleRootAbi.h` gives the root parameter indices and counts. `
 declares the HLSL side under BasicRenderer's names, and stands down when BasicRenderer's `cbuffers.hlsli` came first.
 `CreateModulePipelineLayout` (`Modules/ModuleRootLayout.h`) creates the layout on a host that has none.
 
+Three small shader helpers sit beside it, for modules that would otherwise copy them: `orgLoadingUtils.hlsli` (typed
+loads from byte-address buffers), `orgWaveIntrinsics.hlsli` (128-bit wave masks and group leaders) and `orgRtasArgs.hlsli`
+(the GPU argument layouts of acceleration structure builds, which D3D12 and Vulkan lay out differently). Each keeps the
+include guard of the BasicRenderer header it came from, so a shader that reaches both compiles one copy.
+
 The scene contracts (`Modules/SceneContracts.h`, `shaders/Modules/orgSceneContracts.hlsli`, version 1) fix the shapes a
 host and its modules share:
 
