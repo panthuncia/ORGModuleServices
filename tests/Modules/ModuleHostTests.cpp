@@ -298,34 +298,34 @@ void TestShaderInterfaces() {
     DefaultModuleHost host;
     auto* interfaces = static_cast<IModuleHost&>(host).GetService<IShaderInterfaceService>();
     assert(interfaces == &host.ShaderInterfaces());
-    assert(interfaces->FindInterface("hair.view.v1") == nullptr);
+    assert(interfaces->FindInterface("hair.view") == nullptr);
 
     ShaderInterface view;
-    view.id = "hair.view.v1";
-    view.include = "HairHost/hairView.v1.hlsli";
+    view.id = "hair.view";
+    view.include = "HairHost/hairView.hlsli";
     view.resources.push_back(ShaderInterfaceResource{ "Builtin::CameraBuffer", ShaderInterfaceAccess::ShaderResource, false, std::nullopt });
     view.resources.push_back(ShaderInterfaceResource{ "Builtin::LinearDepth", ShaderInterfaceAccess::ShaderResource, true,
         std::pair<uint32_t, uint32_t>{ 0u, 1u } });
     view.defines.emplace_back("HAIR_HOST_VIEW", "1");
     interfaces->RegisterInterface(view);
-    interfaces->RegisterInterface(ShaderInterface{ "hair.wind.v1", "HairHost/hairWind.v1.hlsli", {}, {} });
+    interfaces->RegisterInterface(ShaderInterface{ "hair.wind", "HairHost/hairWind.hlsli", {}, {} });
     // No id: ignored.
     interfaces->RegisterInterface(ShaderInterface{});
 
-    const ShaderInterface* found = interfaces->FindInterface("hair.view.v1");
-    assert(found && found->include == "HairHost/hairView.v1.hlsli");
+    const ShaderInterface* found = interfaces->FindInterface("hair.view");
+    assert(found && found->include == "HairHost/hairView.hlsli");
     assert(found->resources.size() == 2 && found->resources[1].optional && found->resources[1].mips->second == 1u);
     assert(found->defines.size() == 1 && found->defines[0].first == "HAIR_HOST_VIEW");
-    assert((host.ShaderInterfaces().InterfaceIds() == std::vector<std::string>{ "hair.view.v1", "hair.wind.v1" }));
+    assert((host.ShaderInterfaces().InterfaceIds() == std::vector<std::string>{ "hair.view", "hair.wind" }));
 
     // Replacing: the new implementation answers, and the pointer to the old one stays valid.
     ShaderInterface replacement = view;
     replacement.include = "HairHost/hairView.v1b.hlsli";
     replacement.resources.clear();
     interfaces->RegisterInterface(std::move(replacement));
-    const ShaderInterface* replaced = interfaces->FindInterface("hair.view.v1");
+    const ShaderInterface* replaced = interfaces->FindInterface("hair.view");
     assert(replaced && replaced != found && replaced->include == "HairHost/hairView.v1b.hlsli" && replaced->resources.empty());
-    assert(found->include == "HairHost/hairView.v1.hlsli");
+    assert(found->include == "HairHost/hairView.hlsli");
     assert(host.ShaderInterfaces().InterfaceIds().size() == 2);
 }
 

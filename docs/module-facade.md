@@ -305,7 +305,7 @@ public:
     SelectTokens Declare(facade::Builder& builder)
     {
         SelectTokens tokens{};
-        // hair.view.v1 first: today's declarer adds its defines before the pass's own interfaces.
+        // hair.view first: today's declarer adds its defines before the pass's own interfaces.
         const auto interfaces = Services().Interfaces({ kHairViewInterface, kHairSceneInterface });
         tokens.pipeline = m_pipeline = Services().ComputePipeline(
             L"HairShaders/hairSelectEvaluate.hlsl", L"HairSelectCS", "Hair.Select", &interfaces);
@@ -364,7 +364,7 @@ What this shows:
   hair would need dynamic resource declarations (see the gap list).
 - `preparation.NativeHostData()` is also Backend A only. Hair reads its `HairFrame` from the host frames
   (`Modules/HostFrame.h`). On Backend B the frame would come from an `ORGHostSnapshot` of an agreed type id instead.
-- Exactness: the pipeline's define order follows the interface order. List `hair.view.v1` first to keep today's order
+- Exactness: the pipeline's define order follows the interface order. List `hair.view` first to keep today's order
   and so today's pipeline descriptions.
 
 ## Gap list for Backend B

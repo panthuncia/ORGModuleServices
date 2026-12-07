@@ -9,10 +9,11 @@
 
 // Shader interfaces: HLSL a module calls but the host implements. A module that needs something only the host can do on
 // the GPU (evaluate its lights, write its G-buffer, rasterize into its shadow map, load its camera) names an interface by
-// id ("hair.lighting.v1"), documents the HLSL functions it expects, and includes the interface's file. The host registers
+// id ("hair.lighting"), documents the HLSL functions it expects, and includes the interface's file. The host registers
 // an implementation: the file the module's include resolves to, and the host resources that code reads or writes. The
 // module's pass declares those resources (they are the host's names, not the module's) and adds the defines to its
-// pipelines. The interface's id is versioned by its owner: a change to the functions is a new id.
+// pipelines. Ids carry no version: the module and the host's HLSL are compiled together from source, so a mismatch fails to
+// compile. A module that must keep old hosts working through an incompatible change gives the new form a new id.
 namespace org::modules {
 
 enum class ShaderInterfaceAccess : uint8_t {
@@ -37,7 +38,7 @@ struct ShaderInterfaceResource {
 struct ShaderInterface {
 	std::string id;
 	// What the module writes after #include: a path under a registered shader include prefix, e.g.
-	// "HairHost/hairLighting.v1.hlsli" (IModulePipelineService::RegisterShaderRoot or the host's own prefix table).
+	// "HairHost/hairLighting.hlsli" (IModulePipelineService::RegisterShaderRoot or the host's own prefix table).
 	std::string include;
 	std::vector<ShaderInterfaceResource> resources;
 	// Added to every pipeline of the module that includes the interface.
