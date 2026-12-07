@@ -252,12 +252,12 @@ replace `HairPassDeclarer`, and the adapter supplies `IDynamicDeclaredResources`
 namespace facade = org::modules::facade;
 
 // What every hair pass shares (today's HairPass plus HairPassDeclarer). HairPassContext would carry the module's
-// facade::Services and its frame source in place of today's PassHost.
+// facade::Services in place of today's PassHost.
 template<class Tokens>
 class HairFacadePass {
 public:
     explicit HairFacadePass(HairPassContext context)
-        : m_runtime(std::move(context.runtime)), m_services(context.services), m_frames(std::move(context.frames)) {}
+        : m_runtime(std::move(context.runtime)), m_services(context.services) {}
 
     bool DeclarationChanged() const { return m_declared != m_runtime->GpuBuffers(); }
     void Revision(std::vector<uint64_t>& out) const
@@ -270,10 +270,9 @@ public:
         HairPassFrame frame;
         if (!tokens.hasBuffers) return frame;
         frame.plan = m_runtime->FramePlan();
-        HairHostFrame host;
-        if (m_frames && m_frames->ReadFrame(preparation.NativeHostData(), host)) {
-            frame.outputWidth = host.outputWidth;
-            frame.outputHeight = host.outputHeight;
+        if (const auto hair = org::modules::ReadHostFrame<HairFrame>(preparation.NativeHostData())) {
+            frame.outputWidth = hair->host.outputWidth;
+            frame.outputHeight = hair->host.outputHeight;
         }
         return frame;
     }
@@ -289,7 +288,6 @@ protected:
 
     std::shared_ptr<HairRuntime> m_runtime;
     facade::Services m_services;
-    std::shared_ptr<const IHairFrameSource> m_frames;
     std::shared_ptr<const HairGpuBuffers> m_declared;
     facade::Pipeline m_pipeline;
 };
@@ -364,8 +362,8 @@ What this shows:
 - `builder.Read(buffers->instances)` passes a `std::shared_ptr<org::Buffer>`. That is the Backend A `ResourceRef`
   constructor. On Backend B, hair's growable buffers would have to become `OwnedResource`s declared through the ABI, or
   hair would need dynamic resource declarations (see the gap list).
-- `preparation.NativeHostData()` is also Backend A only. Hair already reads the host frame through `IHairFrameSource`.
-  On Backend B that source would read an `ORGHostSnapshot` of an agreed type id instead of an `IHostExecutionData`.
+- `preparation.NativeHostData()` is also Backend A only. Hair reads its `HairFrame` from the host frames
+  (`Modules/HostFrame.h`). On Backend B the frame would come from an `ORGHostSnapshot` of an agreed type id instead.
 - Exactness: the pipeline's define order follows the interface order. List `hair.view.v1` first to keep today's order
   and so today's pipeline descriptions.
 
@@ -399,7 +397,7 @@ The borrowed recorder (`basicrhi_c_borrowed_recorder_v1`, `BasicRHI/rhi_c.h`) ha
 | Readback | No readback after the graph. | Hair captures and diagnostics |
 | Module bindings | `after`/`before` are host anchor ids or pass ids, `epoch` is a host epoch id, and resources are export ids. Nothing translates a module's logical names, and there is no manifest or required/optional import check. | Every module |
 | Typed packets | The packet is `void*` plus a `destroy` callback. | The facade: see below |
-| Host frame data | `ORGHostSnapshot` is an untyped blob named by `typeId`. Native passes read `IHostExecutionData`. | Hair's frame source |
+| Host frame data | `ORGHostSnapshot` is an untyped blob named by `typeId`. Native passes read `IHostExecutionData`. | Every module reading host frames (`ReadHostFrame`) |
 
 ### Packet lifetime and type safety on Backend B
 

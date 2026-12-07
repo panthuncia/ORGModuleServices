@@ -9,7 +9,7 @@
 
 #include <ORGModuleServices/Modules/ModulePipelineService.h>
 
-// Helpers for a module pass's Revision (org::TypedRenderGraphPass), as BasicRenderer's Extensions/PassRevision.h: what its
+// Helpers for a module pass's Revision (org::TypedRenderGraphPass), as BasicRenderer's private Pipeline/PassSupport/PassRevision.h: what its
 // Prepare and Record depend on beyond its bindings. While a pass's revision stays the same, a kept recording of its epoch may
 // be submitted again instead of recording anew (GraphHost::SetKeptEpochs). So a revision holds every value Record bakes
 // into the list that can change without a rebuild: settings read in Prepare, sizes and counts known on the CPU, the

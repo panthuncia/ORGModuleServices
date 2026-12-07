@@ -13,7 +13,7 @@
 #include <ORGModuleServices/Modules/ModuleRootAbi.h>
 
 // Recording helpers for a module's common pass shapes, on the module shader ABI v1 (ModuleRootAbi.h). They are
-// BasicRenderer's br::render record helpers (Extensions/RecordHelpers.h) with the same names, arguments and commands, taking
+// BasicRenderer's br::render record helpers (its private Pipeline/PassSupport/RecordHelpers.h) with the same names, arguments and commands, taking
 // module pipeline handles instead of BasicRenderer's. Each records directly through the pass's record context, which
 // resolves declared views and resources against the frame and retains what the commands name.
 namespace org::modules::record {

@@ -256,4 +256,19 @@ inline CommandSignatureDesc ConstantsDispatchCommandSignature(uint32_t constantC
     return desc;
 }
 
+// A module's registration of its own shader root with the host, from the folder the host staged the module's shaders in.
+// An empty directory registers nothing: the host registered the root itself. Throws std::invalid_argument when the host
+// refuses the root (the prefix is registered for another folder).
+inline void RegisterModuleShaderRoot(IModulePipelineService& pipelines, std::string_view virtualPrefix, std::filesystem::path directory,
+    std::vector<std::string> slotPrefixes = {}) {
+    if (directory.empty()) return;
+    ShaderRootDesc root;
+    root.virtualPrefix = std::string(virtualPrefix);
+    root.directory = std::move(directory);
+    root.slotPrefixes = std::move(slotPrefixes);
+    if (!pipelines.RegisterShaderRoot(root)) {
+        throw std::invalid_argument("the host refused the shader root '" + root.virtualPrefix + "' at '" + root.directory.string() + "'");
+    }
+}
+
 } // namespace org::modules
