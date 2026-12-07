@@ -179,13 +179,6 @@ uint GetRootPerMeshInstanceBufferIndex()
 #endif
 }
 
-// Lighting passes' switches (MiscShadowingMode and the rest in ShaderBuffers.h).
-uint GetRootShadowingMode() { return UintRootConstant24; } // SHADOWING_MODE_* (shaders/Common/defines.h)
-bool GetRootEnablePunctualLights() { return UintRootConstant25 != 0u; }
-uint GetRootScreenSpaceAOMode() { return UintRootConstant26; } // SCREEN_SPACE_AO_MODE_* (shaders/Common/defines.h)
-bool GetRootEnableSkybox() { return UintRootConstant27 != 0u; }
-bool GetRootEnableRayTracedSunShadow() { return UintRootConstant28 != 0u; }
-
 #endif // !__CBUFFERS_HLSL__ && !ORG_MODULE_ABI_ROOT_DECLARED
 
 #endif // ORG_MODULE_ABI_HLSLI
