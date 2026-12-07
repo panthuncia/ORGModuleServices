@@ -241,7 +241,8 @@ endif()
 # Modules: the services a host offers render graph modules (include/ORGModuleServices/Modules/), the module shader ABI v1
 # (Modules/ModuleRootAbi.h, shaders/Modules/orgModuleAbi.hlsli), the shared scene contracts (Modules/SceneContracts.h,
 # shaders/Modules/orgSceneContracts.hlsli), the header-only record and revision helpers (Modules/RecordHelpers.h,
-# Modules/PassRevision.h, Modules/ResourceGroupResolver.h) and an in-memory host for plain-ORG hosts (Modules/DefaultModuleHost.h).
+# Modules/PassRevision.h, Modules/ResourceGroupResolver.h), how a module's per-frame host data reaches its passes
+# (Modules/HostFrame.h) and an in-memory host for plain-ORG hosts (Modules/DefaultModuleHost.h).
 target_sources(ORGModuleServices PRIVATE
     src/Modules/DefaultModuleHost.cpp
     src/Modules/DeviceInfo.cpp
