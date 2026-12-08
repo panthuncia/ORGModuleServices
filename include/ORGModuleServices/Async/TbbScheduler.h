@@ -127,7 +127,9 @@ public:
     };
 
     // Sets oneTBB's global worker limit for the scheduler's life.
-    explicit TbbScheduler(Desc a_desc = {});
+    // Two constructors, not a default argument: Desc's member initializers are not complete inside the class for Clang.
+    TbbScheduler() : TbbScheduler(Desc{}) {}
+    explicit TbbScheduler(Desc a_desc);
     ~TbbScheduler() override;
     TbbScheduler(const TbbScheduler&) = delete;
     TbbScheduler& operator=(const TbbScheduler&) = delete;
