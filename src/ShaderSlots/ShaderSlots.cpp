@@ -265,6 +265,18 @@ void CollectFunctionDefinitions(const TSNode& node, std::vector<TSNode>& outDefi
     }
 }
 
+// A function defined inside a struct, class or interface body. It belongs to its type: calls to it (obj.Method(),
+// Type::Method()) name it through an object or a type, not by its bare name, and the same name may be a free function or
+// another type's member.
+bool IsMemberFunctionDefinition(TSNode definition) {
+    for (TSNode parent = ts_node_parent(definition); !ts_node_is_null(parent); parent = ts_node_parent(parent)) {
+        if (strcmp(ts_node_type(parent), "field_declaration_list") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void BuildFunctionDefs(std::unordered_map<std::string, std::vector<TSNode>>& functionDefs, const char* preprocessedSource, const TSNode& root) {
     std::vector<TSNode> functionDefinitions;
     CollectFunctionDefinitions(root, functionDefinitions);
@@ -1398,8 +1410,15 @@ std::string pruneUnusedCodeMultiRoots(
 
     std::vector<TSNode> functionDefinitions;
     CollectFunctionDefinitions(root, functionDefinitions);
+    // Types are not pruned, so neither are their member functions; what a member calls is reachable.
+    std::vector<TSNode> memberBodies;
     for (const TSNode& node : functionDefinitions)
     {
+        if (IsMemberFunctionDefinition(node))
+        {
+            memberBodies.push_back(ts_node_child_by_field_name(node, "body", static_cast<uint32_t>(strlen("body"))));
+            continue;
+        }
         auto fnName = ExtractFunctionNameFromDefinition(preprocessedSource, node);
         if (!fnName.has_value()) {
             continue;
@@ -1458,6 +1477,9 @@ std::string pruneUnusedCodeMultiRoots(
 
             walk(body);
         };
+
+    for (TSNode body : memberBodies)
+        enqueueCalls(body);
 
     while (!work.empty())
     {

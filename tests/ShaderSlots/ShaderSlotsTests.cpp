@@ -223,8 +223,57 @@ void TestTextHelpers() {
 
 } // namespace
 
+// Interfaces and member functions: an interface is a type, not a function, and a member function stays with its type even
+// though its calls (k.Evaluate) name it through an object; what a member calls is reachable.
+constexpr const char* kTypeSource = R"(
+interface IKind
+{
+    float Evaluate(float x);
+};
+
+float Helper(float x)
+{
+    return x * 2.0f;
+}
+
+float Unused(float x)
+{
+    return x;
+}
+
+struct KindA : IKind
+{
+    float Evaluate(float x) { return Helper(x); }
+};
+
+float Evaluate(float x)
+{
+    return x;
+}
+
+[numthreads(64, 1, 1)]
+void MainCS(uint3 id : SV_DispatchThreadID)
+{
+    KindA k;
+    float y = k.Evaluate(1.0f);
+}
+)";
+
+void TestTypesAndMembers() {
+    const slots::PreparedShaderSource prepared = slots::PrepareShaderSourceForEntryPoint(kTypeSource, "MainCS");
+    Check(prepared.diagnostics.parseSucceeded && prepared.diagnostics.errorNodeCount == 0, "interfaces parse without errors");
+    Check(prepared.diagnostics.pruningApplied, "the unused function is pruned");
+    Check(Contains(prepared.sourceBeforeRewrite, "interface IKind"), "the interface stays");
+    Check(Contains(prepared.sourceBeforeRewrite, "float Evaluate(float x);"), "its method declarations stay");
+    Check(Contains(prepared.sourceBeforeRewrite, "float Evaluate(float x) { return Helper(x); }"), "a member function stays with its type");
+    Check(Contains(prepared.sourceBeforeRewrite, "float Helper(float x)"), "what a member calls is reachable");
+    Check(!Contains(prepared.sourceBeforeRewrite, "float Unused(float x)"), "an unreached free function is pruned");
+    Check(!Contains(prepared.sourceBeforeRewrite, "    return x;\n}"), "a free function sharing a member's name is pruned on its own");
+}
+
 int main() {
     Run("helpers and pruning", TestHelpersAndPruning);
+    Run("types and members", TestTypesAndMembers);
     Run("exact rewrite", TestExactRewrite);
     Run("leftover prefixes", TestLeftoverPrefixes);
     Run("missing replacement", TestMissingReplacement);
