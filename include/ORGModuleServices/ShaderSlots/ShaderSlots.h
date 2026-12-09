@@ -19,7 +19,8 @@
 namespace org::services::slots {
 
 // Part of every artifact key a host derives from the rewritten text: bump it when the rewrite changes.
-inline constexpr uint32_t kSlotScanVersion = 2;
+// 3: namespace-qualified calls reach their definitions (a generated material program's functions were pruned).
+inline constexpr uint32_t kSlotScanVersion = 3;
 
 // What a host configures about the scan.
 struct ScanOptions {

@@ -187,6 +187,14 @@ std::string CanonicalizePreprocessedShaderSourceForHash(
 
 namespace {
 
+// A call's function as the catalogues key it: a namespace-qualified call (ns::F, a generated program's functions) by the
+// function's own name, which is how its definition inside the namespace block is recorded.
+std::string UnqualifiedCallName(std::string name)
+{
+    const size_t scope = name.rfind("::");
+    return scope == std::string::npos ? name : name.substr(scope + 2);
+}
+
 TSNode FindFunctionNameNodeInDeclarator(TSNode node)
 {
     if (ts_node_is_null(node)) {
@@ -558,6 +566,7 @@ void CollectBRSLIdentifiersFromRoots(
                             uint32_t e = ts_node_end_byte(fnNode);
                             std::string funcName(preprocessedSource + s, e - s);
                             trimInPlace(funcName);
+                            funcName = UnqualifiedCallName(std::move(funcName));
 
                             if (funcName == "ResourceDescriptorIndex")
                             {
@@ -1267,6 +1276,7 @@ std::vector<std::string> CollectUndefinedInternalCalls(
                 uint32_t end = ts_node_end_byte(functionNode);
                 std::string functionName(source + start, end - start);
                 TrimInPlace(functionName);
+                functionName = UnqualifiedCallName(std::move(functionName));
 
                 if (originalDefinedFunctionNames.contains(functionName) &&
                     !currentlyDefinedFunctionNames.contains(functionName))
@@ -1464,6 +1474,7 @@ std::string pruneUnusedCodeMultiRoots(
 
                             std::string called(preprocessedSource + ss, ee - ss);
                             TrimInPlace(called);
+                            called = UnqualifiedCallName(std::move(called));
 
                             if (bodyMap.count(called) && visited.insert(called).second)
                                 work.push_back(called);
