@@ -16,11 +16,11 @@
 #include <utility>
 #include <vector>
 
+#include "Render/LatchBlock.h"
 #include "Resources/Buffers/VersionedBuffer.h"
 
 namespace org {
 class Buffer;
-class LatchBlock;
 }
 
 namespace org::services {
@@ -80,6 +80,9 @@ struct LatchRegistration {
     std::string name;
     std::uint32_t slots = 0;  // frame slots
     GrowthPolicy policy = GrowthPolicy::Headroom(0);
+    // What a published copy's run reads in the block where nothing was written for it (LatchBlock::Unwritten). Not used by a
+    // dedicated block (one slot), which the host never clears.
+    LatchBlock::Unwritten unwritten = LatchBlock::Unwritten::Zero;
 };
 
 struct GrowableHandle {
@@ -260,9 +263,11 @@ public:
     LatchHandle Register(LatchRegistration registration);
     /**
      * @brief Any thread. Registers a latch block by what it holds: Shared makes a dedicated block (one region), PerRun a block of
-     * the runtime's frame arena.
+     * the runtime's frame arena, whose published copies' runs read zeros or their last values where nothing was written
+     * (`unwritten`).
      */
-    LatchHandle Register(std::string name, LatchRegions regions, GrowthPolicy policy = GrowthPolicy::Headroom(0));
+    LatchHandle Register(std::string name, LatchRegions regions, GrowthPolicy policy = GrowthPolicy::Headroom(0),
+                         LatchBlock::Unwritten unwritten = LatchBlock::Unwritten::Zero);
     /**
      * @brief Any thread. Wraps `first` as the first version of a new buffer of the set and registers it, named as `first`.
      * Null for a null `first`. Throws as Register does.

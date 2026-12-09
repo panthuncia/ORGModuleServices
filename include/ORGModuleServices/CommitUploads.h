@@ -186,7 +186,7 @@ public:
         for (std::size_t i = 0; i < m_written.size(); ++i)
             if (!m_written[i] && m_layout.latch) {
                 const auto& copy = m_layout.copies[i];
-                auto region = m_layout.latch->Bytes(m_run).subspan(copy.latchOffset, copy.bytes);
+                auto region = m_layout.latch->Bytes(m_run, copy.latchOffset, copy.bytes);
                 std::memset(region.data(), 0, region.size());
             }
         return m_layout;
@@ -211,7 +211,7 @@ private:
             const auto& copy = listed[i];
             if (copy.target != key || copy.dstOffset != offset || bytes > copy.bytes || !m_layout.latch)
                 continue;
-            auto region = m_layout.latch->Bytes(m_run).subspan(copy.latchOffset, copy.bytes);
+            auto region = m_layout.latch->Bytes(m_run, copy.latchOffset, copy.bytes);
             std::memcpy(region.data(), data, bytes);
             std::memset(region.data() + bytes, 0, copy.bytes - bytes);
             m_written[i] = 1;

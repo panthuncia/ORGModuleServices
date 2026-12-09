@@ -226,10 +226,10 @@ LatchHandle GrowableBufferSet::Register(LatchRegistration registration) {
     return handle;
 }
 
-LatchHandle GrowableBufferSet::Register(std::string name, LatchRegions regions, GrowthPolicy policy) {
+LatchHandle GrowableBufferSet::Register(std::string name, LatchRegions regions, GrowthPolicy policy, LatchBlock::Unwritten unwritten) {
     // One region makes a dedicated block (LatchBlock::Create); any other count a block of the frame arena.
     const std::uint32_t slots = regions == LatchRegions::Shared ? 1u : 2u;
-    return Register(LatchRegistration{std::move(name), slots, policy});
+    return Register(LatchRegistration{std::move(name), slots, policy, unwritten});
 }
 
 std::shared_ptr<VersionedBuffer> GrowableBufferSet::Make(std::shared_ptr<Buffer> first, GrowableBufferSpec spec) {
@@ -511,7 +511,7 @@ GrowableBufferSet::Sealed GrowableBufferSet::Seal(Build&& build) {
         // A new layout from exactly what it asks; the same one outgrown by the registration's policy. Frames in flight keep the
         // block the sets they adopted name.
         const std::uint32_t bytes = slot.registration->policy.NextAs<std::uint32_t>(sameLayout ? slot.block->Stride() : 0, ask.bytes);
-        slot.block = LatchBlock::Create(slot.registration->name, bytes, slot.registration->slots);
+        slot.block = LatchBlock::Create(slot.registration->name, bytes, slot.registration->slots, slot.registration->unwritten);
         slot.layoutKey = ask.layoutKey;
         m_changed = true;
         ++m_stats.latches;
