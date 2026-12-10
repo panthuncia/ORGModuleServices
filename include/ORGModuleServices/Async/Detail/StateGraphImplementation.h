@@ -3312,6 +3312,15 @@ struct StateGraph<Binding>::Impl : std::enable_shared_from_this<typename StateGr
 				!propagatedReady.empty() ||
 				completionCount.load(std::memory_order_acquire) != 0 ||
 				!gpuSignals.empty() || !publishedSignals.empty() || !pendingRetirement.empty();
+			// The retry loop above runs before the completions: a build that answered RetryAfter in this drain, and a loop
+			// cut short by the time budget, left a deadline that loop never saw. Without a drain for it the node stays
+			// Blocked until unrelated work wakes the graph; a texture residency polling DirectStorage hung a start that way.
+			if (!retries.empty()) {
+				const auto retryNow = std::chrono::steady_clock::now();
+				const auto untilRetry = retries.top().deadline > retryNow ? retries.top().deadline - retryNow
+					: std::chrono::steady_clock::duration{};
+				retryDelay = retryDelay ? (std::min)(*retryDelay, untilRetry) : untilRetry;
+			}
             if (!gpuRecovery.empty() && !pauseGpuRecovery.load(std::memory_order_acquire)) {
                 const auto recoveryDelay = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                     std::chrono::milliseconds(8));
