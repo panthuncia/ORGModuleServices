@@ -1,7 +1,9 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -88,6 +90,26 @@ struct ModuleWorkGraph {
     std::shared_ptr<rhi::WorkGraphPtr> graph;
     std::shared_ptr<const org::PipelineStatePayload> slots;
     explicit operator bool() const noexcept { return graph && slots; }
+};
+
+// A work graph program building in the background (IModulePipelineService::RequestWorkGraph). Copies share the build. Poll
+// Ready() and take the result once it is; the build keeps running if every copy is dropped first (its destructor waits).
+class ModuleWorkGraphRequest {
+public:
+    ModuleWorkGraphRequest() = default;
+    explicit ModuleWorkGraphRequest(std::shared_future<ModuleWorkGraph> build) : m_build(std::move(build)) {}
+
+    // Whether a build was requested.
+    explicit operator bool() const noexcept { return m_build.valid(); }
+    // Whether the build finished (it may have failed: the result is then empty).
+    bool Ready() const {
+        return m_build.valid() && m_build.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    }
+    // The built program; waits for a build still running. Empty when none was requested or the build failed.
+    ModuleWorkGraph Result() const { return m_build.valid() ? m_build.get() : ModuleWorkGraph{}; }
+
+private:
+    std::shared_future<ModuleWorkGraph> m_build;
 };
 
 // A command signature on an ABI v1 layout. A Constant argument writes the indirect root parameter
@@ -220,6 +242,13 @@ public:
     // Builds a work graph program now, waiting for its compile; each call builds anew (a reload calls it again). An empty
     // result when the host has no work graphs or the build failed (the host reports why).
     virtual ModuleWorkGraph BuildWorkGraph(const WorkGraphPipelineDesc& desc) { (void)desc; return {}; }
+    // Builds a work graph program in the background: nothing waits for it. Poll the request's Ready() (a pass's Update, say)
+    // and keep the program it replaces until then. A host without background builds builds it now.
+    virtual ModuleWorkGraphRequest RequestWorkGraph(const WorkGraphPipelineDesc& desc) {
+        std::promise<ModuleWorkGraph> built;
+        built.set_value(BuildWorkGraph(desc));
+        return ModuleWorkGraphRequest(built.get_future().share());
+    }
 };
 
 inline ComputePipelineDesc ComputePipeline(std::wstring path, std::wstring entry, std::string name,
