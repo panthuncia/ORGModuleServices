@@ -46,8 +46,8 @@ inline void DeclareShaderInterfaceResource(org::RenderPassBuilder& builder, cons
 }
 
 // Declares, on one pass, the resources of the interfaces it uses. A resource two of them list the same way (name, access,
-// mips and view) is declared once, by the first. Optional resources need the graph to check for them: without one they
-// are left out.
+// mips and view) is declared once, by the first. An optional resource is declared only when the graph has it: the given
+// graph, or else the one the builder declares into.
 class ShaderInterfaceDeclarer {
 public:
 	explicit ShaderInterfaceDeclarer(org::RenderPassBuilder& builder, org::RenderGraph* graph = nullptr)
@@ -60,7 +60,7 @@ public:
 			if (resource.access == ShaderInterfaceAccess::UnorderedAccess && !options.includeUnorderedAccess) continue;
 			const bool optional = resource.optional || options.allOptional;
 			if (resource.optional && !options.includeOptional) continue;
-			if (optional && (!m_graph || !m_graph->RequestResourcePtr(org::ResourceIdentifier{ std::string_view{ resource.name } }, true))) continue;
+			if (optional && !Has(org::ResourceIdentifier{ std::string_view{ resource.name } })) continue;
 			if (Declared(resource)) continue;
 			m_declared.push_back(&resource);
 			DeclareShaderInterfaceResource(m_builder, resource);
@@ -69,6 +69,10 @@ public:
 	}
 
 private:
+	bool Has(const org::ResourceIdentifier& identifier) const {
+		return m_graph ? static_cast<bool>(m_graph->RequestResourcePtr(identifier, true)) : m_builder.HasResource(identifier);
+	}
+
 	bool Declared(const ShaderInterfaceResource& resource) const {
 		for (const ShaderInterfaceResource* declared : m_declared) {
 			if (declared->name == resource.name && declared->access == resource.access && declared->mips == resource.mips
