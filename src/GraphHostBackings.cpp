@@ -38,9 +38,9 @@ BackingAllocation AllocateGraphHostBacking(const GraphHostAccess& host, const Ba
             else
                 buffer->ResizeBytes(request.capacityClass);
         } else if (request.stride) {
-            buffer = Buffer::CreateUnmaterializedStructuredBuffer(static_cast<std::uint32_t>(request.capacityClass), request.stride, request.flags.unorderedAccess);
+            buffer = Buffer::CreateUnmaterializedStructuredBuffer(rhi::ContentLifetime::Persistent, static_cast<std::uint32_t>(request.capacityClass), request.stride, request.flags.unorderedAccess);
         } else {
-            buffer = Buffer::CreateSharedUnmaterialized(rhi::HeapType::DeviceLocal, request.capacityClass, request.flags.unorderedAccess);
+            buffer = Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Persistent, rhi::HeapType::DeviceLocal, request.capacityClass, request.flags.unorderedAccess);
         }
         if (!request.name.empty()) buffer->SetName(std::string(request.name).c_str());
         // Before Materialize: the group picks the block pool the allocation comes from.

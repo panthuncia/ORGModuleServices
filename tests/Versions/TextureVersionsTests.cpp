@@ -57,6 +57,7 @@ struct Context {
 std::shared_ptr<org::PixelBuffer> MakePixels(uint32_t width, uint32_t height, rhi::Format format, uint32_t mips,
     rhi::QueueSharing sharing, const char* name) {
     org::TextureDescription description{};
+    description.contentLifetime = rhi::ContentLifetime::Transient;
     description.format = format;
     description.channels = 4;
     description.hasSRV = true;
@@ -101,7 +102,7 @@ int Prefill(Context& c, org::Resource& texture, uint32_t mips, uint8_t value) {
     CHECK(footprints.bytes);
     rhi::ResourcePtr upload;
     CHECK(!rhi::Failed(device->CreateCommittedResource(
-        rhi::helpers::ResourceDesc::Buffer(footprints.bytes, rhi::HeapType::Upload, {}, "TextureVersionsTests prefill"), upload)));
+        rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, footprints.bytes, rhi::HeapType::Upload, {}, "TextureVersionsTests prefill"), upload)));
     void* mapped = nullptr;
     upload->Map(&mapped, 0, footprints.bytes);
     CHECK(mapped);
@@ -152,7 +153,7 @@ int CountNonZero(Context& c, org::Resource& texture, uint32_t mips, uint32_t byt
     CHECK(footprints.bytes);
     rhi::ResourcePtr readback;
     CHECK(!rhi::Failed(device->CreateCommittedResource(
-        rhi::helpers::ResourceDesc::Buffer(footprints.bytes, rhi::HeapType::Readback, {}, "TextureVersionsTests readback"), readback)));
+        rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, footprints.bytes, rhi::HeapType::Readback, {}, "TextureVersionsTests readback"), readback)));
     rhi::CommandAllocatorPtr allocator;
     rhi::CommandListPtr list;
     CHECK(!rhi::Failed(device->CreateCommandAllocator(rhi::QueueKind::Graphics, allocator)));

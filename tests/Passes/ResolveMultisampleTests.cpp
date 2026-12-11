@@ -69,6 +69,7 @@ constexpr float kClear[4] = {0.2f, 0.4f, 0.6f, 1.0f};
 
 org::TextureDescription Describe(uint32_t samples, bool target, bool unordered, uint32_t mips = 1) {
     org::TextureDescription description{};
+    description.contentLifetime = rhi::ContentLifetime::Transient;
     description.format = kFormat;
     description.channels = 4;
     description.sampleCount = static_cast<uint8_t>(samples);
@@ -163,6 +164,7 @@ int TestViews(const org::PixelBuffer& texture) {
     CHECK(texture.GetSRVInfo(0).slot.index == texture.GetSRVInfo(org::SRVViewType::Texture2DMS, 0).slot.index);
     CHECK(texture.GetNumSRVSlices(org::SRVViewType::Texture2D) == 0);
     rhi::ResourceDesc description{};
+    description.contentLifetime = rhi::ContentLifetime::Transient;
     CHECK(texture.TryGetRHIResourceDesc(description) && description.texture.sampleCount == kSamples);
     return 0;
 }
@@ -194,7 +196,7 @@ int TestRefusals() {
     range.texture = resolved->GetAPIResource().GetHandle();
     const uint64_t bytes = device.GetCopyableFootprints(range, &footprint, 1).totalBytes;
     CHECK(bytes && footprint.width == kSize && footprint.height == kSize);
-    auto readback = org::Buffer::CreateShared(rhi::HeapType::Readback, bytes);
+    auto readback = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Readback, bytes);
     readback->SetName("ResolveMultisampleTests readback");
 
     auto resolve = org::services::MakeResolveMultisamplePass(kernel, multisampled, resolved);
