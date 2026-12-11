@@ -81,6 +81,10 @@ ShaderCompileRequest MakeRequest(const std::filesystem::path& path, std::span<co
     // SPIR-V on Vulkan, DXIL on D3D12, from the same HLSL.
     request.format = Format();
     request.warningsAsErrors = false;
+    // A pipeline holds no bytes once made. With a persistent store a copy in the compiler's memory would only sit there: a later Load
+    // or rebuild of the same stage reads it back from the store. Without one, the memory cache is the only way to avoid a recompile.
+    const auto* compiler = Compiler();
+    request.keepInMemory = !compiler || !compiler->Store().Persistent();
     // Source-level debug info for graphics debuggers. Drivers ignore it and optimization is unchanged, but it makes stages
     // several times larger, so the host can leave it out.
     request.debugInfo = !environment.debugInfo || environment.debugInfo();

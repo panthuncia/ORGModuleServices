@@ -1370,6 +1370,8 @@ uint64_t ShaderStore::Generation() const { return impl_->snapshot.Generation(); 
 void ShaderStore::Flush() { impl_->Save(); }
 bool ShaderStore::OwnsIndex() const noexcept { return impl_->Writable(); }
 
+bool ShaderStore::Persistent() const noexcept { return impl_->options.persistent; }
+
 bool ShaderStore::ForEachDependency(const ShaderStoreHash& variantKey, const std::function<void(const fs::path&)>& fn) const {
     std::shared_lock lock(impl_->tableMutex);
     const auto found = impl_->variants.find(variantKey);

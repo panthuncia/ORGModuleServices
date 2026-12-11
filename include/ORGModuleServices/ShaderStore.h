@@ -240,6 +240,8 @@ public:
     // False when another process owns this cache folder, or the store is read-only. Requests still work and
     // read what the owner saved, but nothing is written: new compiles count as "not saved".
     bool OwnsIndex() const noexcept;
+    // Whether artifacts are kept on disk (ShaderStoreOptions::persistent), so a result built once can be read back later.
+    bool Persistent() const noexcept;
 
     // How many artifacts the store holds, and the bytes its pack files take on disk.
     struct ArtifactUsage { uint64_t count{}, bytes{}; };
