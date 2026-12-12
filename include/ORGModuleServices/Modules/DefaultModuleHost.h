@@ -14,6 +14,7 @@
 
 #include <ORGModuleServices/Modules/CommandService.h>
 #include <ORGModuleServices/Modules/DebugPanelService.h>
+#include <ORGModuleServices/Modules/DefaultPublicationService.h>
 #include <ORGModuleServices/Modules/DeviceInfoService.h>
 #include <ORGModuleServices/Modules/ModuleHost.h>
 #include <ORGModuleServices/Modules/SettingsService.h>
@@ -21,7 +22,7 @@
 #include <ORGModuleServices/Modules/TelemetryService.h>
 
 // An in-memory module host for plain-ORG hosts and tests: settings, commands, debug panels, shader interfaces, telemetry
-// (recorded) and device info. It has no
+// (recorded), device info and, once enabled, publication (EnablePublication). It has no
 // readback, pipeline or upscaler service of its own; a host that has them hands them in with Provide. Every service is
 // safe to call from any thread; callbacks (subscribers, handlers, panels) run outside its locks, so they may call it.
 namespace org::modules {
@@ -159,6 +160,13 @@ public:
 
     // Set before modules query: it replaces the service a module may hold.
     void SetDeviceInfo(DeviceInfo info);
+    // The publication service over ORGModuleServices' state graph (DefaultPublicationService.h), which then answers
+    // IModulePublicationService. It needs the host's upload service, so it is made on request. Set before modules query: it
+    // replaces the service a module may hold. The host calls its AcceptPublished at each frame boundary. Defined in
+    // ORGModuleServices::ModulePublication (it runs on the async state graph): a host that calls it links that target.
+    DefaultModulePublicationService& EnablePublication(DefaultModulePublicationService::Config config);
+    // Null until EnablePublication.
+    DefaultModulePublicationService* Publication() { return m_publication.get(); }
 
     DefaultSettingsService& Settings() { return m_settings; }
     DefaultCommandService& Commands() { return m_commands; }
@@ -181,6 +189,8 @@ private:
     DefaultShaderInterfaceService m_shaderInterfaces;
     DefaultTelemetryService m_telemetry;
     std::unique_ptr<DefaultDeviceInfoService> m_deviceInfo;
+    // Shared, so its deleter is EnablePublication's: the base library does not link the publication target.
+    std::shared_ptr<DefaultModulePublicationService> m_publication;
     std::vector<Provided> m_provided;
 };
 

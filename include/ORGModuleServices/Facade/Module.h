@@ -51,12 +51,18 @@ public:
 		return *this;
 	}
 	ManifestBuilder& OptionalImport(std::string logical) { return Import(std::move(logical), false); }
+	// A resource the module makes, by its module-local name. The graph registers the module as its provider unless the host
+	// supplies it (ModuleBindings::supplied); the lifetime says who changes its size (org::ResourceLifetime).
+	ManifestBuilder& Export(std::string logical, org::ResourceKind kind, org::ResourceLifetime lifetime = org::ResourceLifetime::Frame) {
+		m_manifest.exports.push_back({ std::move(logical), kind, lifetime });
+		return *this;
+	}
 	ManifestBuilder& UsesAnchor(std::string anchor) { m_manifest.anchorsUsed.push_back(std::move(anchor)); return *this; }
 	ManifestBuilder& ExportsAnchor(std::string anchor) { m_manifest.anchorsExported.push_back(std::move(anchor)); return *this; }
 	ManifestBuilder& UsesEpoch(std::string epoch) { m_manifest.epochsUsed.push_back(std::move(epoch)); return *this; }
 
 	bool Empty() const noexcept {
-		return m_manifest.module.empty() && m_manifest.imports.empty() && m_manifest.anchorsUsed.empty()
+		return m_manifest.module.empty() && m_manifest.imports.empty() && m_manifest.exports.empty() && m_manifest.anchorsUsed.empty()
 			&& m_manifest.anchorsExported.empty() && m_manifest.epochsUsed.empty();
 	}
 	const org::ModuleManifest& Native() const noexcept { return m_manifest; }

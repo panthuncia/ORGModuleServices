@@ -391,6 +391,9 @@ void* DefaultModuleHost::QueryService(std::string_view id) {
     if (id == IDeviceInfoService::kId && m_deviceInfo) {
         return static_cast<IDeviceInfoService*>(m_deviceInfo.get());
     }
+    if (id == IModulePublicationService::kId && m_publication) {
+        return static_cast<IModulePublicationService*>(m_publication.get());
+    }
     return nullptr;
 }
 

@@ -242,11 +242,30 @@ endif()
 # (Modules/ModuleRootAbi.h, shaders/Modules/orgModuleAbi.hlsli), the shared scene contracts (Modules/SceneContracts.h,
 # shaders/Modules/orgSceneContracts.hlsli), the header-only record and revision helpers (Modules/RecordHelpers.h,
 # Modules/PassRevision.h, Modules/ResourceGroupResolver.h), how a module's per-frame host data reaches its passes
-# (Modules/HostFrame.h) and an in-memory host for plain-ORG hosts (Modules/DefaultModuleHost.h).
+# (Modules/HostFrame.h), the publication service for a module's content-sized buffers (Modules/PublicationService.h, its
+# default over the state graph in Modules/DefaultPublicationService.h) and an in-memory host for plain-ORG hosts
+# (Modules/DefaultModuleHost.h).
 target_sources(ORGModuleServices PRIVATE
     src/Modules/DefaultModuleHost.cpp
     src/Modules/DeviceInfo.cpp
     src/Modules/ModuleRootLayout.cpp)
+# The default publication service over the async state graph (cmake/ModulePublication.cmake), with the state graph.
+if(ORG_MODULE_SERVICES_ENABLE_ASYNC_STATE_GRAPH)
+    include(${CMAKE_CURRENT_LIST_DIR}/cmake/ModulePublication.cmake)
+    if(ORG_MODULE_SERVICES_BUILD_TESTS AND WIN32)
+        # On WARP (D3D12): buffer families that grow while frames run, a group published as one set, and a module that exports
+        # them through ORG's resource ownership (ModuleManifest::exports).
+        add_executable(ORGPublicationServiceTests tests/Modules/PublicationServiceTests.cpp)
+        target_link_libraries(ORGPublicationServiceTests PRIVATE ORGModuleServices::ModulePublication d3d12 dxgi)
+        target_include_directories(ORGPublicationServiceTests PRIVATE "${OpenRenderGraph_SOURCE_DIR}/tests")
+        target_compile_definitions(ORGPublicationServiceTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        if(MSVC)
+            target_compile_options(ORGPublicationServiceTests PRIVATE /utf-8)
+        endif()
+        add_test(NAME ORGPublicationServiceTests COMMAND ORGPublicationServiceTests)
+        set_tests_properties(ORGPublicationServiceTests PROPERTIES TIMEOUT 60)
+    endif()
+endif()
 if(ORG_MODULE_SERVICES_BUILD_TESTS)
     enable_testing()
     # Service lookup, the default host's settings, commands and panels, and the contracts' layouts. CPU only.
