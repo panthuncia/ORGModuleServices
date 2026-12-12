@@ -165,8 +165,9 @@ ctest --test-dir build/growth-tests -C Release --output-on-failure
   by its `CommitUploads`. `Finish` zeroes the copies not written.
 - **`OwnedRow<Row, Binding>`** (`OwnedRows.h`) is a GPU row plus the owners of the descriptors its `DescriptorIndex` fields name.
   `Binding` is the host's descriptor binding (an index, an owner, a validity test; `OwnedBinding` by default).
-- **`ContentOwners`** (`ContentOwners.h`) tracks those owners by target key and byte range. `Snapshot(seal)` gives one owner for an
-  execution to hold; the host's `seal` decides how they are released.
+- **`ContentOwners`** (`ContentOwners.h`) tracks those owners by target key and byte range. A write over part of a range leaves the
+  rest of it with all its owners. `Snapshot(seal)` gives one owner for an execution to hold; the host's `seal` decides how they are
+  released, and may take the owners the bytes name now apart from those only kept for work that reads the bytes as they were.
 - The host passes `CommitUploadHooks`: `onError` for an error a write can't return (a row naming descriptors uploaded with no
   content owners), and an optional `IUploadBytesSink` for byte statistics.
 
