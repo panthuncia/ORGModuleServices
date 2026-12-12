@@ -187,6 +187,8 @@ DefaultModulePublicationService::GroupId DefaultModulePublicationService::Create
 
 DefaultModulePublicationService::FamilyId DefaultModulePublicationService::RegisterFamily(BufferFamilyDesc desc, GroupId group) {
 	if (desc.elementStride == 0) throw std::invalid_argument("Publication service: family '" + desc.name + "' has no element stride");
+	if (desc.gpuWritten && desc.gpuModified)
+		throw std::invalid_argument("Publication service: family '" + desc.name + "': gpuWritten or gpuModified, not both");
 	std::scoped_lock lock(m_state->mutex);
 	if (group != kNoGroup && group > m_state->groups.size())
 		throw std::invalid_argument("Publication service: family '" + desc.name + "': unknown group " + std::to_string(group));
@@ -194,7 +196,7 @@ DefaultModulePublicationService::FamilyId DefaultModulePublicationService::Regis
 	State::FamilyState f;
 	f.group = group;
 	services::BackingFlags flags;
-	flags.unorderedAccess = desc.gpuWritten;
+	flags.unorderedAccess = desc.gpuWritten || desc.gpuModified;
 	// Frames bind an empty buffer of the policy's minimum until the first version is accepted.
 	const services::BackingRequest first{ .capacityClass = (std::max<uint64_t>)(desc.growth.minimum, 1u), .stride = desc.elementStride,
 		.flags = flags, .name = desc.name };

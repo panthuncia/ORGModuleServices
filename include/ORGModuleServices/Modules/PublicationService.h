@@ -42,6 +42,11 @@ struct BufferFamilyDesc {
 	// The GPU writes the buffer whole, such as a buffer a pass fills each frame. Intents upload nothing, and a new version starts
 	// without contents. The buffer has an unordered access view.
 	bool gpuWritten = false;
+	// The GPU also changes the buffer, beside the intents' contents: a counter its passes advance, words they reduce into. The
+	// buffer has an unordered access view, and each intent is a new version that starts with the intent's contents, even when
+	// they equal the last intent's (what the GPU wrote since is not the image). Writes apply to the last intent's image. Not
+	// with gpuWritten.
+	bool gpuModified = false;
 	// A hint for the host's backing pools: families with the same hint may share one. Empty: the host's choice.
 	std::string pool;
 };

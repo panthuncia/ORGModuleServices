@@ -83,6 +83,10 @@ public:
     template <class Requests>
     [[nodiscard]] ArtifactVersionID PostCapture(
         Requests& requests, std::shared_ptr<runtime::IUploadService> uploads, std::uint64_t revision, BufferJournal::Capture capture);
+    /** @brief A complete image at `revision` (nonzero), posted: each revision a new version, whatever the contents. */
+    template <class Requests>
+    [[nodiscard]] ArtifactVersionID PostSnapshot(Requests& requests, std::shared_ptr<runtime::IUploadService> uploads, std::uint64_t revision,
+        std::span<const std::byte> bytes, std::uint64_t elementCount, std::uint64_t capacity = 0);
     /**
      * @brief A version of this family became the published one: it is the successor's predecessor, and the version it replaces is
      * bound to the pool clock's Completed() + 2·framesInFlight + 1 (its backing is not reused before).
@@ -207,6 +211,16 @@ typename VersionedBufferFamily<Binding>::ArtifactVersionID VersionedBufferFamily
     if (!uploads || bytes.size() != elementCount * m_config.elementStride) return {};
     const auto revision = ContentRevision(bytes, elementCount, capacity);
     if (revision == 0) return {};
+    requests.PostLatest(MakeSnapshotIntent(std::move(uploads), revision, bytes, elementCount, capacity));
+    return {m_config.address, revision, 0};
+}
+
+template <class Binding>
+template <class Requests>
+typename VersionedBufferFamily<Binding>::ArtifactVersionID VersionedBufferFamily<Binding>::PostSnapshot(Requests& requests,
+    std::shared_ptr<runtime::IUploadService> uploads, std::uint64_t revision, std::span<const std::byte> bytes, std::uint64_t elementCount,
+    std::uint64_t capacity) {
+    if (!uploads || revision == 0 || bytes.size() != elementCount * m_config.elementStride) return {};
     requests.PostLatest(MakeSnapshotIntent(std::move(uploads), revision, bytes, elementCount, capacity));
     return {m_config.address, revision, 0};
 }

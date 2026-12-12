@@ -259,6 +259,19 @@ int Run(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     CHECK(publication.CurrentVersion(written).capacity >= 300);
+
+    // A GPU-modified family: contents and an unordered access view; the same image again is still a new version (a reset).
+    CHECK(throws([&] { publication.RegisterFamily({.name = "Pub::Both", .elementStride = 4, .gpuWritten = true, .gpuModified = true}); }));
+    const auto modified = publication.RegisterFamily({.name = "Pub::Cursor", .elementStride = 4, .gpuModified = true});
+    for (int post = 1; post <= 2; ++post) {
+        publication.Post(modified, Whole(1, 0));
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (publication.CurrentVersion(modified).revision != static_cast<uint64_t>(post)) {
+            CHECK(std::chrono::steady_clock::now() < until);
+            publication.AcceptPublished();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
     return 0;
 }
 
