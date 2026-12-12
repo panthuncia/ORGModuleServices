@@ -10,4 +10,6 @@ void InstallConsumerLeaseFactory(Buffer& buffer, std::function<std::shared_ptr<c
     buffer.SetSemanticConsumerLeaseFactory(std::move(factory));
 }
 
+void RenewBackingVersion(Buffer& buffer) { buffer.RenewBackingVersion(); }
+
 } // namespace org::services::detail

@@ -411,6 +411,7 @@ BackingLease BackingPool::Acquire(const BackingRequest& request, std::uint64_t p
         }
 
         if (chosen) {
+            if (chosen->buffer) detail::RenewBackingVersion(*chosen->buffer);
             std::erase(state.free, chosen);
             home.free.fetch_sub(1, std::memory_order_relaxed);
             home.reused.fetch_add(1, std::memory_order_relaxed);
@@ -436,6 +437,7 @@ BackingLease BackingPool::Acquire(const BackingRequest& request, std::uint64_t p
             }
             if (bound) {
                 local.writeAfter = bound->safeAt.load(std::memory_order_acquire);
+                if (bound->buffer) detail::RenewBackingVersion(*bound->buffer);
                 bound->retired.store(false, std::memory_order_seq_cst);
                 std::erase(state.free, bound);
                 home.free.fetch_sub(1, std::memory_order_relaxed);
