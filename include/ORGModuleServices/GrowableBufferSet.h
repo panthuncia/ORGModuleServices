@@ -298,9 +298,9 @@ public:
     [[nodiscard]] bool ShrinkPending(ShrinkWindow::Clock::time_point now = ShrinkWindow::Clock::now()) const;
 
     /**
-     * @brief Any thread: the host moved buffers (a defragmentation while the GPU was idle), so device addresses the set names may
-     * be old. The producer's next seal reads every named version's address again and names a new set, whose AddressEpoch is at
-     * least the returned value. Lock-free.
+     * @brief Any thread: the host moved buffers to other memory, so device addresses the set names may be old. The producer's
+     * next seal reads every named version's address again and names a new set, whose AddressEpoch is at least the returned
+     * value. Lock-free.
      */
     std::uint64_t NoteBuffersMoved() noexcept { return m_movedEpoch.fetch_add(1, std::memory_order_acq_rel) + 1; }
     /** @brief Any thread: how many NoteBuffersMoved calls there were. A sealed set whose AddressEpoch is below it may name old addresses. */
