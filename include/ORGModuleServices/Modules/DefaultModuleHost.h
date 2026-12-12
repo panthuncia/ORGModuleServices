@@ -148,13 +148,13 @@ public:
     DefaultModuleHost(const DefaultModuleHost&) = delete;
     DefaultModuleHost& operator=(const DefaultModuleHost&) = delete;
 
-    void* QueryService(std::string_view id, uint32_t version) override;
+    void* QueryService(std::string_view id) override;
 
-    // A service implemented elsewhere (readback, pipelines), which then answers its id and version ahead of a built-in
+    // A service implemented elsewhere (readback, pipelines), which then answers its id ahead of a built-in
     // one. Null removes it. The service must outlive its use through this host. Not for use while modules query.
     template<ModuleService T>
     void Provide(T* service) {
-        ProvideService(T::kId, T::kVersion, static_cast<void*>(service));
+        ProvideService(T::kId, static_cast<void*>(service));
     }
 
     // Set before modules query: it replaces the service a module may hold.
@@ -171,10 +171,9 @@ public:
 private:
     struct Provided {
         std::string id;
-        uint32_t version = 0;
         void* service = nullptr;
     };
-    void ProvideService(std::string_view id, uint32_t version, void* service);
+    void ProvideService(std::string_view id, void* service);
 
     DefaultSettingsService m_settings;
     DefaultCommandService m_commands;

@@ -65,13 +65,6 @@ static_assert(std::tuple_size_v<record::MiscConstants> == abi::NumMiscUintRootCo
     record::ClearUavFloat(context, target, cpuVisible, 1.0f);
 }
 
-// A service of a later interface version than any host here knows, to check that a version mismatch is missing.
-class ISettingsServiceV2 {
-public:
-    static constexpr std::string_view kId = ISettingsService::kId;
-    static constexpr uint32_t kVersion = 2;
-};
-
 class FakeUpscalerHints final : public IUpscalerHintsService {
 public:
     void SetReactiveMask(std::shared_ptr<org::PixelBuffer> mask) override {
@@ -94,9 +87,7 @@ void TestServiceLookup() {
     assert(modules.GetService<IModulePipelineService>() == nullptr);
     assert(modules.GetService<IUpscalerHintsService>() == nullptr);
     assert(modules.GetService<IDeviceInfoService>() == nullptr);  // no device given
-    // Another version of a known id is missing.
-    assert(modules.GetService<ISettingsServiceV2>() == nullptr);
-    assert(modules.QueryService("org.modules.nothing", 1) == nullptr);
+    assert(modules.QueryService("org.modules.nothing") == nullptr);
 
     DeviceInfo info;
     info.totalLaneCount = 4608;
@@ -311,6 +302,19 @@ void TestShaderInterfaces() {
     interfaces->RegisterInterface(ShaderInterface{ "hair.wind", "HairHost/hairWind.hlsli", {}, {} });
     // No id: ignored.
     interfaces->RegisterInterface(ShaderInterface{});
+    // A versioned id: rejected, and not registered.
+    for (const char* versioned : { "hair.view.v2", "clod.material.resolve.v3", "x.v10" }) {
+        bool rejected = false;
+        try {
+            interfaces->RegisterInterface(ShaderInterface{ versioned, "HairHost/hairView.hlsli", {}, {} });
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        assert(rejected && interfaces->FindInterface(versioned) == nullptr);
+    }
+    // Not a version suffix: accepted.
+    assert(!IsVersionedShaderInterfaceId("hair.v") && !IsVersionedShaderInterfaceId("hair.view2") && !IsVersionedShaderInterfaceId("v1"));
+    assert(!IsVersionedShaderInterfaceId("hair.vx1") && IsVersionedShaderInterfaceId("a.v0"));
 
     const ShaderInterface* found = interfaces->FindInterface("hair.view");
     assert(found && found->include == "HairHost/hairView.hlsli");

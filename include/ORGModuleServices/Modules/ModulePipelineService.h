@@ -218,7 +218,6 @@ inline void AppendPipelineRevision(std::vector<uint64_t>& out, const ModulePipel
 class IModulePipelineService {
 public:
     static constexpr std::string_view kId = "org.modules.pipelines";
-    static constexpr uint32_t kVersion = 1;
 
     virtual ~IModulePipelineService() = default;
 

@@ -15,7 +15,6 @@ namespace org::modules {
 class IDebugPanelService {
 public:
     static constexpr std::string_view kId = "org.modules.debug-panel";
-    static constexpr uint32_t kVersion = 1;
 
     virtual ~IDebugPanelService() = default;
 

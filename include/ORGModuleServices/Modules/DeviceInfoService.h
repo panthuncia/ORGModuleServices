@@ -34,7 +34,6 @@ struct DeviceInfo {
 class IDeviceInfoService {
 public:
     static constexpr std::string_view kId = "org.modules.device-info";
-    static constexpr uint32_t kVersion = 1;
 
     virtual ~IDeviceInfoService() = default;
 

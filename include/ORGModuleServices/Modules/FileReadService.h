@@ -70,7 +70,6 @@ namespace org::modules {
 	class IFileReadService {
 	public:
 		static constexpr std::string_view kId = "org.modules.file-read";
-		static constexpr uint32_t kVersion = 1;
 
 		virtual ~IFileReadService() = default;
 

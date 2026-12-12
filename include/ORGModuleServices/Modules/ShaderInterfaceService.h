@@ -12,8 +12,9 @@
 // id ("hair.lighting"), documents the HLSL functions it expects, and includes the interface's file. The host registers
 // an implementation: the file the module's include resolves to, and the host resources that code reads or writes. The
 // module's pass declares those resources (they are the host's names, not the module's) and adds the defines to its
-// pipelines. Ids carry no version: the module and the host's HLSL are compiled together from source, so a mismatch fails to
-// compile. A module that must keep old hosts working through an incompatible change gives the new form a new id.
+// pipelines. Ids carry no version: the module and the host's HLSL are compiled together from source. An interface changes in
+// place, with its host implementations in the same commit, and a change of meaning changes a signature, so a stale caller
+// fails to compile instead of passing values of the old meaning. Registration rejects an id that ends in ".v" and digits.
 namespace org::modules {
 
 enum class ShaderInterfaceAccess : uint8_t {
@@ -35,6 +36,13 @@ struct ShaderInterfaceResource {
 	std::optional<uint32_t> viewType;
 };
 
+// Whether an id ends in a version suffix (".v" and digits, e.g. "hair.view.v2"), which ids do not carry.
+inline bool IsVersionedShaderInterfaceId(std::string_view id) {
+	size_t digits = 0;
+	while (digits < id.size() && id[id.size() - 1 - digits] >= '0' && id[id.size() - 1 - digits] <= '9') ++digits;
+	return digits > 0 && id.size() >= digits + 2 && id.substr(id.size() - digits - 2, 2) == ".v";
+}
+
 struct ShaderInterface {
 	std::string id;
 	// What the module writes after #include: a path under a registered shader include prefix, e.g.
@@ -48,14 +56,14 @@ struct ShaderInterface {
 class IShaderInterfaceService {
 public:
 	static constexpr std::string_view kId = "org.modules.shader-interfaces";
-	static constexpr uint32_t kVersion = 1;
 
 	virtual ~IShaderInterfaceService() = default;
 
 	// The host's implementation of an interface, or nullptr when it has none (the module then leaves out what needs it, or
 	// uses a fallback it ships). The pointer stays valid for as long as the service.
 	virtual const ShaderInterface* FindInterface(std::string_view id) const = 0;
-	// Registers (or replaces) an implementation. Hosts call it at setup, before modules build their graphs.
+	// Registers (or replaces) an implementation. Hosts call it at setup, before modules build their graphs. Throws
+	// std::invalid_argument for a versioned id (IsVersionedShaderInterfaceId); an empty one is ignored.
 	virtual void RegisterInterface(ShaderInterface shaderInterface) = 0;
 };
 

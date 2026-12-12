@@ -352,7 +352,7 @@ void TestModule() {
 void TestServices() {
 	org::modules::DefaultModuleHost host;
 	org::modules::ShaderInterface view;
-	view.id = "sample.view.v1";
+	view.id = "sample.view";
 	view.include = "SampleHost/view.hlsli";
 	view.defines = {{"SAMPLE_VIEW", "1"}};
 	host.ShaderInterfaces().RegisterInterface(view);
@@ -361,12 +361,12 @@ void TestServices() {
 	assert(services.Pipelines() == nullptr);
 	assert(!services.ComputePipeline(L"SampleShaders/sample.hlsl", L"main", "Sample.Main"));
 
-	const auto found = services.Interfaces({"sample.view.v1"}, {"sample.wind.v1"});
+	const auto found = services.Interfaces({"sample.view"}, {"sample.wind"});
 	assert(found.Complete());
-	assert(found.Find("sample.view.v1") != nullptr);
-	assert(found.Find("sample.wind.v1") == nullptr);
+	assert(found.Find("sample.view") != nullptr);
+	assert(found.Find("sample.wind") == nullptr);
 	assert(found.Defines().size() == 1 && found.Defines()[0].name == L"SAMPLE_VIEW" && found.Defines()[0].value == L"1");
-	const auto missing = services.Interfaces({"sample.lighting.v1"});
+	const auto missing = services.Interfaces({"sample.lighting"});
 	assert(!missing.Complete() && missing.Missing().size() == 1);
 
 	// Without a host every helper degrades.

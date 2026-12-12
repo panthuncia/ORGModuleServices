@@ -10,7 +10,6 @@ namespace org::modules {
 	class ITelemetryService {
 	public:
 		static constexpr std::string_view kId = "org.modules.telemetry";
-		static constexpr uint32_t kVersion = 1;
 
 		virtual ~ITelemetryService() = default;
 

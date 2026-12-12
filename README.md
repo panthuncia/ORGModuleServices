@@ -138,8 +138,11 @@ With nothing registered, every path resolves exactly as before.
 ## Module host services
 
 `Modules/` (namespace `org::modules`) is what a host offers render graph modules: extensions shipped outside the host,
-such as hair. A module asks `IModuleHost` for each service by id and version (`GetService<T>()`, from each service's
-`kId` and `kVersion`) and keeps working without one: a missing service is `nullptr`.
+such as hair. A module asks `IModuleHost` for each service by id (`GetService<T>()`, from each service's `kId`) and keeps
+working without one: a missing service is `nullptr`. These C++ services never cross a DLL boundary: modules and hosts compile
+together from source, so a service has no version and changes in place with its implementations, and a change of meaning
+changes a signature so a stale caller fails to compile. The binary boundary is ORG's C contributor ABI, which keeps its
+versions.
 
 - **`ISettingsService`**: typed settings (bool, int, float, enum as an index, string) with a default, range, category and
   description; get, set (converted and range-checked), and subscriptions that end with their `Registration`. Reading the

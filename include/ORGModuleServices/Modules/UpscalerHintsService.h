@@ -12,7 +12,6 @@ namespace org::modules {
 class IUpscalerHintsService {
 public:
     static constexpr std::string_view kId = "org.modules.upscaler-hints";
-    static constexpr uint32_t kVersion = 1;
 
     virtual ~IUpscalerHintsService() = default;
 

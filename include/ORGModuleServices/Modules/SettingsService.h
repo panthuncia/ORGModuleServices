@@ -34,7 +34,6 @@ struct SettingDesc {
 class ISettingsService {
 public:
     static constexpr std::string_view kId = "org.modules.settings";
-    static constexpr uint32_t kVersion = 1;
 
     virtual ~ISettingsService() = default;
 

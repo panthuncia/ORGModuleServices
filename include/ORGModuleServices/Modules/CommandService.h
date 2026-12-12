@@ -46,7 +46,6 @@ struct CommandDesc {
 class ICommandService {
 public:
     static constexpr std::string_view kId = "org.modules.commands";
-    static constexpr uint32_t kVersion = 1;
 
     virtual ~ICommandService() = default;
 

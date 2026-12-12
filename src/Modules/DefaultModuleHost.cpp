@@ -5,6 +5,7 @@
 #include <exception>
 #include <map>
 #include <mutex>
+#include <stdexcept>
 
 namespace org::modules {
 
@@ -282,6 +283,9 @@ const ShaderInterface* DefaultShaderInterfaceService::FindInterface(std::string_
 
 void DefaultShaderInterfaceService::RegisterInterface(ShaderInterface shaderInterface) {
     if (shaderInterface.id.empty()) return;
+    if (IsVersionedShaderInterfaceId(shaderInterface.id)) {
+        throw std::invalid_argument("Shader interface ids carry no version: '" + shaderInterface.id + "'");
+    }
     auto owned = std::make_unique<const ShaderInterface>(std::move(shaderInterface));
     std::scoped_lock lock(m_state->mutex);
     m_state->current[owned->id] = owned.get();
@@ -375,18 +379,16 @@ DefaultModuleHost::DefaultModuleHost(rhi::Device device) {
 
 DefaultModuleHost::~DefaultModuleHost() = default;
 
-void* DefaultModuleHost::QueryService(std::string_view id, uint32_t version) {
+void* DefaultModuleHost::QueryService(std::string_view id) {
     for (const auto& provided : m_provided) {
-        if (provided.id == id && provided.version == version) return provided.service;
+        if (provided.id == id) return provided.service;
     }
-    if (id == ISettingsService::kId && version == ISettingsService::kVersion) return static_cast<ISettingsService*>(&m_settings);
-    if (id == ICommandService::kId && version == ICommandService::kVersion) return static_cast<ICommandService*>(&m_commands);
-    if (id == IDebugPanelService::kId && version == IDebugPanelService::kVersion) return static_cast<IDebugPanelService*>(&m_panels);
-    if (id == IShaderInterfaceService::kId && version == IShaderInterfaceService::kVersion) {
-        return static_cast<IShaderInterfaceService*>(&m_shaderInterfaces);
-    }
-    if (id == ITelemetryService::kId && version == ITelemetryService::kVersion) return static_cast<ITelemetryService*>(&m_telemetry);
-    if (id == IDeviceInfoService::kId && version == IDeviceInfoService::kVersion && m_deviceInfo) {
+    if (id == ISettingsService::kId) return static_cast<ISettingsService*>(&m_settings);
+    if (id == ICommandService::kId) return static_cast<ICommandService*>(&m_commands);
+    if (id == IDebugPanelService::kId) return static_cast<IDebugPanelService*>(&m_panels);
+    if (id == IShaderInterfaceService::kId) return static_cast<IShaderInterfaceService*>(&m_shaderInterfaces);
+    if (id == ITelemetryService::kId) return static_cast<ITelemetryService*>(&m_telemetry);
+    if (id == IDeviceInfoService::kId && m_deviceInfo) {
         return static_cast<IDeviceInfoService*>(m_deviceInfo.get());
     }
     return nullptr;
@@ -396,9 +398,9 @@ void DefaultModuleHost::SetDeviceInfo(DeviceInfo info) {
     m_deviceInfo = std::make_unique<DefaultDeviceInfoService>(std::move(info));
 }
 
-void DefaultModuleHost::ProvideService(std::string_view id, uint32_t version, void* service) {
-    std::erase_if(m_provided, [&](const Provided& provided) { return provided.id == id && provided.version == version; });
-    if (service) m_provided.push_back(Provided{ std::string(id), version, service });
+void DefaultModuleHost::ProvideService(std::string_view id, void* service) {
+    std::erase_if(m_provided, [&](const Provided& provided) { return provided.id == id; });
+    if (service) m_provided.push_back(Provided{ std::string(id), service });
 }
 
 } // namespace org::modules

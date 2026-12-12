@@ -33,7 +33,6 @@ using ReadbackCallback = std::function<void(ReadbackResult&&)>;
 class IReadbackService {
 public:
     static constexpr std::string_view kId = "org.modules.readback";
-    static constexpr uint32_t kVersion = 1;
 
     virtual ~IReadbackService() = default;
 
