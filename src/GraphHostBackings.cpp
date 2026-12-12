@@ -3,6 +3,7 @@
 #include <OpenRenderGraph/GraphHost.h>
 
 #include "Render/Runtime/ResourceCleanupQueue.h"
+#include "Resources/BackedResource.h"
 #include "Resources/Buffers/Buffer.h"
 #include "Resources/Resource.h"
 
@@ -15,10 +16,9 @@
 namespace org::services {
 
 std::uint64_t GraphHostDeviceAddress(const GraphHostAccess& host, const Buffer& buffer) {
-    const auto* graph = host ? host() : nullptr;
-    if (!graph) return 0;
-    auto device = graph->Device();
-    return device.GetBufferDeviceAddress({const_cast<Buffer&>(buffer).GetAPIResource().GetHandle(), 0});
+    if (!host || !host()) return 0;
+    const auto version = CaptureBackingVersion(const_cast<Buffer&>(buffer));
+    return version ? version->DeviceAddress() : 0;
 }
 
 BackingAllocation AllocateGraphHostBacking(const GraphHostAccess& host, const BackingRequest& request) {
