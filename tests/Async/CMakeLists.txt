@@ -25,6 +25,12 @@ target_link_libraries(ORGKeptStateTests PRIVATE Threads::Threads ORGModuleServic
 target_compile_options(ORGKeptStateTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
 add_test(NAME ORGKeptStateTests COMMAND ORGKeptStateTests)
 
+# Versions that readers pin, paged arrays and the one-consumer inbox (header-only, CPU only).
+add_executable(ORGPinnedVersionsTests PinnedVersionsTests.cpp)
+target_link_libraries(ORGPinnedVersionsTests PRIVATE Threads::Threads ORGModuleServices::AsyncPrimitives)
+target_compile_options(ORGPinnedVersionsTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+add_test(NAME ORGPinnedVersionsTests COMMAND ORGPinnedVersionsTests)
+
 # The retirement chain and Retired. Header-only, but Retired queues through OpenRenderGraph's EventQueue header.
 set(ORG_ASYNC_TEST_ORG_INCLUDE "${CMAKE_CURRENT_LIST_DIR}/../../../OpenRenderGraph/include" CACHE PATH "OpenRenderGraph's include directory")
 if(EXISTS "${ORG_ASYNC_TEST_ORG_INCLUDE}/Render/Runtime/EventQueue.h")
