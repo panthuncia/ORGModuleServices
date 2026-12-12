@@ -9,11 +9,14 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include <rhi.h>
 
+#include "Interfaces/IResourceProvider.h"
+#include "Interfaces/IResourceResolver.h"
 #include "Render/QueueRegistry.h"
 #include "Render/RenderGraph/ModuleBindings.h"
 #include "Render/RenderGraph/RenderGraph.h"
@@ -21,6 +24,7 @@
 
 #include <ORGModuleServices/Facade/Backend.h>
 #include <ORGModuleServices/Facade/Pass.h>
+#include <ORGModuleServices/Facade/Resources.h>
 #include <ORGModuleServices/Facade/Services.h>
 #include <ORGModuleServices/Modules/ModuleHost.h>
 
@@ -193,12 +197,46 @@ public:
 			manualOnly ? org::QueueAutoAssignmentPolicy::ManualOnly : org::QueueAutoAssignmentPolicy::AllowAutomaticScheduling);
 	}
 
+	// The size the host renders this graph's frames at (RenderGraph::GetRenderExtent); 0 x 0 when the host gave none.
+	org::RenderGraph::RenderExtent RenderExtent() const noexcept { return m_graph.GetRenderExtent(); }
+
 	// Backend A.
 	org::RenderGraph& NativeGraph() noexcept { return m_graph; }
 
 private:
 	org::RenderGraph& m_graph;
 	std::deque<std::string>& m_queueNames;
+};
+
+// What a module provides for its manifest's exports in one graph build, before any pass is declared (Module::ProvideExports).
+// The graph registers the module as the provider of every export the host does not supply, and asks it for each by its
+// logical name. An export the module does not provide here fails the build naming it, unless the host supplies it.
+class ExportSetup {
+public:
+	ExportSetup(org::RenderGraph& graph, std::unordered_map<std::string, std::shared_ptr<org::Resource>>& resources,
+		std::unordered_map<std::string, std::shared_ptr<org::IResourceResolver>>& resolvers)
+		: m_graph(graph), m_resources(resources), m_resolvers(resolvers) {}
+	ExportSetup(const ExportSetup&) = delete;
+	ExportSetup& operator=(const ExportSetup&) = delete;
+
+	// The build's render extent (RenderGraph::GetRenderExtent): what Frame exports are sized from. 0 x 0 when the host gave none.
+	org::RenderGraph::RenderExtent RenderExtent() const noexcept { return m_graph.GetRenderExtent(); }
+	// The resource for an export, by its logical name. A Frame export is made for the extent; a Persistent one is kept by the
+	// module across builds (the same object each build).
+	void Provide(std::string logical, const OwnedResource& resource) { Provide(std::move(logical), resource.Native()); }
+	void Provide(std::string logical, std::shared_ptr<org::Resource> resource) { m_resources[std::move(logical)] = std::move(resource); }
+	// A resolver for a Published export: frames bind the version each accepted (IModulePublicationService::Resolver).
+	void ProvideResolver(std::string logical, std::shared_ptr<org::IResourceResolver> resolver) {
+		m_resolvers[std::move(logical)] = std::move(resolver);
+	}
+
+	// Backend A.
+	org::RenderGraph& NativeGraph() noexcept { return m_graph; }
+
+private:
+	org::RenderGraph& m_graph;
+	std::unordered_map<std::string, std::shared_ptr<org::Resource>>& m_resources;
+	std::unordered_map<std::string, std::shared_ptr<org::IResourceResolver>>& m_resolvers;
 };
 
 // A module. Derive from it and add passes in AddPasses. One module object serves every extension instance MakeExtension's
@@ -212,6 +250,8 @@ public:
 
 	// The manifest: name, imports, anchors and epochs. Called when an extension instance is made.
 	virtual void Describe(ManifestBuilder& manifest) { (void)manifest; }
+	// Once per graph build, before its passes are declared: the resources for the manifest's exports.
+	virtual void ProvideExports(ExportSetup& exports) { (void)exports; }
 	// Once per graph, before its first frame: queues, resources the module makes once.
 	virtual void Setup(ModuleSetup& setup) { (void)setup; }
 	// At every build of a graph.
@@ -252,8 +292,8 @@ private:
 	std::function<void()> m_rebuild;
 };
 
-// Backend A: a module as a graph extension.
-class NativeModuleExtension final : public org::IRenderGraphExtension {
+// Backend A: a module as a graph extension, and the provider of its exports (ProvideExports).
+class NativeModuleExtension final : public org::IRenderGraphExtension, public org::IResourceProvider {
 public:
 	explicit NativeModuleExtension(std::shared_ptr<Module> module) : m_module(std::move(module)) {
 		ManifestBuilder manifest;
@@ -262,6 +302,34 @@ public:
 	}
 
 	const org::ModuleManifest* GetManifest() const override { return m_manifest ? &*m_manifest : nullptr; }
+
+	// Before the graph registers this extension as its exports' provider (RenderGraph::PrepareExtensionsForBuild).
+	void PrepareForBuild(org::RenderGraph& graph) override {
+		m_resources.clear();
+		m_resolvers.clear();
+		ExportSetup exports(graph, m_resources, m_resolvers);
+		m_module->ProvideExports(exports);
+	}
+	std::shared_ptr<org::Resource> ProvideResource(org::ResourceIdentifier const& key) override {
+		const auto found = m_resources.find(key.ToString());
+		return found == m_resources.end() ? nullptr : found->second;
+	}
+	std::vector<org::ResourceIdentifier> GetSupportedKeys() override {
+		std::vector<org::ResourceIdentifier> keys;
+		for (const auto& [name, resource] : m_resources)
+			if (resource) keys.emplace_back(name);
+		return keys;
+	}
+	std::shared_ptr<org::IResourceResolver> ProvideResolver(org::ResourceIdentifier const& key) override {
+		const auto found = m_resolvers.find(key.ToString());
+		return found == m_resolvers.end() ? nullptr : found->second;
+	}
+	std::vector<org::ResourceIdentifier> GetSupportedResolverKeys() override {
+		std::vector<org::ResourceIdentifier> keys;
+		for (const auto& [name, resolver] : m_resolvers)
+			if (resolver) keys.emplace_back(name);
+		return keys;
+	}
 
 	void Initialize(org::RenderGraph& graph) override {
 		ModuleSetup setup(graph, m_queueNames);
@@ -286,6 +354,8 @@ private:
 	std::shared_ptr<Module> m_module;
 	std::optional<org::ModuleManifest> m_manifest;
 	std::deque<std::string> m_queueNames;  // CreateQueue keeps the name pointers it is given
+	std::unordered_map<std::string, std::shared_ptr<org::Resource>> m_resources;            // this build's exports
+	std::unordered_map<std::string, std::shared_ptr<org::IResourceResolver>> m_resolvers;  // this build's Published exports
 };
 
 inline std::unique_ptr<org::IRenderGraphExtension> MakeExtension(std::shared_ptr<Module> module) {
