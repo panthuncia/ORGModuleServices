@@ -37,9 +37,9 @@ void TestEnvironment() {
     assert(defines.size() == 2 && defines[0].first == L"OWN" && defines[1].second == L"cs_6_6");
     const std::byte bytes[] = { std::byte{ 1 }, std::byte{ 2 } };
     const auto request = build::MakeRequest("Shaders/A.hlsl", bytes, L"main", L"cs_6_6", defines);
-    // The API define, the request's, then the program's own, in order.
-    assert(request.defines.size() == 4 && request.defines[0].name == L"BASICRHI_SHADER_API_D3D12" && request.defines[1].name == L"REQUEST" &&
-           request.defines[2].name == L"OWN" && request.arguments.empty());
+    // The API define, the request's, the program's own, then the bound push tables' (always on for DXIL), in order.
+    assert(request.defines.size() == 5 && request.defines[0].name == L"BASICRHI_SHADER_API_D3D12" && request.defines[1].name == L"REQUEST" &&
+           request.defines[2].name == L"OWN" && request.defines[4].name == L"ORG_BOUND_PUSH_TABLES" && request.arguments.empty());
     const std::byte other[] = { std::byte{ 2 }, std::byte{ 1 } };
     assert(build::HashBinary(bytes) == build::HashBinary(bytes) && build::HashBinary(bytes) != build::HashBinary(other));
     assert(build::HashBinaries(bytes, other) != build::HashBinaries(other, bytes));
