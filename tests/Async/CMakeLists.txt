@@ -31,6 +31,11 @@ target_link_libraries(ORGPinnedVersionsTests PRIVATE Threads::Threads ORGModuleS
 target_compile_options(ORGPinnedVersionsTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
 add_test(NAME ORGPinnedVersionsTests COMMAND ORGPinnedVersionsTests)
 
+add_executable(ORGThreadLogsTests ThreadLogsTests.cpp)
+target_link_libraries(ORGThreadLogsTests PRIVATE Threads::Threads ORGModuleServices::AsyncPrimitives)
+target_compile_options(ORGThreadLogsTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+add_test(NAME ORGThreadLogsTests COMMAND ORGThreadLogsTests)
+
 # The retirement chain and Retired. Header-only, but Retired queues through OpenRenderGraph's EventQueue header.
 set(ORG_ASYNC_TEST_ORG_INCLUDE "${CMAKE_CURRENT_LIST_DIR}/../../../OpenRenderGraph/include" CACHE PATH "OpenRenderGraph's include directory")
 if(EXISTS "${ORG_ASYNC_TEST_ORG_INCLUDE}/Render/Runtime/EventQueue.h")
