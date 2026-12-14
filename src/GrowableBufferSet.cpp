@@ -342,9 +342,17 @@ void GrowableBufferSet::RefreshAddresses() {
     m_changed = true;
 }
 
+void GrowableBufferSet::TrimPool() {
+    // The batch in flight is the pool's acquirer until it settled.
+    if (m_batch || !m_hooks.pool || m_hooks.pool->Count().free == 0) return;
+    // No spares: a version is kept as long as its buffer's size holds, so one that went is not asked for again soon.
+    m_hooks.pool->Trim(0);
+}
+
 GrowableBufferSet::Build GrowableBufferSet::Begin() {
     TakeRegistered();
     Settle();
+    TrimPool();
     // An expired buffer leaves the set.
     for (std::uint32_t i = 0; i < m_slots.size(); ++i)
         if (auto& slot = m_slots[i]; slot.registration && slot.buffer.expired()) {
@@ -546,6 +554,7 @@ GrowableBufferSet::Sealed GrowableBufferSet::Seal(Build&& build) {
 bool GrowableBufferSet::ShrinkPending(ShrinkWindow::Clock::time_point now) const {
     if (m_changed) return true;
     if (m_batch) return m_batch->state.load(std::memory_order_acquire) != Batch::kPending;
+    if (m_hooks.pool && m_hooks.pool->Count().free != 0) return true;
     for (const auto& slot : m_slots)
         if (slot.registration && slot.window.Due(slot.registration->shrink, now)) return true;
     return false;

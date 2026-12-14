@@ -292,8 +292,9 @@ public:
 
     /**
      * @brief Producer: whether a seal now would name other versions without any requirement moving: a batch settled (a shrink's
-     * smaller versions wait to be named), or a buffer's shrink is due (GrowableRegistration::shrink; a seal observes it). A producer
-     * that skips its seals while its requirements stand (a kept revision) seals again for this, or a quiet scene keeps its sizes.
+     * smaller versions wait to be named), a buffer's shrink is due (GrowableRegistration::shrink; a seal observes it), or a superseded
+     * version waits to be released (Begin). A producer that skips its seals while its requirements stand (a kept revision) seals
+     * again for this, or a quiet scene keeps its sizes and its old versions.
      */
     [[nodiscard]] bool ShrinkPending(ShrinkWindow::Clock::time_point now = ShrinkWindow::Clock::now()) const;
 
@@ -335,6 +336,8 @@ private:
 
     void TakeRegistered();
     void Settle();
+    // Releases the superseded versions whose last reader retired.
+    void TrimPool();
     // Reads the named versions' addresses again after NoteBuffersMoved.
     void RefreshAddresses();
     NamedEntry EntryOf(const Slot& slot, std::shared_ptr<const BufferVersion> version, std::optional<std::uint64_t> stamp, BackingLease lease) const;

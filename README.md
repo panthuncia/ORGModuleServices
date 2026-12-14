@@ -132,7 +132,8 @@ state-graph work -> the next sealed set. A recording made against a sealed set b
   `GrowableBufferSetHooks::pool` (Register throws when both are null: no fresh buffers). `VersionedBufferGrowth` leases a backing of
   the policy's class (`BufferExtent::CapacityClassFor`, made like the registration's buffer through `BackingRequest::like`), wraps it
   as the version (`VersionedBuffer::Make`), and the version owns the lease: releasing its last reference returns the backing. A pool
-  serves one set (its batches run in turn: the single acquirer). Fills are `VersionFill`s (`VersionFill.h`: segments gathered at an
+  serves one set (its batches run in turn: the single acquirer). The set's next build after a superseded version retired releases
+  its backing (`Begin`; `ShrinkPending` asks for that build), so a grown buffer's old sizes do not stay allocated. Fills are `VersionFill`s (`VersionFill.h`: segments gathered at an
   offset; `ZeroFill(bytes)` zeros the whole backing from one static page, so a reused backing keeps none of its older bytes).
 - **Binding.** The frame's owner adopts the selected set (`AdoptAll`) and, after the frame's last submission, binds it
   (`NamedVersions::Bind(safeAt)`) with the clock point that retires once that submission completes on the GPU, while
