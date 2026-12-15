@@ -10,6 +10,8 @@
 #include "Render/PreparedPass.h"
 #include "Resources/Buffers/Buffer.h"
 
+#include <rhi_notes.h>
+
 #include <cstdlib>
 #include <filesystem>
 #include <format>
@@ -119,6 +121,8 @@ void ComputeProgram::DispatchIndirect(org::RecordingContext& recording, std::spa
 void ComputeProgram::DispatchIndirect(org::RecordingContext& recording, std::span<const std::uint32_t> constants, const org::LatchBlock& latch,
     std::uint32_t offset) const {
     const auto region = latch.At(recording.Run());
+    if (auto* notes = rhi::notes::Current())
+        notes->Source(latch.Name(), offset, false);
     DispatchIndirect(recording, constants, region.buffer->GetAPIResource().GetHandle(), region.offset + offset);
 }
 

@@ -10,6 +10,8 @@
 #include "Render/ResourceUseDeclaration.h"
 #include "Resources/Buffers/Buffer.h"
 
+#include <rhi_notes.h>
+
 #include <algorithm>
 #include <filesystem>
 #include <format>
@@ -401,6 +403,8 @@ void RasterProgram::RecordDraw(org::RecordingContext& recording, const DrawDesc&
         commands.BeginQuery(draw.occlusionPool, draw.occlusionIndex);
     if (draw.indirect && drawSignature) {
         const auto region = draw.indirect->At(recording.Run());
+        if (auto* notes = rhi::notes::Current())
+            notes->Source(draw.indirect->Name(), draw.indirectOffset, true);
         commands.ExecuteIndirect(drawSignature->GetHandle(), region.buffer->GetAPIResource().GetHandle(), region.offset + draw.indirectOffset, {}, 0, 1);
     } else if (draw.indirectBuffer.valid() && drawSignature)
         commands.ExecuteIndirect(drawSignature->GetHandle(), draw.indirectBuffer, draw.indirectBufferOffset, {}, 0, 1);
