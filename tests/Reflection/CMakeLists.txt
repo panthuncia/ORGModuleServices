@@ -23,7 +23,8 @@ if(WIN32 AND ORG_REFLECTION_TEST_DXC_INCLUDE AND EXISTS "${ORG_REFLECTION_TEST_R
         include(${_services_root}/cmake/ShaderStore.cmake)
     endif()
     target_link_libraries(ORGReflectionTests PRIVATE ORGModuleServices::ShaderStore)
-    target_sources(ORGReflectionTests PRIVATE "${_services_root}/src/ShaderCompiler.cpp" "${_services_root}/src/DxilReflection.cpp")
+    target_sources(ORGReflectionTests PRIVATE "${_services_root}/src/ShaderCompiler.cpp"
+        "${_services_root}/src/Programs/ShaderIncludePrefixes.cpp" "${_services_root}/src/DxilReflection.cpp")
     target_include_directories(ORGReflectionTests PRIVATE "${ORG_REFLECTION_TEST_DXC_INCLUDE}" "${ORG_REFLECTION_TEST_RHI_INCLUDE}"
         "${CMAKE_CURRENT_LIST_DIR}/../Services/telemetry_shim")
     target_compile_definitions(ORGReflectionTests PRIVATE ORG_MODULE_SERVICES_HAS_DXC=1 ORG_MODULE_SERVICES_HAS_SPIRV=1

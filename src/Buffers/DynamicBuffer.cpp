@@ -296,6 +296,7 @@ void org::DynamicBuffer::RequestAsyncReserveBytesLocked(size_t size) {
             BT_ZONE_TEXT(m_name.data(), m_name.size());
             m_asyncResizeState.Request(org::AsyncBufferBackingResizeRequest{
                 .resourceID = GetGlobalResourceID(),
+                .contentLifetime = GetContentLifetime(),
                 .heapType = rhi::HeapType::DeviceLocal,
                 .byteSize = m_requestedResizeCapacity,
                 .unorderedAccess = m_UAV,
@@ -324,6 +325,7 @@ void org::DynamicBuffer::RequestAsyncReserveBytesLocked(size_t size) {
         BT_ZONE_TEXT(m_name.data(), m_name.size());
         m_asyncResizeState.Request(org::AsyncBufferBackingResizeRequest{
             .resourceID = resourceID,
+            .contentLifetime = GetContentLifetime(),
             .heapType = rhi::HeapType::DeviceLocal,
             .byteSize = desiredBackingCapacity,
             .unorderedAccess = m_UAV,
@@ -411,6 +413,7 @@ bool org::DynamicBuffer::PublishReadyAsyncResizeLocked(bool wait) {
         m_pendingResizeValid = true;
         m_asyncResizeState.Request(org::AsyncBufferBackingResizeRequest{
             .resourceID = GetGlobalResourceID(),
+            .contentLifetime = GetContentLifetime(),
             .heapType = rhi::HeapType::DeviceLocal,
             .byteSize = newCapacity,
             .unorderedAccess = m_UAV,
@@ -1195,7 +1198,7 @@ void org::DynamicBuffer::AssignDescriptorSlots()
 void org::DynamicBuffer::CreateBuffer(size_t capacity) {
     std::lock_guard lock(m_allocationMutex);
 	m_capacity = capacity;
-	auto newDataBuffer = org::GpuBufferBacking::CreateUnique(rhi::HeapType::DeviceLocal, capacity, GetGlobalResourceID(), m_UAV, nullptr, false, BackingResourceFlags() | StructuredBackingFlags(m_byteAddress ? 0 : m_elementSize));
+	auto newDataBuffer = org::GpuBufferBacking::CreateUnique(GetContentLifetime(), rhi::HeapType::DeviceLocal, capacity, GetGlobalResourceID(), m_UAV, nullptr, false, BackingResourceFlags() | StructuredBackingFlags(m_byteAddress ? 0 : m_elementSize));
 	SetBacking(std::move(newDataBuffer), capacity);
     {
         std::lock_guard<std::recursive_mutex> uploadLock(m_uploadPolicyMirrorMutex);
@@ -1227,7 +1230,7 @@ void org::DynamicBuffer::GrowBuffer(size_t newSize) {
         "DynamicBuffer '{}' id={} GrowBuffer creating new GPU backing",
         m_name,
         GetGlobalResourceID());
-    auto newDataBuffer = org::GpuBufferBacking::CreateUnique(rhi::HeapType::DeviceLocal, newSize, GetGlobalResourceID(), m_UAV, nullptr, false, BackingResourceFlags() | StructuredBackingFlags(m_byteAddress ? 0 : m_elementSize));
+    auto newDataBuffer = org::GpuBufferBacking::CreateUnique(GetContentLifetime(), rhi::HeapType::DeviceLocal, newSize, GetGlobalResourceID(), m_UAV, nullptr, false, BackingResourceFlags() | StructuredBackingFlags(m_byteAddress ? 0 : m_elementSize));
     spdlog::debug(
         "DynamicBuffer '{}' id={} GrowBuffer created new GPU backing",
         m_name,

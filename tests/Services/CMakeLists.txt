@@ -21,7 +21,8 @@ target_compile_options(ORGServicesCompletionTests PRIVATE $<IF:$<CXX_COMPILER_ID
 if(ORG_SERVICES_TEST_DXC_INCLUDE AND EXISTS "${ORG_SERVICES_TEST_RHI_INCLUDE}/rhi_shader_abi.h")
     include(${_services_root}/cmake/ShaderStore.cmake)
     target_link_libraries(ORGServicesCompletionTests PRIVATE ORGModuleServices::ShaderStore)
-    target_sources(ORGServicesCompletionTests PRIVATE "${_services_root}/src/ShaderCompiler.cpp")
+    target_sources(ORGServicesCompletionTests PRIVATE "${_services_root}/src/ShaderCompiler.cpp"
+        "${_services_root}/src/Programs/ShaderIncludePrefixes.cpp")
     target_include_directories(ORGServicesCompletionTests PRIVATE "${ORG_SERVICES_TEST_DXC_INCLUDE}" "${ORG_SERVICES_TEST_RHI_INCLUDE}")
     target_compile_definitions(ORGServicesCompletionTests PRIVATE ORG_MODULE_SERVICES_HAS_DXC=1)
     if(NOT WIN32)

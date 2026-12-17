@@ -209,6 +209,8 @@ private:
     DynamicBuffer(bool byteAddress, size_t elementSize, size_t capacity, std::string name = "", bool UAV = false)
         : m_elementSize(elementSize), m_byteAddress(byteAddress), m_needsUpdate(false), m_UAV(UAV) {
         SetUploadPolicyTag(org::runtime::UploadPolicyTag::Coalesced);
+        // Rows are written when they change and read by every later frame.
+        SetContentLifetime(rhi::ContentLifetime::Persistent);
 
         size_t bufferSize = AlignBufferCapacity(elementSize * capacity, m_byteAddress);
 		m_capacity = bufferSize;

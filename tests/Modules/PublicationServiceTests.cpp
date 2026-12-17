@@ -160,7 +160,7 @@ int Run(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
     state->rows = publication.RegisterFamily({.name = kRows, .elementStride = sizeof(uint32_t)}, group);
     state->spans = publication.RegisterFamily({.name = kSpans, .elementStride = sizeof(uint32_t)}, group);
     for (int i = 0; i < 3; ++i) {
-        state->out.push_back(org::Buffer::CreateShared(rhi::HeapType::Readback, kBytes));
+        state->out.push_back(org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Readback, kBytes));
         state->out.back()->SetName("publication.readback");
     }
     state->manifest.module = "Pub";

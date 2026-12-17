@@ -73,6 +73,7 @@ if(ORG_BUFFERS_TEST_DEPS_INCLUDE AND ORG_BUFFERS_TEST_VULKAN_INCLUDE AND EXISTS 
         VersionedBufferBuildTests.cpp
         NoBufferBinding.cpp
         "${_services_root}/src/BackingPool.cpp"
+        "${_services_root}/src/BufferImage.cpp"
         "${_services_root}/src/VersionedBufferBuild.cpp")
     target_compile_features(ORGBufferBuildTests PRIVATE cxx_std_20)
     target_include_directories(ORGBufferBuildTests PRIVATE

@@ -128,7 +128,7 @@ public:
 		const bool unordered = HasUsage(desc.usage, Usage::UnorderedAccess);
 		const auto heap = desc.heap == Heap::Upload ? rhi::HeapType::Upload
 			: desc.heap == Heap::Readback ? rhi::HeapType::Readback : rhi::HeapType::DeviceLocal;
-		auto buffer = org::Buffer::CreateSharedUnmaterialized(heap, desc.byteSize, unordered);
+		auto buffer = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Persistent, heap, desc.byteSize, unordered);
 		const bool structured = desc.structureStride != 0;
 		const uint32_t elements = static_cast<uint32_t>(desc.byteSize / (structured ? desc.structureStride : 4u));
 		org::BufferBase::DescriptorRequirements views{};
@@ -155,6 +155,7 @@ public:
 		if (!desc.width || !desc.height) throw std::invalid_argument("OwnedResource: texture '" + desc.name + "' has no extent");
 		const bool unordered = HasUsage(desc.usage, Usage::UnorderedAccess);
 		org::TextureDescription texture;
+		texture.contentLifetime = desc.transient ? rhi::ContentLifetime::Transient : rhi::ContentLifetime::Persistent;
 		texture.format = desc.format;
 		texture.channels = 4;
 		texture.arraySize = (std::max)(1u, desc.arraySize);

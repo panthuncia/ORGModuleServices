@@ -44,7 +44,7 @@ ClassChoice ChooseClass(const VersionedBufferBuildInput& input) {
     if (previous) choice.window = previous->shrinkWindow;
     if (previous && previous->resource && input.capacity <= previous->capacity) {
         // A fresh class for the peak: what this chain grows to from nothing (the plain path's power of two).
-        const GrowthPolicy fresh = input.predecessorCopy && input.growth ? *input.growth : GrowthPolicy::Doubling();
+        const GrowthPolicy fresh = input.emitDelta && input.growth ? *input.growth : GrowthPolicy::Doubling();
         if (const auto target = choice.window.Observe(input.shrink, fresh, previous->capacity, required, ShrinkWindow::Clock::now())) {
             choice.capacityClass = (std::max)(*target, required);
             choice.shrunk = choice.capacityClass < previous->capacity;
@@ -55,7 +55,7 @@ ClassChoice ChooseClass(const VersionedBufferBuildInput& input) {
         return choice;
     }
     choice.window.Reset();
-    choice.capacityClass = input.predecessorCopy && input.growth ? input.growth->Next(previous ? previous->capacity : 0, required) : ReplacementCapacity(input);
+    choice.capacityClass = input.emitDelta && input.growth ? input.growth->Next(previous ? previous->capacity : 0, required) : ReplacementCapacity(input);
     return choice;
 }
 
@@ -265,12 +265,11 @@ std::shared_ptr<const async::GpuSubmissionSet> TokenHolding(
     return holding;
 }
 
-// Input::predecessorCopy: previous's contents GPU-copied into the leased backing where it lacks them, plus the delta uploaded.
+// Predecessor copy (Input::emitDelta): previous's contents GPU-copied into the leased backing where it lacks them, plus the delta uploaded.
 VersionedBufferBuildOutcome BuildFromPredecessor(const VersionedBufferBuildInput& input, const VersionedBufferBuildContext& context) {
     const auto stopped = [&] { return context.stopRequested && context.stopRequested(); };
     if (!input.uploadService || input.elementStride == 0u) return Fail("versioned buffer input/upload service/stride missing");
     if (!input.backingPool) return Fail("versioned buffer input has no backing pool");
-    if (!input.emitDelta) return Fail("versioned buffer predecessor copy has no emitDelta");
     if (input.gpuWritten) return Fail("versioned buffer predecessor copy cannot be GPU-written");
     if (input.elementCount > input.capacity || input.elementCount > (std::numeric_limits<std::uint64_t>::max)() / input.elementStride)
         return Fail("versioned buffer count/capacity/stride invalid");
@@ -427,7 +426,7 @@ VersionedBufferBuildOutcome BuildFromPredecessor(const VersionedBufferBuildInput
 
 VersionedBufferBuildOutcome BuildVersionedBuffer(const VersionedBufferBuildInput& input, const VersionedBufferBuildContext& context) {
     try {
-        return input.predecessorCopy ? BuildFromPredecessor(input, context) : Build(input, context);
+        return input.emitDelta ? BuildFromPredecessor(input, context) : Build(input, context);
     } catch (const std::exception& error) {
         return Fail(error.what());
     } catch (...) {

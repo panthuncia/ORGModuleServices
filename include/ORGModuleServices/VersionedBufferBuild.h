@@ -73,13 +73,12 @@ struct VersionedBufferBuildInput {
     // Optional complete initial image. Successors normally use previous + writes.
     std::vector<std::byte> bytes;
 
-    // Predecessor copy (default off: the inputs above, BasicRenderer's). The version is `previous`'s contents plus this input's own
-    // writes: the build GPU-copies from previous's backing what the leased backing lacks of it - changedSince(its contentEpoch), or
+    // Predecessor copy, chosen by setting emitDelta (empty: the journal inputs above, BasicRenderer's). The version is `previous`'s
+    // contents plus this input's own writes: the build GPU-copies from previous's backing what the leased backing lacks of it - changedSince(its contentEpoch), or
     // previous's used bytes whole when the backing is fresh, of another class, or changedSince returns nullopt - less the delta's
     // ranges, then uploads only the delta (emitDelta). Without `previous` the delta is the whole version, uploaded alone. Needs an
     // upload service that copies (IUploadService::QueueTrackedStreamingCopyRanges; null there: the build fails). The version's
     // image is left null.
-    bool predecessorCopy = false;
     // The byte ranges written after journal position `from` through previous->writeSequence (any order, may overlap). nullopt: the
     // journal does not reach back to `from`, and previous is copied whole.
     std::function<std::optional<std::vector<BufferByteRange>>(std::uint64_t from)> changedSince;
@@ -88,14 +87,14 @@ struct VersionedBufferBuildInput {
     std::function<void(const std::function<void(const void* data, std::size_t bytes, std::uint64_t offset)>& write)> emitDelta;
     // Held by the version until its uploads and copies complete (the host's source of the delta's data, or anything else).
     std::shared_ptr<const void> keep;
-    // predecessorCopy: a grown class (Replace) is growth->Next(previous's class, capacity) instead of the power of two at least 1.5x
+    // Predecessor copy: a grown class (Replace) is growth->Next(previous's class, capacity) instead of the power of two at least 1.5x
     // the predecessor's: a large buffer that changes every frame keeps a backing per frame in flight, so its headroom is paid that
     // many times. nullopt: the power of two.
     std::optional<GrowthPolicy> growth;
     // When the chain gives memory back (Never: a class only grows). A version that would Patch while its capacity stayed at most the
     // policy's share of previous's class for the window (carried by the versions: PublishedBufferVersion::shrinkWindow) is made a
     // Replace at the fresh class for the window's peak instead: `growth`'s Next(0, peak), else the power of two at least the peak.
-    // With predecessorCopy the copy is previous's contents up to this version's used bytes, which the smaller class holds.
+    // With a predecessor copy the copy is previous's contents up to this version's used bytes, which the smaller class holds.
     ShrinkPolicy shrink = ShrinkPolicy::Never();
 };
 
@@ -120,7 +119,7 @@ struct PublishedBufferVersion {
     // The host's state seeded before visibility (BasicRenderer: org::compiler::PreparedBackingState, set by its decorate
     // hook). It owns no consumer pin, so journal retention cannot keep a backing from reuse.
     std::shared_ptr<const void> hostState;
-    // Input::predecessorCopy's build (diagnostics): the delta's bytes uploaded from the CPU, the bytes GPU-copied from the predecessor,
+    // A predecessor copy's build (diagnostics): the delta's bytes uploaded from the CPU, the bytes GPU-copied from the predecessor,
     // and whether that copy was previous's used bytes whole (a fresh, grown or stale backing).
     std::uint64_t uploadedBytes = 0, copiedBytes = 0;
     bool copiedWhole = false;
