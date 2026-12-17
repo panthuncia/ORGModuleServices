@@ -2,7 +2,9 @@
 #include <ORGModuleServices/Async/SuspensionIdentity.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
+#include <cstdio>
 #include <deque>
 #include <thread>
 
@@ -112,6 +114,43 @@ int main() {
     graph.Cancel(key);
     graph.WaitIdle();
     assert(graph.Snapshot(key).readiness == ArtifactReadiness::Cancelled);
+
+    // A registration replaces the producer table while the drain starts builds (a host registers producers as its
+    // subsystems start, beside running work). A build must copy a live registration: a lookup that kept a raw pointer
+    // into the replaced, freed table copied a destroyed producer and failed with "bad function call".
+    {
+        Graph::ArtifactProducerRegistration counted;
+        counted.producer = [](const Context& context) {
+            return Result::Ready(org::async::ArtifactPayload::Make(std::make_shared<const std::uint64_t>(context.revision)));
+        };
+        graph.RegisterProducer(4, counted);
+        std::atomic_bool stop = false;
+        std::atomic<std::uint64_t> registrations = 0;
+        std::thread registrar([&] {
+            Graph::ArtifactProducerRegistration other;
+            other.producer = [](const Context&) { return Result::Failure("never requested"); };
+            for (std::uint16_t kind = 10; !stop.load(std::memory_order_relaxed); kind = kind == 40 ? 10 : kind + 1) {
+                graph.RegisterProducer(kind, other);
+                registrations.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+        constexpr std::uint32_t kBatches = 40, kBatch = 500;
+        std::uint32_t failedBuilds = 0;
+        for (std::uint32_t batch = 0; batch != kBatches; ++batch) {
+            std::vector<Graph::ArtifactIntent> raced;
+            for (std::uint32_t index = 0; index != kBatch; ++index) raced.push_back({ { 4, batch * kBatch + index, 0 }, 1 });
+            graph.PostIntents(std::move(raced));
+            graph.WaitIdle();
+            for (std::uint32_t index = 0; index != kBatch; ++index) {
+                if (graph.Snapshot(Graph::ArtifactKey{ 4, batch * kBatch + index, 0 }).readiness != ArtifactReadiness::GpuReady) ++failedBuilds;
+            }
+        }
+        stop = true;
+        registrar.join();
+        std::printf("producer registration race: %u of %u builds failed, %llu registrations\n", failedBuilds, kBatches * kBatch,
+            static_cast<unsigned long long>(registrations.load()));
+        assert(failedBuilds == 0);
+    }
     graph.Shutdown();
     assert(!graph.PostRequest({key, 52}, false));
 }

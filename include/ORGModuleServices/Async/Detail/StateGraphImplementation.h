@@ -437,7 +437,7 @@ struct StateGraph<Binding>::Impl : std::enable_shared_from_this<typename StateGr
         (*telemetry)[kind] = std::make_shared<const ProducerTelemetry>(registration.taskName.empty()
             ? std::string("AsyncStateGraph::Build") : registration.taskName);
         producerTelemetry.store(std::move(telemetry), std::memory_order_release);
-        (*table)[kind] = std::move(registration);
+        (*table)[kind] = std::make_shared<const ArtifactProducerRegistration>(std::move(registration));
         producers.store(std::move(table), std::memory_order_release);
     }
 
@@ -721,18 +721,21 @@ struct StateGraph<Binding>::Impl : std::enable_shared_from_this<typename StateGr
     // read without any lock. Registration is rare (startup) and must be visible
     // to every thread the moment it returns: a request that finds no producer
     // for its kind fails permanently, so this cannot be deferred to the drain.
-    using ProducerTable = std::unordered_map<ArtifactKind, ArtifactProducerRegistration>;
+    // Each registration is held by its own pointer, and a lookup returns that pointer: a registration replaces the
+    // table, and the replaced table can be freed while a reader still uses what it found. A raw pointer into it
+    // read a destroyed registration, whose copied producer was an empty std::function ("bad function call").
+    using ProducerTable = std::unordered_map<ArtifactKind, std::shared_ptr<const ArtifactProducerRegistration>>;
     std::atomic<std::shared_ptr<const ProducerTable>> producers{ nullptr };
     std::mutex producerRegistrationMutex;
 
     [[nodiscard]] std::shared_ptr<const ProducerTable> Producers() const {
         return producers.load(std::memory_order_acquire);
     }
-    [[nodiscard]] const ArtifactProducerRegistration* FindProducer(ArtifactKind kind) const {
+    [[nodiscard]] std::shared_ptr<const ArtifactProducerRegistration> FindProducer(ArtifactKind kind) const {
         const auto table = Producers();
         if (!table) return nullptr;
         const auto found = table->find(kind);
-        return found == table->end() ? nullptr : &found->second;
+        return found == table->end() ? nullptr : found->second;
     }
     // Telemetry scopes named after each producer's task name, so build and
     // acceptance time on shared single-lane domains can be attributed per kind.
@@ -2438,7 +2441,7 @@ struct StateGraph<Binding>::Impl : std::enable_shared_from_this<typename StateGr
         const auto found = nodes.find(completion.key);
         if (found == nodes.end() || found->second.generation != completion.generation ||
             !DependenciesStillMatch(completion)) return false;
-        const auto* producer = FindProducer(found->second.key.kind);
+        const auto producer = FindProducer(found->second.key.kind);
         if (producer && producer->outputType != std::type_index(typeid(void)) &&
             result.payload.Type() != producer->outputType) return false;
 
@@ -2518,7 +2521,7 @@ struct StateGraph<Binding>::Impl : std::enable_shared_from_this<typename StateGr
         }
         auto& result = completion.result;
         if (result.outcome == ArtifactBuildResult::Outcome::Ready) {
-            const auto* producer = FindProducer(node.key.kind);
+            const auto producer = FindProducer(node.key.kind);
             if (producer && producer->outputType != std::type_index(typeid(void)) &&
                 result.payload.Type() != producer->outputType) {
                 result = ArtifactBuildResult::Failure("artifact output type mismatch");
@@ -3233,7 +3236,7 @@ struct StateGraph<Binding>::Impl : std::enable_shared_from_this<typename StateGr
                     SetState(node, ArtifactReadiness::Blocked);
                     continue;
                 }
-                const auto* producer = FindProducer(node.key.kind);
+                const auto producer = FindProducer(node.key.kind);
                 if (!producer || !producer->producer) {
                     node.error = "no producer registered";
                     SetState(node, ArtifactReadiness::Failed);
@@ -3506,7 +3509,7 @@ auto StateGraph<Binding>::PostRequest(ArtifactIntent intent, bool coalescible) -
     }
     // Validate what can be decided without graph state, so these statuses stay
     // synchronous exactly as they are on the locking path.
-    if (const auto* producer = m_impl->FindProducer(intent.key.kind)) {
+    if (const auto producer = m_impl->FindProducer(intent.key.kind)) {
         if (producer->inputType != std::type_index(typeid(void)) &&
             (!intent.input.Valid() || intent.input.Type() != producer->inputType)) {
             return { ArtifactRequestStatus::TypeMismatch, 0, {} };
@@ -3872,7 +3875,7 @@ auto StateGraph<Binding>::RequestInternal(ArtifactKey key, std::uint64_t desired
             requestTrace->Record(AsyncStateGraphTraceEventID::RequestPhase, key, desiredRevision, 0,
                 ArtifactReadiness::Missing, elapsed, { { StableTraceID(phase) } });
         };
-        const auto* producer = m_impl->FindProducer(key.kind);
+        const auto producer = m_impl->FindProducer(key.kind);
         if (producer && producer->inputType != std::type_index(typeid(void)) &&
             (!input.Valid() || input.Type() != producer->inputType)) {
             return { ArtifactRequestStatus::TypeMismatch, 0 };
