@@ -13,6 +13,10 @@
 
 using namespace org::services;
 
+namespace org::services::detail {
+extern int renewedBackings;  // NoBufferBinding.cpp
+}
+
 namespace {
 
 void Check(bool condition, const std::source_location location = std::source_location::current()) {
@@ -408,6 +412,33 @@ void TestPoolOutlivedAndHooks() {
 
 // A failed allocation is returned: an empty lease, the hook's reason in AcquireInfo::error, and no backing kept. The next
 // acquire allocates again.
+// A backing handed out again may have been left behind or called off by a move since. Its buffer's version is renewed every time,
+// and never for a backing just made.
+void TestReuseRenewsVersion() {
+    for (const bool reuseBound : {false, true}) {
+        auto clock = std::make_shared<RetirementClock>();
+        BackingPoolHooks hooks;
+        hooks.allocate = [](const BackingRequest&) {
+            BackingAllocation allocation;
+            allocation.address = 0x10000;
+            // Never looked at: only the binding uses a buffer's definition.
+            allocation.buffer = std::shared_ptr<org::Buffer>(std::shared_ptr<void>(), reinterpret_cast<org::Buffer*>(std::uintptr_t{16}));
+            return allocation;
+        };
+        BackingPool::Config config;
+        config.maxPerClass = 1;
+        config.reuseBound = reuseBound;
+        auto pool = BackingPool::Create(std::move(hooks), clock, config);
+        const int before = detail::renewedBackings;
+        auto lease = pool->Acquire(Request(64));
+        Check(lease && detail::renewedBackings == before);
+        if (reuseBound) lease.Bind(5);  // free, and still bound to a frame in flight
+        lease.Reset();
+        lease = pool->Acquire(Request(64));
+        Check(lease && detail::renewedBackings == before + 1);
+    }
+}
+
 void TestAllocationFailureReturned() {
     auto clock = std::make_shared<RetirementClock>();
     auto fail = std::make_shared<bool>(true);
@@ -441,6 +472,7 @@ int main() {
     TestLeaseReturnFromOtherThreads();
     TestOldestContentEpoch();
     TestPoolOutlivedAndHooks();
+    TestReuseRenewsVersion();
     TestAllocationFailureReturned();
     std::puts("ORGBufferPoolTests: all passed");
     return 0;

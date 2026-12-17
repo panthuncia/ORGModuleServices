@@ -3,7 +3,7 @@
 // A graph host's structural builds, kept off the owner thread.
 //
 // Rebuild requests only mark the epoch on the host. At each frame boundary the owner thread polls, which attaches finished
-// builds and hands the remaining requests to a build lane on the host's executor. The old graph runs until the new one is
+// builds and hands the remaining requests to a build lane on the host's scheduler. The old graph runs until the new one is
 // attached. Staged epochs' builds are staged, not attached: the host attaches them later as one set (AttachStaged), with
 // the recordings made on them.
 
@@ -57,8 +57,8 @@ class StagedBuilds {
 public:
     struct Desc {
         org::GraphHost* host = nullptr;  // required; it outlives the builds
-        // Required. Builds run one at a time, in request order, on a lane of this executor. It outlives the builds.
-        org::async::Executor* executor = nullptr;
+        // Required. Builds run one at a time, in request order, on a lane of this scheduler. It outlives the builds.
+        org::async::TbbScheduler* scheduler = nullptr;
         org::async::LaneDesc lane{"graph builds"};
         // Epochs whose finished builds are staged, not attached. The host attaches them with AttachStaged.
         std::vector<std::uint32_t> staged;

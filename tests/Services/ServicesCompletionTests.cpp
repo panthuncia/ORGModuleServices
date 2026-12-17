@@ -166,17 +166,17 @@ void PipelineBuildFixedPool() {
     CHECK(foreign == 0);
 }
 
-// Without a submitter a build runs on a new thread.
-void PipelineBuildDefaultThread() {
+// Without a submitter a build is refused: done runs at once, on the caller, with an error. The library starts no threads.
+void PipelineBuildWithoutSubmitterRefused() {
     Counter calls;
     const auto caller = std::this_thread::get_id();
-    std::atomic_bool otherThread{};
+    std::atomic_bool onCaller{};
     org::services::BuildPipeline({}, [] { return std::static_pointer_cast<void>(std::make_shared<int>(1)); }, [&](org::services::LiveBuild build) {
-        CHECK(build.payload);
-        otherThread = std::this_thread::get_id() != caller;
+        CHECK(!build.payload); CHECK(!build.error.empty());
+        onCaller = std::this_thread::get_id() == caller;
         calls.Hit();
     });
-    CHECK(calls.WaitFor(1)); CHECK(otherThread);
+    CHECK(calls.Count() == 1); CHECK(onCaller);
 }
 
 #if defined(ORG_MODULE_SERVICES_HAS_DXC)
@@ -202,6 +202,8 @@ bool shaderCompilesSucceed = false;
 
 void ShaderDefaultUnchanged() {
     org::services::ShaderCompiler compiler({}, CompilerDirectory());
+    FixedPool pool(2);
+    compiler.Configure(pool.Submitter());
     std::printf("  DXC available: %s\n", compiler.Available() ? "yes" : "no");
     auto artifact = compiler.Compile(ShaderRequest(kShader));
     shaderCompilesSucceed = static_cast<bool>(artifact);
@@ -212,7 +214,7 @@ void ShaderDefaultUnchanged() {
     auto a = compiler.CompileAsync(ShaderRequest(kShader, 1));
     auto b = compiler.CompileAsync(ShaderRequest(kShader, 1));
     CHECK(static_cast<bool>(a.get()) == shaderCompilesSucceed); CHECK(static_cast<bool>(b.get()) == shaderCompilesSucceed);
-    // With a callback, default executor: once, on another thread.
+    // With a callback: once, on the pool's thread.
     Counter calls; std::thread::id callbackThread;
     auto future = compiler.CompileAsync(ShaderRequest(kShader, 2), [&](const org::services::ShaderArtifact&) {
         callbackThread = std::this_thread::get_id(); calls.Hit();
@@ -276,7 +278,8 @@ void ShaderCallbackReentersWithoutDeadlock() {
     for (const bool manual : { true, false }) {
         ManualExecutor executor;
         org::services::ShaderCompiler compiler({}, CompilerDirectory());
-        if (manual) compiler.Configure(executor.Submitter());
+        FixedPool pool(2);
+        compiler.Configure(manual ? executor.Submitter() : pool.Submitter());
         Counter calls;
         compiler.CompileAsync(ShaderRequest(kShader, 30), [&](const org::services::ShaderArtifact&) {
             compiler.CompileAsync(ShaderRequest(kShader, 31), [&](const org::services::ShaderArtifact&) { calls.Hit(); });
@@ -393,7 +396,10 @@ struct Folder {
 };
 
 struct Boot {
-    explicit Boot(const Folder& folder, bool persistent = true) : store(folder.Store(persistent)), compiler({}, CompilerDirectory(), store) {}
+    // Compiles run inline, on the caller: these tests read the cache, not the threads.
+    explicit Boot(const Folder& folder, bool persistent = true) : store(folder.Store(persistent)), compiler({}, CompilerDirectory(), store) {
+        compiler.Configure([](ServiceTask task) { task(); return true; });
+    }
     uint64_t Stat(uint64_t org::services::ShaderStoreStats::*field) const { return store->Stats().*field; }
     std::shared_ptr<org::services::ShaderStore> store;
     org::services::ShaderCompiler compiler;
@@ -594,7 +600,7 @@ int main() {
         { "PipelineBuildThroughManualQueue", PipelineBuildThroughManualQueue },
         { "PipelineBuildFailuresReachDone", PipelineBuildFailuresReachDone },
         { "PipelineBuildFixedPool", PipelineBuildFixedPool },
-        { "PipelineBuildDefaultThread", PipelineBuildDefaultThread },
+        { "PipelineBuildWithoutSubmitterRefused", PipelineBuildWithoutSubmitterRefused },
 #if defined(ORG_MODULE_SERVICES_HAS_DXC)
         { "ShaderDefaultUnchanged", ShaderDefaultUnchanged },
         { "ShaderCallbacksThroughManualQueue", ShaderCallbacksThroughManualQueue },

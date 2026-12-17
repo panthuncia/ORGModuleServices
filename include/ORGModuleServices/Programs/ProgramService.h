@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ORGModuleServices/Async/Executor.h>
+#include <ORGModuleServices/Async/TbbScheduler.h>
 #include <ORGModuleServices/Programs/ComputeProgram.h>
 #include <ORGModuleServices/Programs/RasterProgram.h>
 
@@ -77,7 +77,7 @@ private:
     std::shared_ptr<ProgramSlot> slot;
 };
 
-// The program service: programs are built here, several at once on an executor. The owner thread never builds a program and
+// The program service: programs are built here, several at once on a scheduler. The owner thread never builds a program and
 // never waits for one, except in the setup join.
 //
 // The pool's builds compile on their own lanes, not through the compiler's submitter. A build can still join a compile that
@@ -89,13 +89,13 @@ class ProgramService {
 public:
     struct Desc {
         // Must outlive the service.
-        org::async::Executor* executor = nullptr;
+        org::async::TbbScheduler* scheduler = nullptr;
         // Where the builds run.
-        org::async::TaskClass taskClass = org::async::Executor::Preparation;
+        org::async::TaskClass taskClass = org::async::TbbScheduler::Preparation;
         // The domain the builds' compiles run in, which the pool must leave a thread.
-        std::uint32_t compileDomain = org::async::Executor::Preparation.domain;
+        std::uint32_t compileDomain = org::async::TbbScheduler::Preparation.domain;
         // Where a single build runs at a time when the compile domain has one worker.
-        org::async::TaskClass fallback = org::async::Executor::Streaming;
+        org::async::TaskClass fallback = org::async::TbbScheduler::Streaming;
         // The pool's lanes are named "<laneName> <index>".
         std::string laneName = "programs";
         // The host whose device builds the programs, or null while there is none.

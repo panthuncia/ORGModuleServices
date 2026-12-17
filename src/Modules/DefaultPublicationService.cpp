@@ -1,8 +1,8 @@
 #include <ORGModuleServices/Modules/DefaultPublicationService.h>
 #include <ORGModuleServices/Modules/DefaultModuleHost.h>
 
-#include <ORGModuleServices/Async/Executor.h>
 #include <ORGModuleServices/Async/StateGraph.h>
+#include <ORGModuleServices/Async/TbbScheduler.h>
 #include <ORGModuleServices/Async/VersionedBufferFamily.h>
 #include <ORGModuleServices/Async/VersionedBufferProducer.h>
 #include <ORGModuleServices/BackingPool.h>
@@ -83,7 +83,7 @@ struct DefaultModulePublicationService::State {
 
 	Config config;
 	std::shared_ptr<async::GraphScheduler> scheduler;
-	std::shared_ptr<async::Executor> ownExecutor;
+	std::shared_ptr<async::TbbScheduler> ownScheduler;
 	std::shared_ptr<services::RetirementClock> clock = std::make_shared<services::RetirementClock>();
 	std::unique_ptr<Graph> graph;
 	mutable std::mutex mutex;
@@ -165,8 +165,10 @@ DefaultModulePublicationService::DefaultModulePublicationService(Config config) 
 	m_state->config = std::move(config);
 	m_state->scheduler = m_state->config.scheduler;
 	if (!m_state->scheduler) {
-		m_state->ownExecutor = std::make_shared<async::Executor>(1u);
-		m_state->scheduler = m_state->ownExecutor;
+		// The default worker count: a smaller one would lower oneTBB's thread limit for the whole process. The builds still run
+		// one at a time, on the scheduler's Coordinator strand (class {0, 0}).
+		m_state->ownScheduler = std::make_shared<async::TbbScheduler>();
+		m_state->scheduler = m_state->ownScheduler;
 	}
 	m_state->graph = std::make_unique<Graph>(m_state->scheduler, "ModulePublications");
 	const Binding::ArtifactKind kinds[] = { kModuleBufferKind };
@@ -174,9 +176,9 @@ DefaultModulePublicationService::DefaultModulePublicationService(Config config) 
 }
 
 DefaultModulePublicationService::~DefaultModulePublicationService() {
-	// Builds finish or stop before the families, pools and executor they use go.
+	// Builds finish or stop before the families, pools and scheduler they use go.
 	m_state->graph->Shutdown();
-	if (m_state->ownExecutor) m_state->ownExecutor->Shutdown();
+	if (m_state->ownScheduler) m_state->ownScheduler->Shutdown();
 }
 
 DefaultModulePublicationService::GroupId DefaultModulePublicationService::CreateGroup(std::string name) {

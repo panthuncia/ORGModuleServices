@@ -97,7 +97,7 @@ public:
     // slots, ShaderSlots.h). Neither the store nor the memory cache takes part, and includes are read from disk through the
     // request's include directories and prefixes. Fails, with diagnostics, without a compiler.
     ShaderPreprocessOutput Preprocess(const ShaderCompileRequest& request);
-    // Installs the executor every compile is submitted to; empty restores the default (one new thread per compile).
+    // Installs the executor every compile is submitted to; empty (the default) refuses every compile.
     // Setup: call before the compiler is shared with other threads. Requests submitted earlier keep their executor.
     // Queued compiles keep the compiler's internals alive, so destroying the ShaderCompiler before they run is safe.
     void Configure(Submit submit);

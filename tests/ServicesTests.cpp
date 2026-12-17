@@ -12,6 +12,7 @@
 #endif
 
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 
@@ -96,8 +97,9 @@ int main() {
     request.source = { reinterpret_cast<const std::byte*>(shader), std::strlen(shader) };
     request.entryPoint = L"main"; request.target = L"cs_6_0";
     org::services::ShaderCompiler compiler;
+    compiler.Configure([](org::services::ServiceTask task) { task(); return true; });
     const auto keyA = compiler.BuildKey(request), keyB = compiler.BuildKey(request);
     CHECK(keyA != 0 && keyA == keyB);
-    if (compiler.Available()) { auto artifact = compiler.Compile(request); CHECK(artifact); }
+    if (compiler.Available()) { auto artifact = compiler.Compile(request); if (!artifact) std::fprintf(stderr, "%s\n", artifact.diagnostics.c_str()); CHECK(artifact); }
 #endif
 }

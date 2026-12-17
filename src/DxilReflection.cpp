@@ -24,8 +24,9 @@ constexpr GUID kClsidDxcUtils = { 0x6245d6af, 0x66e0, 0x48fd, { 0x80, 0xb4, 0x4d
 // The loaded dxcompiler.dll's DxcCreateInstance, or null.
 DxcCreateInstanceProc CreateInstance()
 {
-    const HMODULE dxc = ::GetModuleHandleW(L"dxcompiler.dll");
-    return dxc ? reinterpret_cast<DxcCreateInstanceProc>(::GetProcAddress(dxc, "DxcCreateInstance")) : nullptr;
+    // Kept loaded: the threads' objects below live until their thread ends, which can be after the compiler that loaded it has gone.
+    HMODULE dxc = nullptr;
+    return ::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"dxcompiler.dll", &dxc) ? reinterpret_cast<DxcCreateInstanceProc>(::GetProcAddress(dxc, "DxcCreateInstance")) : nullptr;
 }
 
 // One utils and one compiler per thread, because DXC's objects are not shared between threads.

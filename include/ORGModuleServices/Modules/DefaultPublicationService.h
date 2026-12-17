@@ -36,7 +36,7 @@ public:
 		// Makes and retires backings through the graph host (GraphHostBackingHooks). Empty: backings are made without one, and
 		// dropped on the releasing thread.
 		services::GraphHostAccess host;
-		// Runs the builds. Null: an executor of the service's own, with one worker.
+		// Runs the builds. Null: a TbbScheduler of the service's own, for hosts without one (a process should have only one).
 		std::shared_ptr<async::GraphScheduler> scheduler;
 		// The host's frames in flight: a superseded backing is kept for 2 * framesInFlight + 1 completed frames.
 		uint32_t framesInFlight = 2;

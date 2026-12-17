@@ -6,7 +6,6 @@
 #include <ORGModuleServices/ShaderStore.h>
 
 #include <algorithm>
-#include <cstdlib>
 
 #include <cstring>
 #include <fstream>
@@ -86,6 +85,10 @@ ShaderCompileRequest MakeRequest(const std::filesystem::path& path, std::span<co
     // SPIR-V on Vulkan, DXIL on D3D12, from the same HLSL.
     request.format = Format();
     request.warningsAsErrors = false;
+    // A pipeline holds no bytes once made. With a persistent store a copy in the compiler's memory would only sit there: a later Load
+    // or rebuild of the same stage reads it back from the store. Without one, the memory cache is the only way to avoid a recompile.
+    const auto* compiler = Compiler();
+    request.keepInMemory = !compiler || !compiler->Store().Persistent();
     // Source-level debug info for graphics debuggers. Drivers ignore it and optimization is unchanged, but it makes stages
     // several times larger, so the host can leave it out.
     request.debugInfo = !environment.debugInfo || environment.debugInfo();
@@ -98,7 +101,8 @@ ShaderCompileRequest MakeRequest(const std::filesystem::path& path, std::span<co
     if (environment.requestDefines)
         for (auto& [name, value] : environment.requestDefines())
             request.defines.push_back({ std::move(name), std::move(value) });
-    for (const auto& [name, value] : defines)
+    const ProgramDefines refreshed = environment.refreshDefines ? environment.refreshDefines(defines) : ProgramDefines{};
+    for (const auto& [name, value] : environment.refreshDefines ? refreshed : defines)
         request.defines.push_back({ name, value });
     if (BoundPushTables())
         request.defines.push_back({ L"ORG_BOUND_PUSH_TABLES", L"1" });
@@ -106,15 +110,6 @@ ShaderCompileRequest MakeRequest(const std::filesystem::path& path, std::span<co
 }
 
 bool BoundPushTables() {
-    static const bool off = [] {
-        char* value = nullptr;
-        size_t length = 0;
-        const bool zero = _dupenv_s(&value, &length, "ORG_BOUND_PUSH_TABLES") == 0 && value && value[0] == '0';
-        std::free(value);
-        return zero;
-    }();
-    if (off)
-        return false;
     if (Format() == ShaderBinaryFormat::Dxil)
         return true;
     const auto& spirvBound = CurrentProgramEnvironment().spirvBoundPushTables;

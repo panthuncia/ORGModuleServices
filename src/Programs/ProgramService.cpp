@@ -81,14 +81,14 @@ void ReportProgramNotBuilt(const ProgramSlot& slot) {
 class ProgramService::Pool {
 public:
     explicit Pool(const ProgramService& service) {
-        auto& executor = *service.desc.executor;
-        const auto plan = org::async::PlanWaitingPool(executor, service.desc.taskClass, service.desc.compileDomain, service.desc.fallback);
+        auto& scheduler = *service.desc.scheduler;
+        const auto plan = org::async::PlanWaitingPool(scheduler, service.desc.taskClass, service.desc.compileDomain, service.desc.fallback);
         active.assign(plan.lanes, 0);
         for (unsigned i = 0; i < plan.lanes; ++i) {
             auto name = std::format("{} {}", service.desc.laneName, i);
             org::async::LaneDesc lane{ name, plan.taskClass, org::async::TaskDispatch::Cpu,
                 [&service, name] { service.ReportError(std::format("the {} lane stopped: its task was refused or its work threw", name)); } };
-            lanes.push_back(std::make_unique<org::async::Lane>(executor, std::move(lane), [this, i] { Drain(i); }));
+            lanes.push_back(std::make_unique<org::async::Lane>(scheduler, std::move(lane), [this, i] { Drain(i); }));
         }
         build::Log(ProgramLogLevel::Info, std::format("programs: {} builds run at once, on the {} threads", plan.lanes, plan.shared ? "compile domain's" : "fallback"));
     }
@@ -147,8 +147,8 @@ private:
 };
 
 ProgramService::ProgramService(Desc a_desc) : desc(std::move(a_desc)) {
-    if (!desc.executor)
-        throw std::invalid_argument("ProgramService needs an executor");
+    if (!desc.scheduler)
+        throw std::invalid_argument("ProgramService needs a scheduler");
 }
 
 ProgramService::~ProgramService() { Stop(); }

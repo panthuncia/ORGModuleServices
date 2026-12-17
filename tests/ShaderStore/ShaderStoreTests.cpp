@@ -17,6 +17,8 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -480,7 +482,11 @@ void TestCorruptArtifactCompilesAgain() {
     std::error_code ec;
     fs::remove_all(fixture.cache() / "packs", ec);
     Boot(fixture, [&](ShaderStore& store) {
+        // The startup says what it lost, and drops the variant record that pointed at it.
+        CHECK(store.IndexInfo().droppedAtStart == 1);
+        CHECK(store.IndexInfo().orphanVariantsAtStart == 1);
         const auto result = Run(store, fixture);
+        CHECK(result.miss == ShaderStoreMiss::NoRecord);
         CHECK(result.outcome == ShaderStoreOutcome::Compiled);
         CHECK(!result.binary.empty());
     });
@@ -777,11 +783,20 @@ void TestSaverRunsInTheBackground() {
     WriteBasicShaders(fixture);
     auto options = fixture.Options();
     options.saveInterval = std::chrono::milliseconds(10);
+    // The host's delayed tasks: a thread per task, which outlives the store harmlessly (a save holds the store only while it runs).
+    // Shared: a save that runs as the test ends may still schedule the next.
+    const auto scheduled = std::make_shared<std::atomic<int>>(0);
+    options.scheduleAfter = [scheduled](std::chrono::milliseconds delay, std::function<void()> task) {
+        ++*scheduled;
+        std::thread([delay, task = std::move(task)] { std::this_thread::sleep_for(delay); task(); }).detach();
+        return true;
+    };
     ShaderStore store(options);
     Run(store, fixture);
     // A process killed now keeps its work, because the index was saved without Flush or the destructor.
     for (int i = 0; i < 500 && store.IndexInfo().savedBytes == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     CHECK(store.IndexInfo().savedBytes > 0);
+    CHECK(*scheduled > 0);
 }
 
 void TestRememberedDiagnosticsAreCapped() {
@@ -1170,7 +1185,9 @@ void TestCompactionReclaimsSpace() {
             CHECK(Text(result) == texts[i]);
         }
         CHECK(g_compiles == 0);
-        for (int i = kKept; i < kCount; ++i) CHECK(Run(store, fixture, variant(i)).miss == ShaderStoreMiss::ArtifactInvalid);
+        // Their variant records went at startup with the artifacts.
+        CHECK(info.orphanVariantsAtStart == kCount - kKept);
+        for (int i = kKept; i < kCount; ++i) CHECK(Run(store, fixture, variant(i)).miss == ShaderStoreMiss::NoRecord);
     });
     CHECK(PackBytes(fixture.cache()) < before * 2);
     Boot(options, [&](ShaderStore& store) {

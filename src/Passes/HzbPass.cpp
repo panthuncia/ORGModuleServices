@@ -98,6 +98,7 @@ HzbLayout PlanHzbLayout(uint32_t depthWidth, uint32_t depthHeight) {
 
 TextureDescription HzbTextureDescription(const HzbLayout& layout) {
     TextureDescription desc{};
+    desc.contentLifetime = rhi::ContentLifetime::History;
     for (uint32_t mip = 0; mip < layout.mips; ++mip)
         desc.imageDimensions.push_back({(std::max)(1u, layout.width >> mip), (std::max)(1u, layout.height >> mip), 0, 0});
     desc.format = rhi::Format::R32_Float;

@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -74,7 +75,7 @@ using LiveRebuildDone = std::function<void(LiveBuild)>;
 // needs. It calls done exactly once, on any thread (a compile's completion, say), or inline.
 using LiveRebuild = std::function<void(const LiveRebuildRequest&, LiveRebuildDone done)>;
 
-// Builds a pipeline once on submit's executor (one new thread when it is empty) and calls done exactly once with it, on the
+// Builds a pipeline once on submit's executor (an empty one refuses it) and calls done exactly once with it, on the
 // thread that built it. A throw or a null payload is an error. A refused submission calls done at once with an error. Nothing
 // waits: the caller keeps its own record of what it asked for and admits the result when done says so.
 void BuildPipeline(const ServiceSubmit& submit, std::function<PipelinePayload()> build, LiveRebuildDone done);
@@ -104,7 +105,7 @@ public:
     PipelineRegistry& operator=(const PipelineRegistry&) = delete;
 
     // Where a reload's rebuilds start (one task per reload, starting each in turn; the rebuilds do not block). Empty (the default):
-    // one new thread per reload. Setup: before the registry is shared with other threads.
+    // every reload is refused. Setup: before the registry is shared with other threads.
     void Configure(ServiceSubmit submit);
 
     // Any thread. payload: the pipeline as built, the slot's first version (at the current Generation); fingerprint: what it was
@@ -158,6 +159,16 @@ public:
     ReloadOutcome LastReload() const;
     // Any thread: the entries registered (live or not yet pruned).
     size_t EntryCount() const;
+    // The owner thread: the running reload's progress, with the ids of up to maxWaiting rebuilds not in yet. None when no reload runs.
+    struct RunningReload {
+        uint32_t entries{};
+        uint32_t remaining{};
+        double seconds{};
+        std::vector<std::string> waiting;
+    };
+    std::optional<RunningReload> Running(size_t maxWaiting = 8) const;
+    // Any thread: no reload is asked for or running.
+    bool Idle() const noexcept { return !asked_.load(std::memory_order_acquire) && !batchRunning_.load(std::memory_order_acquire); }
 
 private:
     struct Entry;
@@ -184,6 +195,7 @@ private:
     } request_;
     std::atomic<bool> asked_{ false };  // request_ or a stale registration
     std::shared_ptr<Batch> running_;     // the owner's
+    std::atomic<bool> batchRunning_{ false };  // running_ is set, for Idle
     std::vector<std::weak_ptr<const PipelinePin>> pins_;
     size_t prunePinsAt_{ 64 };
     uint64_t releasedTo_{ 0 };  // the oldest pinned generation at the last Release that dropped versions (owner)

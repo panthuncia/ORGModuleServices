@@ -568,8 +568,8 @@ struct KeptView {
      * @brief The uploads a holder at a_contentEpoch lacks, as a_emit(data, bytes, offset), cut at chunk ends. Returns the bytes sent.
      * Nothing past a_capacity is sent. Those elements wait for the holder to grow.
      */
-    template <class Emit>
-    std::size_t Emit(std::uint64_t a_contentEpoch, Emit&& a_emit, std::size_t a_capacity = ~std::size_t(0)) const {
+    template <class EmitFn>
+    std::size_t Emit(std::uint64_t a_contentEpoch, EmitFn&& a_emit, std::size_t a_capacity = ~std::size_t(0)) const {
         return elements ? EmitSpans(*elements, changes, a_contentEpoch, a_emit, a_capacity) : 0;
     }
     void Reset() { *this = {}; }

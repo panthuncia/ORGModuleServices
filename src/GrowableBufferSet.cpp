@@ -226,10 +226,10 @@ LatchHandle GrowableBufferSet::Register(LatchRegistration registration) {
     return handle;
 }
 
-LatchHandle GrowableBufferSet::Register(std::string name, LatchRegions regions, GrowthPolicy policy) {
+LatchHandle GrowableBufferSet::Register(std::string name, LatchRegions regions, GrowthPolicy policy, LatchBlock::Unwritten unwritten) {
     // One region makes a dedicated block (LatchBlock::Create); any other count a block of the frame arena.
     const std::uint32_t slots = regions == LatchRegions::Shared ? 1u : 2u;
-    return Register(LatchRegistration{std::move(name), slots, policy});
+    return Register(LatchRegistration{std::move(name), slots, policy, unwritten});
 }
 
 std::shared_ptr<VersionedBuffer> GrowableBufferSet::Make(std::shared_ptr<Buffer> first, GrowableBufferSpec spec) {
@@ -342,9 +342,17 @@ void GrowableBufferSet::RefreshAddresses() {
     m_changed = true;
 }
 
+void GrowableBufferSet::TrimPool() {
+    // The batch in flight is the pool's acquirer until it settled.
+    if (m_batch || !m_hooks.pool || m_hooks.pool->Count().free == 0) return;
+    // No spares: a version is kept as long as its buffer's size holds, so one that went is not asked for again soon.
+    m_hooks.pool->Trim(0);
+}
+
 GrowableBufferSet::Build GrowableBufferSet::Begin() {
     TakeRegistered();
     Settle();
+    TrimPool();
     // An expired buffer leaves the set.
     for (std::uint32_t i = 0; i < m_slots.size(); ++i)
         if (auto& slot = m_slots[i]; slot.registration && slot.buffer.expired()) {
@@ -511,7 +519,7 @@ GrowableBufferSet::Sealed GrowableBufferSet::Seal(Build&& build) {
         // A new layout from exactly what it asks; the same one outgrown by the registration's policy. Frames in flight keep the
         // block the sets they adopted name.
         const std::uint32_t bytes = slot.registration->policy.NextAs<std::uint32_t>(sameLayout ? slot.block->Stride() : 0, ask.bytes);
-        slot.block = LatchBlock::Create(slot.registration->name, bytes, slot.registration->slots);
+        slot.block = LatchBlock::Create(slot.registration->name, bytes, slot.registration->slots, slot.registration->unwritten);
         slot.layoutKey = ask.layoutKey;
         m_changed = true;
         ++m_stats.latches;
@@ -546,6 +554,7 @@ GrowableBufferSet::Sealed GrowableBufferSet::Seal(Build&& build) {
 bool GrowableBufferSet::ShrinkPending(ShrinkWindow::Clock::time_point now) const {
     if (m_changed) return true;
     if (m_batch) return m_batch->state.load(std::memory_order_acquire) != Batch::kPending;
+    if (m_hooks.pool && m_hooks.pool->Count().free != 0) return true;
     for (const auto& slot : m_slots)
         if (slot.registration && slot.window.Due(slot.registration->shrink, now)) return true;
     return false;

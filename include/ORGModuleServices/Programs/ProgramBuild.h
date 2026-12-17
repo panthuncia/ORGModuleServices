@@ -48,6 +48,10 @@ struct ProgramEnvironment {
     // target such as "cs_6_6". Called where a program is queued or resolved (ResolveProgramDefines), never on a build
     // thread, so it may read state only that thread may read. Empty: the program's own defines alone.
     std::function<ProgramDefines(const ProgramDefines& own, std::wstring_view target)> commonDefines;
+    // Any thread. A program's defines, resolved earlier, as the host's defines are now: every stage request passes its
+    // program's defines through it, so a program resolved before the host's defines changed builds and rebuilds (a reload)
+    // with the new ones. Empty: the defines as resolved.
+    std::function<ProgramDefines(const ProgramDefines& defines)> refreshDefines;
     // Defines every request gets after the API define and before the program's own.
     std::function<ProgramDefines()> requestDefines;
     // Record time. The version of a slot a recording binds. Empty: the slot's newest version.
@@ -108,7 +112,7 @@ std::string Narrow(std::wstring_view text);
 // kBoundPushTableSpace) is bound at the heap slot pushed in word w of the program's push constants: a descriptor table on D3D12,
 // a push descriptor uniform buffer on Vulkan (DXC puts it at set kBoundPushTableSpace, binding w). On NVIDIA its values are free
 // operands, where a heap-indexed constant buffer's cost a register each. Other SPIR-V builds read every constant buffer from the
-// heap. ORG_BOUND_PUSH_TABLES=0 in the environment turns them off, for A/B runs.
+// heap.
 inline constexpr uint32_t kBoundPushTableSpace = 11;
 
 // Whether this environment's builds take bound push tables.

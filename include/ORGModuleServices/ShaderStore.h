@@ -152,10 +152,21 @@ struct ShaderStoreResult {
     std::string diagnostics;
 };
 
+// Why a variant's artifact could not be read (ShaderStoreMiss::ArtifactInvalid).
+enum class ShaderStoreArtifactFault : uint8_t {
+    NoEntry,      // The table has no artifact for the compile key.
+    Format,       // The artifact has another format.
+    PackMissing,  // The artifact's pack is not open.
+    RecordCheck,  // The record failed its read or its check.
+    Decode,       // The record did not decode.
+    Count,
+};
+
 struct ShaderStoreStats {
     uint64_t requests{}, hits{}, absorbed{}, compiled{}, failed{}, failuresFromCache{}, notSaved{}, preprocessed{};
     uint64_t sourceFilesRead{};
     std::array<uint64_t, static_cast<size_t>(ShaderStoreMiss::Count)> misses{};
+    std::array<uint64_t, static_cast<size_t>(ShaderStoreArtifactFault::Count)> artifactFaults{};
     std::string firstChangedFile;
 };
 
@@ -167,6 +178,9 @@ struct ShaderStoreIndexInfo {
     // The pack files at startup: how many, their bytes on disk, and the artifacts found past the saved index,
     // which a killed process appended.
     uint64_t packsAtStart{}, packBytesAtStart{}, recoveredAtStart{};
+    // Index entries dropped at startup because their pack is gone or ends before them, and the variant records
+    // that pointed at an artifact the store no longer has and were removed with them.
+    uint64_t droppedAtStart{}, orphanVariantsAtStart{};
     // Compaction at startup: the packs rewritten, the live bytes copied out of them, and the bytes freed.
     uint64_t packsCompacted{}, compactedBytes{}, reclaimedBytes{};
     // Startup time: reading the index, opening the packs and reading their unsaved tails, and eviction with compaction.
@@ -183,8 +197,12 @@ struct ShaderStoreOptions {
     // evicting a live shader would rebuild it on every start.
     uint64_t maxBytes{ 4ull << 30 };
     uint32_t keepGenerations{ 3 };
-    // How often a changed index is saved. Zero saves only on Flush and in the destructor, for tests.
+    // How often a changed index is saved, through scheduleAfter. Zero saves only on Flush and in the destructor, for tests.
     std::chrono::milliseconds saveInterval{ 5000 };
+    // The host's scheduler for the periodic save: runs the task once after the delay, on a thread that may block on a file
+    // write, and returns false when it never will. Empty: the index is saved only on Flush and in the destructor. The store
+    // starts no threads of its own.
+    std::function<bool(std::chrono::milliseconds, std::function<void()>)> scheduleAfter;
     // False reads and writes nothing on disk except source files. Requests always build.
     bool persistent{ true };
     // Reads the cache but never writes, evicts or claims it, for tools that inspect a live game's cache.
@@ -222,6 +240,8 @@ public:
     // False when another process owns this cache folder, or the store is read-only. Requests still work and
     // read what the owner saved, but nothing is written: new compiles count as "not saved".
     bool OwnsIndex() const noexcept;
+    // Whether artifacts are kept on disk (ShaderStoreOptions::persistent), so a result built once can be read back later.
+    bool Persistent() const noexcept;
 
     // How many artifacts the store holds, and the bytes its pack files take on disk.
     struct ArtifactUsage { uint64_t count{}, bytes{}; };
@@ -240,7 +260,7 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;  // shared with a periodic save while it runs
 };
 
 }  // namespace org::services

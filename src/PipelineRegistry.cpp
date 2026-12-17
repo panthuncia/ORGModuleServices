@@ -201,6 +201,7 @@ void PipelineRegistry::StartBatch() {
     batch->results = std::make_unique<Batch::Result[]>(batch->entries.size());
     batch->remaining.store(static_cast<uint32_t>(batch->entries.size()), std::memory_order_release);
     running_ = batch;
+    batchRunning_.store(true, std::memory_order_release);
     if (moved) Notify();
     if (batch->entries.empty()) return;
     // One task starts every rebuild in turn; a rebuild only starts its work (compiles), which completes on other threads.
@@ -222,6 +223,17 @@ void PipelineRegistry::StartBatch() {
     };
     if (!detail::LaunchServiceTask(submit, std::move(task)))
         for (size_t i = 0; i < batch->entries.size(); ++i) batch->Complete(i, LiveBuild{ {}, 0, "the registry's submitter refused the reload" });
+}
+
+std::optional<PipelineRegistry::RunningReload> PipelineRegistry::Running(size_t maxWaiting) const {
+    if (!running_) return std::nullopt;
+    RunningReload out;
+    out.entries = static_cast<uint32_t>(running_->entries.size());
+    out.remaining = running_->remaining.load(std::memory_order_acquire);
+    out.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - running_->started).count();
+    for (size_t i = 0; i < running_->entries.size() && out.waiting.size() < maxWaiting; ++i)
+        if (!running_->results[i].done.load(std::memory_order_acquire)) out.waiting.push_back(running_->entries[i]->desc.id);
+    return out;
 }
 
 void BuildPipeline(const ServiceSubmit& submit, std::function<PipelinePayload()> build, LiveRebuildDone done) {
@@ -248,6 +260,7 @@ void BuildPipeline(const ServiceSubmit& submit, std::function<PipelinePayload()>
 
 uint32_t PipelineRegistry::FinishBatch() {
     auto batch = std::exchange(running_, {});
+    batchRunning_.store(false, std::memory_order_release);
     ReloadOutcome outcome;
     outcome.entries = static_cast<uint32_t>(batch->entries.size());
     outcome.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - batch->started).count();

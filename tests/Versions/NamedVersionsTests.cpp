@@ -47,13 +47,14 @@ using Parts = std::initializer_list<std::shared_ptr<const org::IResourceVersions
 
 std::shared_ptr<org::PixelBuffer> MakePixels(uint32_t width) {
     org::TextureDescription description{};
+    description.contentLifetime = rhi::ContentLifetime::Transient;
     description.imageDimensions = {{width, 1, 0, 0}};
     description.format = rhi::Format::R32_UInt;
     description.channels = 1;
     return org::PixelBuffer::CreateShared(description);
 }
 
-std::shared_ptr<org::Buffer> MakeBuffer() { return org::Buffer::CreateShared(rhi::HeapType::Upload, 256); }
+std::shared_ptr<org::Buffer> MakeBuffer() { return org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Upload, 256); }
 
 // Host data as a recording request carries it: the revision's versions behind TryGet(typeid(IResourceVersions)).
 struct HostData final : org::IHostExecutionData {

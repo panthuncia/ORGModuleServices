@@ -28,9 +28,20 @@ public:
      */
     using Seal = std::function<std::shared_ptr<const void>(std::vector<std::shared_ptr<const void>> owners)>;
 
+    /** @brief A snapshot's owners, by why it holds them. */
+    struct Lists {
+        std::vector<std::shared_ptr<const void>> active;   // The bytes name them now.
+        // No byte names them any more. Held once more only for work that still reads the bytes as they were, so an execution made
+        // from now on must not depend on them.
+        std::vector<std::shared_ptr<const void>> retiring;
+    };
+    /** @brief As Seal, for a host that treats the two lists differently. */
+    using SealLists = std::function<std::shared_ptr<const void>(Lists lists)>;
+
     /**
-     * @brief Records the owners for a range, replacing every range it overlaps. Replaced owners live until the next
-     * snapshot is released.
+     * @brief Records the owners for a range. What other ranges keep outside it keeps their owners: which byte each owner is
+     * for is not known, so all of a range's owners stay while any of its bytes do. Owners whose last byte is replaced live
+     * until the next snapshot is released.
      */
     void Set(const void* target, std::uint64_t offset, std::uint64_t bytes, std::span<const std::shared_ptr<const void>> owners);
 
@@ -39,6 +50,8 @@ public:
      * otherwise the last snapshot is returned and seal is not called. Null before the first change or when seal returns null.
      */
     std::shared_ptr<const void> Snapshot(const Seal& seal);
+    /** @brief The same snapshot, its owners handed to seal as two lists. */
+    std::shared_ptr<const void> Snapshot(const SealLists& seal);
 
     struct Counts {
         std::size_t ranges = 0, owners = 0;
@@ -48,12 +61,20 @@ public:
     Counts TakeCounts();
 
 private:
+    // The owners one Set recorded, shared by what is left of its range.
+    struct Group {
+        std::vector<std::shared_ptr<const void>> owners;
+        std::uint64_t visited = 0; // the last walk that took them
+    };
     struct Range {
         std::uint64_t bytes = 0;
-        std::vector<std::shared_ptr<const void>> owners;
+        std::shared_ptr<Group> group;
     };
+    Lists TakeLists();
+
     std::map<std::pair<const void*, std::uint64_t>, Range> m_ranges;
-    std::vector<std::shared_ptr<const void>> m_replaced; // owners of ranges replaced since the last snapshot
+    std::vector<std::shared_ptr<const void>> m_replaced; // owners whose last range went since the last snapshot
+    std::uint64_t m_walks = 0;
     std::shared_ptr<const void> m_sealed;
     bool m_changed = false;
     std::uint64_t m_snapshotsMade = 0;

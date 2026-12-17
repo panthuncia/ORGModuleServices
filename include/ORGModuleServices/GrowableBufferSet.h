@@ -16,11 +16,11 @@
 #include <utility>
 #include <vector>
 
+#include "Render/LatchBlock.h"
 #include "Resources/Buffers/VersionedBuffer.h"
 
 namespace org {
 class Buffer;
-class LatchBlock;
 }
 
 namespace org::services {
@@ -80,6 +80,9 @@ struct LatchRegistration {
     std::string name;
     std::uint32_t slots = 0;  // frame slots
     GrowthPolicy policy = GrowthPolicy::Headroom(0);
+    // What a published copy's run reads in the block where nothing was written for it (LatchBlock::Unwritten). Not used by a
+    // dedicated block (one slot), which the host never clears.
+    LatchBlock::Unwritten unwritten = LatchBlock::Unwritten::Zero;
 };
 
 struct GrowableHandle {
@@ -260,9 +263,11 @@ public:
     LatchHandle Register(LatchRegistration registration);
     /**
      * @brief Any thread. Registers a latch block by what it holds: Shared makes a dedicated block (one region), PerRun a block of
-     * the runtime's frame arena.
+     * the runtime's frame arena, whose published copies' runs read zeros or their last values where nothing was written
+     * (`unwritten`).
      */
-    LatchHandle Register(std::string name, LatchRegions regions, GrowthPolicy policy = GrowthPolicy::Headroom(0));
+    LatchHandle Register(std::string name, LatchRegions regions, GrowthPolicy policy = GrowthPolicy::Headroom(0),
+                         LatchBlock::Unwritten unwritten = LatchBlock::Unwritten::Zero);
     /**
      * @brief Any thread. Wraps `first` as the first version of a new buffer of the set and registers it, named as `first`.
      * Null for a null `first`. Throws as Register does.
@@ -287,15 +292,16 @@ public:
 
     /**
      * @brief Producer: whether a seal now would name other versions without any requirement moving: a batch settled (a shrink's
-     * smaller versions wait to be named), or a buffer's shrink is due (GrowableRegistration::shrink; a seal observes it). A producer
-     * that skips its seals while its requirements stand (a kept revision) seals again for this, or a quiet scene keeps its sizes.
+     * smaller versions wait to be named), a buffer's shrink is due (GrowableRegistration::shrink; a seal observes it), or a superseded
+     * version waits to be released (Begin). A producer that skips its seals while its requirements stand (a kept revision) seals
+     * again for this, or a quiet scene keeps its sizes and its old versions.
      */
     [[nodiscard]] bool ShrinkPending(ShrinkWindow::Clock::time_point now = ShrinkWindow::Clock::now()) const;
 
     /**
-     * @brief Any thread: the host moved buffers (a defragmentation while the GPU was idle), so device addresses the set names may
-     * be old. The producer's next seal reads every named version's address again and names a new set, whose AddressEpoch is at
-     * least the returned value. Lock-free.
+     * @brief Any thread: the host moved buffers to other memory, so device addresses the set names may be old. The producer's
+     * next seal reads every named version's address again and names a new set, whose AddressEpoch is at least the returned
+     * value. Lock-free.
      */
     std::uint64_t NoteBuffersMoved() noexcept { return m_movedEpoch.fetch_add(1, std::memory_order_acq_rel) + 1; }
     /** @brief Any thread: how many NoteBuffersMoved calls there were. A sealed set whose AddressEpoch is below it may name old addresses. */
@@ -330,6 +336,8 @@ private:
 
     void TakeRegistered();
     void Settle();
+    // Releases the superseded versions whose last reader retired.
+    void TrimPool();
     // Reads the named versions' addresses again after NoteBuffersMoved.
     void RefreshAddresses();
     NamedEntry EntryOf(const Slot& slot, std::shared_ptr<const BufferVersion> version, std::optional<std::uint64_t> stamp, BackingLease lease) const;
