@@ -4,6 +4,7 @@
 // The fills go through the runtime's real upload service, so these tests also cover the uploader's texture zero fill
 // (IUploadService::QueueTrackedStreamingTextureZeroFill).
 
+#include <ORGModuleServices/FrameTransients.h>
 #include <ORGModuleServices/VersionedTextureGrowth.h>
 
 #include "OpenRenderGraph/Runtime.h"
@@ -455,6 +456,52 @@ int TestFragmentSettling(Context&) {
     return 0;
 }
 
+// A placement's versions (FrameTransients): pending until adopted, seen before that only by a capture context that carries them.
+int TestFrameTransients(Context&) {
+    org::services::FrameTransients transients;
+    int made = 0;
+    const auto make = [&made] {
+        ++made;
+        org::TextureDescription description{};
+        description.contentLifetime = rhi::ContentLifetime::Transient;
+        description.format = rhi::Format::R8G8B8A8_UNorm;
+        description.channels = 4;
+        description.hasSRV = true;
+        description.imageDimensions.push_back({16, 16, 0, 0});
+        auto pixels = org::PixelBuffer::CreateSharedUnmaterialized(description);
+        pixels->SetName("transient");
+        return pixels;
+    };
+    const auto moved = transients.Make(make), kept = transients.Make(make);
+    CHECK(made == 2 && moved && kept && moved->SlotID() != kept->SlotID());
+    const auto before = moved->SelectVersion(nullptr), keptBefore = kept->SelectVersion(nullptr);
+    CHECK(before && before->resource && keptBefore);
+
+    // The layout names one of them, and a slot this set did not make. It places neither, so the version has memory of its own.
+    const org::FramePlacementVersion layout;
+    const std::vector<org::FramePlacementVersion::ChangedVersion> changed{{moved->SlotID(), false, "transient"}, {~0ull, true, "other"}};
+    const auto versions = std::make_shared<org::services::PlacementVersions>();
+    transients.MakeVersions(layout, changed, *versions);
+    CHECK(made == 3 && versions->Size() == 1 && versions->Has(moved->SlotID()) && !versions->Has(kept->SlotID()) && !versions->Has(~0ull));
+
+    org::ResolverCaptureContext context(std::make_shared<const int>(0), nullptr);
+    context.SetVersions(versions);
+    const auto pending = moved->SelectVersion(&context);
+    CHECK(pending && pending->resource != before->resource && moved->SelectVersion(nullptr)->resource == before->resource);
+    CHECK(kept->SelectVersion(&context)->resource == keptBefore->resource);
+    versions->AdoptAll();
+    CHECK(moved->SelectVersion(nullptr)->resource == pending->resource && kept->SelectVersion(nullptr)->resource == keptBefore->resource);
+
+    bool threw = false;
+    try {
+        (void)transients.Make([] { return std::shared_ptr<org::Resource>(); });
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    CHECK(threw);
+    return 0;
+}
+
 } // namespace
 
 // WARP (D3D12) by default. --vulkan runs on the default Vulkan device with validation.
@@ -480,7 +527,7 @@ int main(int argc, char** argv) {
     CHECK(runtime && runtime->Uploads());
     Context context{&device, runtime->Uploads()};
     for (const auto test : {&TestMakeFillResolve, &TestValueFill, &TestExtentForm, &TestUndefinedQueuesNothing, &TestShapeClassChangeThrows,
-             &TestRefusals, &TestWorkForm, &TestFragmentSettling})
+             &TestRefusals, &TestWorkForm, &TestFragmentSettling, &TestFrameTransients})
         if (const int line = test(context)) return line;
     std::puts("PASS: TextureVersionsTests");
     return 0;

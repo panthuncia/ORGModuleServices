@@ -5,8 +5,12 @@ endif()
 # AsyncRuntime brings AsyncPrimitives and installs it, so this target's export can name it.
 include(${CMAKE_CURRENT_LIST_DIR}/AsyncRuntime.cmake)
 find_package(Threads REQUIRED)
-if(NOT TARGET TBB::tbb)
-    find_package(TBB CONFIG REQUIRED)
+# oneTBB's target. A host whose TBB::tbb is something else (USD's legacy TBB, which has no oneapi headers) names its own.
+if(NOT ORG_MODULE_SERVICES_ONETBB_TARGET)
+    if(NOT TARGET TBB::tbb)
+        find_package(TBB CONFIG REQUIRED)
+    endif()
+    set(ORG_MODULE_SERVICES_ONETBB_TARGET TBB::tbb)
 endif()
 
 # The oneTBB GraphScheduler (Async/TbbScheduler.h) and its lanes (Async/Lanes.h). CPU only: no renderer, RHI or shader
@@ -23,7 +27,8 @@ target_compile_features(ORGAsyncScheduler PUBLIC cxx_std_20)
 # The fast leave policy (task_arena::leave_policy) is a oneTBB preview: the library must be built with the same macro
 # (CS's overlay port cmake/ports/tbb does).
 target_compile_definitions(ORGAsyncScheduler PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN __TBB_PREVIEW_PARALLEL_PHASE=1)
-target_link_libraries(ORGAsyncScheduler PUBLIC ORGModuleServices::AsyncPrimitives Threads::Threads PRIVATE TBB::tbb)
+target_link_libraries(ORGAsyncScheduler PUBLIC ORGModuleServices::AsyncPrimitives Threads::Threads PRIVATE $<BUILD_INTERFACE:${ORG_MODULE_SERVICES_ONETBB_TARGET}>
+    $<INSTALL_INTERFACE:TBB::tbb>)
 # A Tracy zone on each enqueue from outside the arenas, when the host has Tracy (cpu-scheduling.md, Q-4).
 if(TARGET BasicTelemetry::Tracy)
     target_link_libraries(ORGAsyncScheduler PRIVATE $<BUILD_INTERFACE:BasicTelemetry::Tracy>)

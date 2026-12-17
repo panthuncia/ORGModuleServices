@@ -58,6 +58,7 @@ add_library(ORGModuleServices STATIC
     src/VersionedBufferBuild.cpp
     src/VersionedBufferGrowth.cpp
     src/VersionedTextureGrowth.cpp
+    src/FrameTransients.cpp
     src/ViolationPolicy.cpp)
 add_library(ORGModuleServices::ORGModuleServices ALIAS ORGModuleServices)
 # The module's shaders (the passes', ImGui/ImGuiBackend.h's, RasterProgram's default vertex stage). A host compiles them with its own
