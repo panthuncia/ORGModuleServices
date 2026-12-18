@@ -9,6 +9,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <ORGModuleServices/Programs/ShaderIncludePrefixes.h>
@@ -20,6 +21,36 @@ namespace org::services {
 enum class ShaderBinaryFormat : uint8_t { Dxil, Spirv };
 
 struct ShaderDefine { std::wstring name; std::wstring value; };
+
+// What a source transform's rewrite returns.
+struct ShaderTransformOutput {
+    bool succeeded{};
+    std::string text;         // the source to compile
+    std::string diagnostics;  // why it failed
+};
+
+// A host's rewrite of a request's source between DXC's preprocess and its compile. The compiler preprocesses prologue and
+// then the request's source with the request's arguments, hands the text to rewrite, and compiles what it returns with the
+// same arguments. The rewritten text is kept in the store (format kTransformedSourceFormat), so a warm start skips the
+// preprocess and the rewrite. Its key is the identity, the compiler and the request's arguments; the compile's own key does
+// not change, so a host that moves an equivalent rewrite here keeps its compiled artifacts.
+struct ShaderSourceTransform {
+    // Everything the rewrite's output depends on besides the preprocessed text: its code (ModuleBuildIdentity of the module
+    // that holds it, or a version) and its options. Equal identities must rewrite equal text equally.
+    std::string identity;
+    // Text placed before the request's source, such as an include whose declarations the rewrite reads.
+    std::string prologue;
+    // Called on the compile's thread, at most once per kept text. The preprocessed text in, the text to compile out.
+    std::function<ShaderTransformOutput(std::string_view preprocessed)> rewrite;
+};
+
+// The store's format tag of a transform's kept text. DXIL and SPIR-V are ShaderBinaryFormat's values; a host's own
+// artifacts in a shared store take other values.
+inline constexpr uint8_t kTransformedSourceFormat = 3;
+
+// The build identity of the loaded module that holds a_address (a DLL or the executable): its link time, image size and
+// checksum on Windows, its file's hash elsewhere. Copying the module elsewhere keeps it. Empty when there is no such module.
+std::string ModuleBuildIdentity(const void* a_address);
 
 struct ShaderCompileRequest {
     std::string sourceName;
@@ -41,6 +72,8 @@ struct ShaderCompileRequest {
     bool warningsAsErrors{ true };
     // Whether the compiler keeps the result in memory for later requests. A host with its own cache of thousands of variants says no.
     bool keepInMemory{ true };
+    // Rewrites the preprocessed source before it compiles. Null compiles the source as it is.
+    std::shared_ptr<const ShaderSourceTransform> transform;
 };
 
 struct ShaderArtifact {

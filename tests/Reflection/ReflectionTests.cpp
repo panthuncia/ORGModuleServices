@@ -1,5 +1,6 @@
 // ShaderReflection: a hand-written SPIR-V module, then DXC's output in both formats when DXC can compile here.
 #include <ORGModuleServices/ShaderReflection.h>
+#include <ORGModuleServices/PipelineCensus.h>
 #if defined(ORG_MODULE_SERVICES_HAS_DXC)
 #include <ORGModuleServices/ShaderCompiler.h>
 #endif
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <filesystem>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -144,6 +146,13 @@ float4 main(float4 position : SV_Position, out float depth : SV_Depth) : SV_Targ
 }
 )";
 
+constexpr char kArrayShader[] = R"(
+cbuffer Arrays : register(b0) { float4 head; float4 list[3]; uint tail; };
+float4 main(float4 position : SV_Position, nointerpolation uint slot : BLENDINDICES2, float3 normal : NORMAL) : SV_Target {
+    return head + list[slot] + tail + normal.xyzz;
+}
+)";
+
 std::filesystem::path CompilerDirectory() {
     if (const char* directory = std::getenv("ORG_SERVICES_TEST_DXC_DIR")) return directory;
     return {};
@@ -173,8 +182,10 @@ org::services::ShaderCompiler& Compiler() {
     return compiler;
 }
 
-std::optional<std::vector<std::byte>> Compile(const char* source, org::services::ShaderBinaryFormat format) {
-    auto artifact = Compiler().CompileHere(Request(source, format));
+std::optional<std::vector<std::byte>> Compile(const char* source, org::services::ShaderBinaryFormat format, std::vector<std::wstring> extra = {}) {
+    auto request = Request(source, format);
+    request.arguments.insert(request.arguments.end(), extra.begin(), extra.end());
+    auto artifact = Compiler().CompileHere(std::move(request));
     if (!artifact) {
         std::printf("  skipped: DXC could not compile here: %s\n", artifact.diagnostics.c_str());
         return std::nullopt;
@@ -206,6 +217,128 @@ void CompiledSpirv() {
     CHECK(FindInput(reflection, "SV_Position", 0) == nullptr);
 }
 
+const ShaderReflection::ConstantBuffer* FindBuffer(const ShaderReflection& reflection, std::string_view name) {
+    for (const auto& buffer : reflection.constantBuffers)
+        if (buffer.name == name) return &buffer;
+    return nullptr;
+}
+
+bool HasConstant(const ShaderReflection::ConstantBuffer& buffer, std::string_view name, uint32_t offset, uint32_t size, uint32_t elements) {
+    return std::ranges::any_of(buffer.members, [&](const ShaderReflection::ConstantMember& m) {
+        return m.name == name && m.offset == offset && m.size == size && m.elements == elements;
+    });
+}
+
+// What both formats must agree on for kArrayShader's constant buffer. DXIL's size is padded to 16 bytes, SPIR-V's ends with
+// the last member.
+void CheckArrays(const ShaderReflection& reflection, uint32_t size) {
+    const auto* buffer = FindBuffer(reflection, "Arrays");
+    CHECK(buffer != nullptr);
+    if (!buffer) return;
+    CHECK(buffer->size == size);
+    CHECK(HasConstant(*buffer, "head", 0, 16, 0));
+    CHECK(HasConstant(*buffer, "list", 16, 48, 3));
+    CHECK(HasConstant(*buffer, "tail", 64, 4, 0));
+}
+
+void ConstantBuffersAndStageVariables() {
+    const auto pixel = Compile(kPixelShader, org::services::ShaderBinaryFormat::Spirv);
+    if (!pixel) return;
+    ShaderReflection reflection;
+    CHECK(reflection.Parse(*pixel));
+    const auto* block = FindBuffer(reflection, "Block");
+    CHECK(block && block->size == 32 && HasConstant(*block, "first", 0, 16, 0) && HasConstant(*block, "second", 16, 16, 0));
+
+    // -fspv-reflect names the stage variables by semantic; the unoptimized build keeps every one.
+    const auto arrays = Compile(kArrayShader, org::services::ShaderBinaryFormat::Spirv, { L"-fcgl", L"-fspv-reflect" });
+    if (!arrays) return;
+    CHECK(reflection.Parse(*arrays));
+    CheckArrays(reflection, 68);
+    CHECK(reflection.stageInputs.size() == 3);
+    if (reflection.stageInputs.size() == 3) {
+        const auto& position = reflection.stageInputs[0];
+        CHECK(position.builtIn && position.location == ShaderReflection::kNoLocation && position.components == 4);
+        const auto& slot = reflection.stageInputs[1];
+        CHECK(slot.semantic == "BLENDINDICES" && slot.semanticIndex == 2 && !slot.builtIn && slot.components == 1 && slot.registers == 1);
+        CHECK(slot.type == ShaderReflection::ComponentType::Uint && slot.interpolation == 14);  // Flat
+        const auto& normal = reflection.stageInputs[2];
+        CHECK(normal.semantic == "NORMAL" && normal.components == 3 && normal.type == ShaderReflection::ComponentType::Float && normal.interpolation == 0);
+    }
+    CHECK(reflection.stageOutputs.size() == 1 && reflection.stageOutputs[0].semantic == "SV_Target" && reflection.stageOutputs[0].components == 4);
+
+    const auto depth = Compile(kDepthShader, org::services::ShaderBinaryFormat::Spirv);
+    if (!depth) return;
+    const auto facts = org::services::SpirvFragment(*depth);
+    CHECK(facts.known && facts.discards && facts.exportsDepth && !facts.earlyTests && !facts.writesMemory);
+    CHECK(!org::services::SpirvFragment(std::span(*depth).first(12)).known);
+}
+
+// A transform's rewrite sees the preprocessed text, prologue first, and its output is what compiles.
+void SourceTransform() {
+    constexpr char kSource[] = "float4 main() : SV_Target { return REWRITE_ME; }\n";
+    auto request = Request(kSource, org::services::ShaderBinaryFormat::Spirv);
+    auto transform = std::make_shared<org::services::ShaderSourceTransform>();
+    transform->identity = "reflection-test-transform-1";
+    transform->prologue = "static const float kPrologue = 1;\n";
+    int calls = 0;
+    bool sawPrologue = false;
+    transform->rewrite = [&](std::string_view text) {
+        ++calls;
+        sawPrologue = text.find("kPrologue") != std::string_view::npos;
+        org::services::ShaderTransformOutput output;
+        output.text = std::string(text);
+        const auto at = output.text.find("REWRITE_ME");
+        if (at == std::string::npos) { output.diagnostics = "no marker"; return output; }
+        output.text.replace(at, 10, "float4(kPrologue, 0, 0, 1)");
+        output.succeeded = true;
+        return output;
+    };
+    request.transform = transform;
+    // Without the transform, REWRITE_ME is undefined.
+    auto plain = request;
+    plain.transform = nullptr;
+    CHECK(!Compiler().CompileHere(plain));
+    const auto artifact = Compiler().CompileHere(request);
+    if (!artifact && calls == 0) {
+        std::printf("  skipped: DXC could not preprocess here: %s\n", artifact.diagnostics.c_str());
+        return;
+    }
+    CHECK(artifact);
+    CHECK(calls == 1 && sawPrologue);
+
+    auto failing = request;
+    auto refusing = std::make_shared<org::services::ShaderSourceTransform>(*transform);
+    refusing->identity = "reflection-test-transform-refuses";
+    refusing->rewrite = [](std::string_view) {
+        org::services::ShaderTransformOutput output;
+        output.diagnostics = "refused";
+        return output;
+    };
+    failing.transform = refusing;
+    const auto failed = Compiler().CompileHere(failing);
+    CHECK(!failed && failed.diagnostics.find("refused") != std::string::npos);
+    CHECK(!org::services::ModuleBuildIdentity(reinterpret_cast<const void*>(&SourceTransform)).empty());
+}
+
+void Census() {
+    const auto pixel = Compile(kPixelShader, org::services::ShaderBinaryFormat::Spirv);
+    if (!pixel) return;
+    int logged = 0;
+    org::services::PipelineCensus census([&](std::string_view, uint64_t, std::string_view) { ++logged; });
+    census.NoteStage(*pixel, { "reflection-test.hlsl", "ps_6_0", "-D A=1" });
+    org::services::PipelineCensus::PipelineNote note;
+    note.name = "test pipeline";
+    note.handle = 7;
+    note.pixel = *pixel;
+    note.depthEnable = true;
+    census.NotePipeline(note);
+    // Early tests are safe and the stage lacks them: an advisory, not a defect.
+    CHECK(census.Advisories() == 1 && census.Findings() == 0 && logged == 0);
+    CHECK(census.NameOf(7) == "test pipeline" && census.NameOf(8).empty());
+    CHECK(census.PipelinesCsv().find("\"test pipeline\"") != std::string::npos);
+    CHECK(census.StagesCsv().find(",spirv,\"reflection-test.hlsl\"") != std::string::npos);
+}
+
 void CompiledDxil() {
     const auto dxil = Compile(kPixelShader, org::services::ShaderBinaryFormat::Dxil);
     if (!dxil) return;
@@ -230,6 +363,12 @@ void CompiledDxil() {
     if (!depth) return;
     const auto facts = org::services::DxilFragment(*depth);
     CHECK(facts.defersDepth && facts.exportsDepth && !facts.exportsSampleMask);
+
+    const auto arrays = Compile(kArrayShader, org::services::ShaderBinaryFormat::Dxil);
+    if (!arrays) return;
+    CHECK(reflection.Parse(*arrays, layout));
+    CheckArrays(reflection, 80);
+    CHECK(reflection.stageInputs.empty() && reflection.stageOutputs.empty());
 }
 #endif
 
@@ -244,6 +383,9 @@ int main() {
 #if defined(ORG_MODULE_SERVICES_HAS_DXC)
         { "CompiledSpirv", CompiledSpirv },
         { "CompiledDxil", CompiledDxil },
+        { "ConstantBuffersAndStageVariables", ConstantBuffersAndStageVariables },
+        { "SourceTransform", SourceTransform },
+        { "Census", Census },
 #endif
     };
 #if !defined(ORG_MODULE_SERVICES_HAS_DXC)

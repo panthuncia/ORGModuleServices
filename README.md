@@ -6,10 +6,11 @@ Provided services:
 
 - Exact-fence-retired D3D12 upload allocations and shader-visible descriptor heaps.
 - A versioned-buffer pool: GPU backings leased per version, filled by copying what they lack of the predecessor plus the delta, and reused once their frames retired on a host retirement clock.
-- Content-addressed DXC compilation with memory/disk artifacts and deduplicated in-flight requests.
+- Content-addressed DXC compilation with memory/disk artifacts and deduplicated in-flight requests. A request may carry a source transform (`ShaderSourceTransform`): the host rewrites the preprocessed text before it compiles, and the store keeps the rewritten text.
 - DXIL targets by default and optional SPIR-V targets through `ORG_MODULE_SERVICES_ENABLE_VULKAN`.
 - One-shot asynchronous pipeline builds (`BuildPipeline`) and live pipeline slots for hot reload, with pinned versions and retirement (`PipelineRegistry`). Graph builds that pin a generation, carried in a recording tag (`PipelinePins`, `VersionFor`).
-- Stage reflection (`ShaderReflection.h`): inputs, used bindings, constant buffer members and outputs of DXC's SPIR-V (read word by word) and DXIL (through the loaded dxcompiler.dll, on Windows), with DXIL registers shifted onto the host's SPIR-V binding numbers. Tests: `tests/Reflection`.
+- Stage reflection (`ShaderReflection.h`): inputs, used bindings, constant buffer members and outputs of DXC's SPIR-V (read word by word) and DXIL (through the loaded dxcompiler.dll, on Windows), with DXIL registers shifted onto the host's SPIR-V binding numbers; constant buffers with member sizes and array lengths, and SPIR-V stage variables with their shape, interpolation and built-in flag. Fragment facts for early depth tests from either format (`DxilFragment`, `SpirvFragment`). Tests: `tests/Reflection`.
+- A pipeline census (`PipelineCensus.h`): the pipelines and stages a host made, as CSV for a capture, with a check of each SPIR-V fragment stage against its pipeline's depth state.
 - Runtime-compiled programs (`Programs/`): `ComputeProgram` (a `ComputeKernel`) and `RasterProgram`, built from HLSL by
   the shader compiler into live pipeline slots, and `ProgramService`, which builds them several at once on a scheduler
   and gates on them without waiting. The host gives the shader root, the backend, its defines and the pipeline version

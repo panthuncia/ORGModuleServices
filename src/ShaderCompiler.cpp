@@ -264,6 +264,7 @@ public:
         BT_ZONE_SCOPE("ORG.ShaderCompiler.BuildKey");
         ShaderKeyBuilder key;
         key.Add(VariantKey(BuildArguments(request), request.format)).Add(HashShaderBytes(request.source)).Add(store_->Generation());
+        if (request.transform) key.Add(std::string_view("source-transform")).Add(std::string_view(request.transform->identity)).Add(std::string_view(request.transform->prologue));
         return key.Finish().low;
     }
 
@@ -359,6 +360,75 @@ public:
         ShaderBinaryFormat format_;
     };
 
+    // What the store runs for a transform's kept text it cannot use: DXC's preprocess, then the host's rewrite.
+    class TransformBuild final : public ShaderVariantBuild {
+    public:
+        TransformBuild(Impl& impl, const CompileArguments& arguments, const ShaderSourceTransform& transform) : impl_(impl), arguments_(arguments), transform_(transform) {}
+
+        ShaderPreprocessOutput Preprocess(const std::string* root, ShaderIncludeTracker& includes) override {
+            auto invocation = impl_.Invoke(arguments_, root, includes, true);
+            ShaderPreprocessOutput output;
+            output.succeeded = invocation.succeeded;
+            output.transientFailure = !invocation.succeeded && (!invocation.started || invocation.diagnostics.empty());
+            output.text = std::move(invocation.text);
+            output.diagnostics = std::move(invocation.diagnostics);
+            return output;
+        }
+
+        ShaderCompileOutput Compile(const std::string*, const ShaderPreprocessOutput& preprocessed, ShaderIncludeTracker&) override {
+            ShaderCompileOutput output;
+            if (!transform_.rewrite) { output.diagnostics = "the source transform has no rewrite"; return output; }
+            auto rewritten = transform_.rewrite(preprocessed.text);
+            output.diagnostics = std::move(rewritten.diagnostics);
+            if (!rewritten.succeeded) return output;
+            const auto* first = reinterpret_cast<const std::byte*>(rewritten.text.data());
+            output.binary.assign(first, first + rewritten.text.size());
+            output.succeeded = true;
+            return output;
+        }
+
+    private:
+        Impl& impl_;
+        const CompileArguments& arguments_;
+        const ShaderSourceTransform& transform_;
+    };
+
+    // The request's rewritten source, from the store or preprocessed and rewritten now. Its config is what the rewrite's
+    // output depends on besides the preprocessed text; the variant adds the defines, include folders and root name.
+    bool Transform(const ShaderCompileRequest& request, const CompileArguments& arguments, std::span<const std::byte> source, std::string& text, std::string& diagnostics) {
+        const auto& transform = *request.transform;
+        std::string root = transform.prologue;
+        root.append(reinterpret_cast<const char*>(source.data()), source.size());
+        ShaderKeyBuilder config;
+        config.Add(std::string_view("source-transform")).Add(std::string_view(compilerIdentity_)).Add(std::string_view(transform.identity)).Add(static_cast<uint64_t>(request.format));
+        AddList(config, arguments.shared);
+        AddList(config, arguments.extra);
+        const auto configKey = config.Finish();
+        ShaderKeyBuilder variantKey;
+        variantKey.Add(configKey);
+        AddList(variantKey, arguments.perVariant);
+        variantKey.Add(std::wstring_view(arguments.rootName));
+        if (!arguments.includePrefixKey.empty()) AddList(variantKey, arguments.includePrefixKey);
+        TransformBuild build(*this, arguments, transform);
+        ShaderVariantRequest variant;
+        variant.variantKey = variantKey.Finish();
+        variant.compileConfigKey = configKey;
+        // Debug builds take their line numbers from the text, which the store's shared artifacts do not keep.
+        variant.debug = request.debugInfo;
+        variant.format = kTransformedSourceFormat;
+        variant.rootPath = request.sourceName;
+        variant.rootBytes = std::as_bytes(std::span(root.data(), root.size()));
+        variant.hasRootBytes = true;
+        variant.build = &build;
+        auto resolved = store_->Resolve(variant);
+        if (resolved.outcome == ShaderStoreOutcome::Failed) {
+            diagnostics = resolved.diagnostics.empty() ? std::string("the source transform failed: no diagnostics") : std::move(resolved.diagnostics);
+            return false;
+        }
+        text.assign(reinterpret_cast<const char*>(resolved.binary.data()), resolved.binary.size());
+        return true;
+    }
+
     ShaderArtifact CompileOwned(ShaderCompileRequest request, std::vector<std::byte> source, uint64_t key) {
         request.source = source;
         ShaderArtifact result{ key, request.format };
@@ -368,6 +438,13 @@ public:
         if (request.format == ShaderBinaryFormat::Spirv) { result.diagnostics = "SPIR-V support was not compiled into ORGModuleServices"; return result; }
 #endif
         const auto arguments = BuildArguments(request);
+        // Includes and defines are resolved in the rewritten text, so the compile reads it alone. Its #line directives name the files.
+        if (request.transform) {
+            std::string transformed;
+            if (!Transform(request, arguments, source, transformed, result.diagnostics)) return result;
+            source.assign(reinterpret_cast<const std::byte*>(transformed.data()), reinterpret_cast<const std::byte*>(transformed.data()) + transformed.size());
+            request.source = source;
+        }
         Build build(*this, arguments, request.format);
         ShaderVariantRequest variant;
         variant.variantKey = VariantKey(arguments, request.format);
@@ -458,6 +535,21 @@ ShaderPreprocessOutput ShaderCompiler::Preprocess(const ShaderCompileRequest& re
     output.text = std::move(invocation.text);
     output.diagnostics = std::move(invocation.diagnostics);
     return output;
+}
+
+std::string ModuleBuildIdentity(const void* a_address) {
+#if defined(_WIN32)
+    HMODULE module{};
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(a_address), &module))
+        return {};
+    return LibraryIdentity(module);
+#else
+    const auto path = AddressPath(a_address);
+    if (path.empty()) return {};
+    std::ifstream stream(path, std::ios::binary);
+    std::string bytes((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+    return HashShaderText(bytes).ToHex();
+#endif
 }
 
 ShaderCompiler::ShaderCompiler(std::filesystem::path cacheDirectory, std::filesystem::path compilerDirectory, std::shared_ptr<ShaderStore> store) :
