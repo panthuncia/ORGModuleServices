@@ -368,6 +368,29 @@ if(TARGET ORGShaderSlots AND ORG_MODULE_SERVICES_DXC_INCLUDE_DIR)
     target_link_libraries(ORGModulePipelines PUBLIC ORGModuleServices::ORGModuleServices PRIVATE ORGModuleServices::ShaderSlots)
 endif()
 
+# ORGModuleServices::Host (Host/): the services a graph host application builds on, reached through HostHooks: published graph
+# resources, the image registry, build requests kept to the adoption point, in-order external submission and per-Present GPU
+# timings. ORG and std only.
+add_library(ORGModuleHost STATIC
+    src/Host/BuildRequests.cpp
+    src/Host/HostHooks.cpp
+    src/Host/ImageRegistry.cpp
+    src/Host/InOrderSubmit.cpp
+    src/Host/PresentTimings.cpp
+    src/Host/PublishedGraphResources.cpp)
+add_library(ORGModuleServices::Host ALIAS ORGModuleHost)
+set_target_properties(ORGModuleHost PROPERTIES EXPORT_NAME Host)
+target_compile_features(ORGModuleHost PUBLIC cxx_std_20)
+target_compile_definitions(ORGModuleHost PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(ORGModuleHost PUBLIC ORGModuleServices::ORGModuleServices)
+if(ORG_MODULE_SERVICES_BUILD_TESTS)
+    # The image registry, build requests and Present timings without a device. Links the Host target, so it needs ORG.
+    add_executable(ORGHostTests tests/Host/HostTests.cpp)
+    target_link_libraries(ORGHostTests PRIVATE ORGModuleServices::Host)
+    target_compile_options(ORGHostTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+    add_test(NAME ORGHostTests COMMAND ORGHostTests)
+endif()
+
 install(TARGETS ORGModuleServices ORGShaderStore EXPORT ORGModuleServicesTargets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
