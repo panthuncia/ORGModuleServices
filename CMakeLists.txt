@@ -370,29 +370,27 @@ if(TARGET ORGShaderSlots AND ORG_MODULE_SERVICES_DXC_INCLUDE_DIR)
     target_link_libraries(ORGModulePipelines PUBLIC ORGModuleServices::ORGModuleServices PRIVATE ORGModuleServices::ShaderSlots)
 endif()
 
-# The module facade (include/ORGModuleServices/Facade/, header-only; docs/module-facade.md) and its sample: ORG's contributor
-# sample written on the facade. The target is always defined, so a build can name it, but it builds by default only with the
-# tests. It runs without a device: the module's manifest and services, and the pass shapes the adapter deduces.
-add_executable(ORGModuleFacadeSample EXCLUDE_FROM_ALL tests/Facade/FacadeSample.cpp)
-target_link_libraries(ORGModuleFacadeSample PRIVATE ORGModuleServices::ORGModuleServices)
-target_compile_definitions(ORGModuleFacadeSample PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_compile_options(ORGModuleFacadeSample PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
-# BasicRHI's Streamline and PIX imports, as ORG's own test executables resolve them.
-if(WIN32 AND BASICRHI_ENABLE_STREAMLINE AND DEFINED OpenRenderGraph_SOURCE_DIR)
-    target_sources(ORGModuleFacadeSample PRIVATE "${OpenRenderGraph_SOURCE_DIR}/../BasicRHI/tests/StreamlineStubs.cpp")
-    if(TARGET Streamline::headers)
-        target_link_libraries(ORGModuleFacadeSample PRIVATE Streamline::headers)
-    endif()
-endif()
-if(WIN32 AND TARGET Pix::headers AND DEFINED OpenRenderGraph_SOURCE_DIR)
-    find_library(ORG_MODULE_SERVICES_PIX_RUNTIME NAMES WinPixEventRuntime HINTS "${OpenRenderGraph_SOURCE_DIR}/../BasicRenderer")
-    if(ORG_MODULE_SERVICES_PIX_RUNTIME)
-        target_link_libraries(ORGModuleFacadeSample PRIVATE "${ORG_MODULE_SERVICES_PIX_RUNTIME}")
-    endif()
-endif()
+# ORGModuleServices::Host (Host/): the services a graph host application builds on, reached through HostHooks: published graph
+# resources, the image registry, build requests kept to the adoption point, in-order external submission and per-Present GPU
+# timings. ORG and std only.
+add_library(ORGModuleHost STATIC
+    src/Host/BuildRequests.cpp
+    src/Host/HostHooks.cpp
+    src/Host/ImageRegistry.cpp
+    src/Host/InOrderSubmit.cpp
+    src/Host/PresentTimings.cpp
+    src/Host/PublishedGraphResources.cpp)
+add_library(ORGModuleServices::Host ALIAS ORGModuleHost)
+set_target_properties(ORGModuleHost PROPERTIES EXPORT_NAME Host)
+target_compile_features(ORGModuleHost PUBLIC cxx_std_20)
+target_compile_definitions(ORGModuleHost PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(ORGModuleHost PUBLIC ORGModuleServices::ORGModuleServices)
 if(ORG_MODULE_SERVICES_BUILD_TESTS)
-    set_target_properties(ORGModuleFacadeSample PROPERTIES EXCLUDE_FROM_ALL FALSE)
-    add_test(NAME ORGModuleFacadeSample COMMAND ORGModuleFacadeSample)
+    # The image registry, build requests and Present timings without a device. Links the Host target, so it needs ORG.
+    add_executable(ORGHostTests tests/Host/HostTests.cpp)
+    target_link_libraries(ORGHostTests PRIVATE ORGModuleServices::Host)
+    target_compile_options(ORGHostTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+    add_test(NAME ORGHostTests COMMAND ORGHostTests)
 endif()
 
 install(TARGETS ORGModuleServices ORGShaderStore EXPORT ORGModuleServicesTargets
