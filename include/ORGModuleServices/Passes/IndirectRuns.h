@@ -34,8 +34,6 @@ struct IndirectRun {
     std::uint32_t count = 0;
 };
 
-inline bool SamePipeline(rhi::PipelineHandle a, rhi::PipelineHandle b) { return a.index == b.index && a.generation == b.generation; }
-
 /**
  * @brief A batch's first pass: an upper bound on its draws and runs per part, from each lane's part, bucket and most draws.
  * A bucket change within a part may start a run.
@@ -120,7 +118,7 @@ public:
         const std::uint32_t at = m_cursor[part]++;
         const IndirectRunBinding& binding = m_binding[part];
         IndirectRun* open = m_runEnd[part] > m_runBase[part] ? &m_runs[m_runEnd[part] - 1] : nullptr;
-        if (!open || !SamePipeline(open->pipeline, binding.pipeline) || open->tag != binding.tag)
+        if (!open || open->pipeline != binding.pipeline || open->tag != binding.tag)
             open = new (&m_runs[m_runEnd[part]++]) IndirectRun{ binding.pipeline, binding.tag, at, 0u };
         ++open->count;
         return at;
@@ -167,7 +165,7 @@ template <class List, class PushWords>
 std::uint32_t RecordIndirectRuns(List& list, std::span<const IndirectRun> runs, const IndirectRunSource& source, IndirectRunState& state, PushWords&& pushWords) {
     std::uint32_t drawn = 0;
     for (const IndirectRun& run : runs) {
-        const bool bind = !SamePipeline(run.pipeline, state.bound);
+        const bool bind = run.pipeline != state.bound;
         if (bind) {
             list.BindPipeline(run.pipeline);
             ++state.binds;
