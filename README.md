@@ -21,6 +21,9 @@ Provided services:
 - Ownership-based deferred reclamation (`RetirementChain.h`): batches return once every publication that may name them is gone, and `Retired<T>` hands the last drop of a publication to another thread. It queues through OpenRenderGraph's `EventQueue`.
 - GPU passes in `Passes/` with their shaders in `shaders/`: prefix sum, sort scatter, a min or max HZB (FidelityFX SPD), UAV clears, mip generation and multisample resolve. `shaders/FullscreenVS.hlsl` is the fullscreen-triangle vertex shader (`RasterProgram::kFullscreenVertexShader`).
 - The FX compiler (`Fx/`, target `ORGModuleServices::Fx`, [docs/fx.md](docs/fx.md)): parses FX11-style `.fx` effects, keeps their uniform values as FXC lays them out (`Values`), and lowers each pass to HLSL for BasicRHI's bindless ABI. Needs the host's tree-sitter runtime and a tree-sitter-hlsl checkout; `ORG_MODULE_SERVICES_FX=OFF` leaves it out. Tests: `tests/Fx`.
+- FlickerScope's CPU half (`FlickerScope/`, target `ORGModuleServices::FlickerScope`, [docs/flicker-scope.md](docs/flicker-scope.md)): the gates that turn a detect pass's flagged cells into flicker events, and a worker that writes each instance's events, crops and summary. std only; `ORG_MODULE_SERVICES_FLICKER_SCOPE=OFF` leaves it out. Tests: `tests/FlickerScope`.
+- A video memory budget (`Memory/`, [docs/memory-budget.md](docs/memory-budget.md)): one target every consumer of the budget reads, with hysteresis (`BudgetTarget`), a trim that gives OpenRenderGraph's allocator's empty blocks back while use is over it (`BlockTrim`), and the device's heaps and live allocations by owner (`DeviceHeaps`). Tests: `tests/Memory`.
+- Pipeline cache saves while the process runs (`PipelineCacheSaver.h`, [docs/pipeline-cache-saver.md](docs/pipeline-cache-saver.md)): BasicRHI's on-disk cache, saved when pipelines stop coming, during long bursts and on request. Tests: `tests/Services`.
 - Texel encoding for textures born with a value (`TexelEncoding.h`), and buffer chains that build a host's per-publication buffers as `VersionedBufferBuild` versions (`BufferChains.h`).
 - Shared graph contracts: classified scheduler dispatch/cancellation, immutable artifact payloads and leases, readiness milestones, backend-opaque GPU submission prerequisites, and host-defined artifact policy.
 - Host-kind-parameterized artifact identities, exact dependency recipes, snapshots and typed handles; validated host-provided scheduler queue layouts.
@@ -45,6 +48,8 @@ The scheduler is `ORGModuleServices::AsyncScheduler` (`cmake/AsyncScheduler.cmak
   (Background, a quarter of the workers unless widened). Streaming jobs run on a small blocking lane outside the worker
   count; delayed jobs wait on one timer thread. Cancellable scopes; `ParallelFor` with exact chunks, run in the caller's
   arena with the caller taking part.
+- `Async/BuildPump.h`: `BuildPump`, a width-limited pump for shader compiles and pipeline builds on two runner pools of any
+  scheduler, stages before pipeline builds before background builds ([docs/build-pump.md](docs/build-pump.md)).
 - `Async/Lanes.h`: `Lane` (one serial pass at a time, wakes coalesce), `JobLane<Job>` (posted jobs in order) and
   `MakeLane` (a lane for the process's life), on a scheduler. `PlanWaitingPool` sizes a pool whose jobs wait for other
   work in the same domain, so that work always has a thread.

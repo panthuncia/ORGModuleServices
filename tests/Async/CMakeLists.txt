@@ -14,6 +14,12 @@ target_link_libraries(ORGAsyncRuntimeTests PRIVATE Threads::Threads ORGModuleSer
 target_compile_options(ORGAsyncRuntimeTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
 add_test(NAME ORGAsyncRuntimeTests COMMAND ORGAsyncRuntimeTests)
 
+# The build pump on a hand-run dispatcher and on threads (CPU only).
+add_executable(ORGBuildPumpTests BuildPumpTests.cpp ../../src/Async/BuildPump.cpp)
+target_link_libraries(ORGBuildPumpTests PRIVATE Threads::Threads ORGModuleServices::AsyncPrimitives)
+target_compile_options(ORGBuildPumpTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+add_test(NAME ORGBuildPumpTests COMMAND ORGBuildPumpTests)
+
 add_executable(ORGAsyncFrameTests FrameTests.cpp)
 target_link_libraries(ORGAsyncFrameTests PRIVATE ORGModuleServices::AsyncPrimitives)
 target_compile_options(ORGAsyncFrameTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)

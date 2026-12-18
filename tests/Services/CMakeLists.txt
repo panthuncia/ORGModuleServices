@@ -33,3 +33,10 @@ else()
 endif()
 add_test(NAME ORGServicesCompletionTests COMMAND ORGServicesCompletionTests)
 set_tests_properties(ORGServicesCompletionTests PROPERTIES TIMEOUT 120)
+
+# When the pipeline cache saver saves, on a hand-moved clock (header-only, CPU only).
+add_executable(ORGPipelineCacheSaveTimerTests PipelineCacheSaveTimerTests.cpp)
+target_compile_features(ORGPipelineCacheSaveTimerTests PRIVATE cxx_std_20)
+target_include_directories(ORGPipelineCacheSaveTimerTests PRIVATE "${_services_root}/include")
+target_compile_options(ORGPipelineCacheSaveTimerTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+add_test(NAME ORGPipelineCacheSaveTimerTests COMMAND ORGPipelineCacheSaveTimerTests)

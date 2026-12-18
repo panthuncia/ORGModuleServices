@@ -59,6 +59,10 @@ add_library(ORGModuleServices STATIC
     src/VersionedBufferGrowth.cpp
     src/VersionedTextureGrowth.cpp
     src/FrameTransients.cpp
+    src/Memory/BlockTrim.cpp
+    src/Memory/BudgetTarget.cpp
+    src/Memory/DeviceHeaps.cpp
+    src/PipelineCacheSaver.cpp
     src/ViolationPolicy.cpp)
 add_library(ORGModuleServices::ORGModuleServices ALIAS ORGModuleServices)
 # The module's shaders (the passes', ImGui/ImGuiBackend.h's, RasterProgram's default vertex stage). A host compiles them with its own
@@ -111,6 +115,7 @@ if(ORG_MODULE_SERVICES_BUILD_TESTS)
     add_subdirectory(tests/Variables)
     add_subdirectory(tests/Cpu)
     add_subdirectory(tests/Uploads)
+    add_subdirectory(tests/Memory)
     add_executable(ORGModuleServicesTests tests/ServicesTests.cpp)
     target_link_libraries(ORGModuleServicesTests PRIVATE ORGModuleServices::ORGModuleServices)
     add_test(NAME ORGModuleServicesTests COMMAND ORGModuleServicesTests)
@@ -234,6 +239,34 @@ if(ORG_MODULE_SERVICES_SHADER_SLOTS)
         target_link_libraries(ORGShaderSlotsTests PRIVATE ORGModuleServices::ShaderSlots)
         target_compile_options(ORGShaderSlotsTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
         add_test(NAME ORGShaderSlotsTests COMMAND ORGShaderSlotsTests)
+    endif()
+endif()
+# ORGModuleServices::FlickerScope (FlickerScope/) is FlickerScope's CPU half: the gates that turn a detect pass's flagged cells into
+# flicker events, and the worker that writes an instance's folder. std only.
+option(ORG_MODULE_SERVICES_FLICKER_SCOPE "Build FlickerScope's gates and output worker" ON)
+if(ORG_MODULE_SERVICES_FLICKER_SCOPE)
+    add_library(ORGFlickerScope STATIC
+        src/FlickerScope/Core.cpp
+        src/FlickerScope/Output.cpp)
+    add_library(ORGModuleServices::FlickerScope ALIAS ORGFlickerScope)
+    set_target_properties(ORGFlickerScope PROPERTIES EXPORT_NAME FlickerScope POSITION_INDEPENDENT_CODE ON)
+    target_compile_features(ORGFlickerScope PUBLIC cxx_std_20)
+    target_include_directories(ORGFlickerScope PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>)
+    find_package(Threads REQUIRED)
+    target_link_libraries(ORGFlickerScope PUBLIC Threads::Threads)
+    if(MSVC)
+        target_compile_options(ORGFlickerScope PRIVATE /utf-8)
+    endif()
+    if(ORG_MODULE_SERVICES_BUILD_TESTS)
+        enable_testing()
+        # The gates on synthetic readbacks. Also `ORGFlickerScopeGatesTests --replay <features.bin>`, which feeds a run's feature
+        # dump through the gates again (the file's header has the options).
+        add_executable(ORGFlickerScopeGatesTests tests/FlickerScope/GatesTests.cpp)
+        target_link_libraries(ORGFlickerScopeGatesTests PRIVATE ORGModuleServices::FlickerScope)
+        target_compile_options(ORGFlickerScopeGatesTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+        add_test(NAME ORGFlickerScopeGatesTests COMMAND ORGFlickerScopeGatesTests)
     endif()
 endif()
 if(ORG_MODULE_SERVICES_FX)

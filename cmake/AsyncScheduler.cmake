@@ -13,14 +13,17 @@ if(NOT ORG_MODULE_SERVICES_ONETBB_TARGET)
     set(ORG_MODULE_SERVICES_ONETBB_TARGET TBB::tbb)
 endif()
 
-# The oneTBB GraphScheduler (Async/TbbScheduler.h) and its lanes (Async/Lanes.h). CPU only: no renderer, RHI or shader
+# The oneTBB GraphScheduler (Async/TbbScheduler.h), its lanes (Async/Lanes.h) and the build pump that runs on any scheduler's
+# pools (Async/BuildPump.h). CPU only: no renderer, RHI or shader
 # dependency, so CPU-only hosts and tests link it alone. The OpenRenderGraph task service over it
 # (Async/SchedulerTaskService.h) is in ORGModuleServices, which links OpenRenderGraph.
 add_library(ORGAsyncScheduler STATIC
     ${CMAKE_CURRENT_LIST_DIR}/../src/Async/TbbScheduler.cpp
     ${CMAKE_CURRENT_LIST_DIR}/../src/Async/Lanes.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/../src/Async/BuildPump.cpp
     ${CMAKE_CURRENT_LIST_DIR}/../include/ORGModuleServices/Async/TbbScheduler.h
-    ${CMAKE_CURRENT_LIST_DIR}/../include/ORGModuleServices/Async/Lanes.h)
+    ${CMAKE_CURRENT_LIST_DIR}/../include/ORGModuleServices/Async/Lanes.h
+    ${CMAKE_CURRENT_LIST_DIR}/../include/ORGModuleServices/Async/BuildPump.h)
 add_library(ORGModuleServices::AsyncScheduler ALIAS ORGAsyncScheduler)
 set_target_properties(ORGAsyncScheduler PROPERTIES EXPORT_NAME AsyncScheduler POSITION_INDEPENDENT_CODE ON)
 target_compile_features(ORGAsyncScheduler PUBLIC cxx_std_20)
