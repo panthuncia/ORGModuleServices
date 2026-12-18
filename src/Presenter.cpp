@@ -137,7 +137,7 @@ bool Presenter::WindowDrawable() const {
 #endif
 }
 
-bool Presenter::Hdr10Usable(bool tenBitSource) const {
+bool Presenter::Hdr10Usable(bool tenBitSource) {
     return m_swapchain && m_swapchain->IsColorSpaceSupported(rhi::SwapchainColorSpace::Hdr10St2084) && tenBitSource;
 }
 

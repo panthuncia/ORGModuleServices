@@ -146,7 +146,7 @@ public:
     bool WindowDrawable() const;
 
     /** @brief Whether HDR10 (ST.2084) can be shown: the output takes it and the source is 10-bit (the copy is bit for bit). */
-    bool Hdr10Usable(bool tenBitSource) const;
+    bool Hdr10Usable(bool tenBitSource);
 
     /** @brief Stops presenting for good. Any thread. */
     void MarkLost() noexcept { m_lost.store(true, std::memory_order_relaxed); }
