@@ -44,6 +44,7 @@ add_library(ORGModuleServices STATIC
     src/Passes/ResolveMultisamplePass.cpp
     src/Passes/UavClearPass.cpp
     src/PipelinePins.cpp
+    src/Presenter.cpp
     src/PipelineRegistry.cpp
     src/Programs/ComputeProgram.cpp
     src/Programs/ProgramBuild.cpp

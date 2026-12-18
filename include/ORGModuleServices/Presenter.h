@@ -1,0 +1,205 @@
+#pragma once
+
+#include <OpenRenderGraph/ExternalClient.h>
+
+#include <rhi.h>
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+
+namespace org {
+class Resource;
+}
+
+namespace org::services {
+
+/**
+ * @brief The present tail of a host that renders into a graph resource and shows it in a swap chain.
+ *
+ * Each present copies the source into the swap chain's current image through an external client, so the source's barriers
+ * come from the graph's ledgers, then presents. It owns:
+ * - the swap chain and its size, which a present remakes at the window's client size after a mode change or failure;
+ * - a present timeline with one value per present slot: a slot is reused once its last copy finished on the GPU;
+ * - on D3D12, the wait on the swap chain's frame latency object (Vulkan's Present blocks by itself);
+ * - result handling: ModeChanged and other failures remake the swap chain at the next present, a lost, removed or hung device
+ *   stops presenting for good (Lost);
+ * - an optional GPU timer around each copy.
+ *
+ * The host adds its own steps through Hooks: logging, fatal errors, timing readouts and its work around the Present call.
+ * Pacing presents queued on another thread stays the host's: it waits on Timeline() for the values Present returns through
+ * PresentValue().
+ *
+ * One thread at a time: the host serializes every call (its present lock). Lost() may be read from any thread.
+ */
+class Presenter {
+public:
+    /** @brief Present slots: how many presents' copies may be in flight on the GPU. */
+    static constexpr uint32_t kSlots = 3;
+
+    enum class LogLevel : uint8_t { Info, Warning, Error };
+
+    /** @brief What a call did. */
+    enum class Outcome : uint8_t {
+        Done,
+        // Nothing to do now: no source, a window without a client area, or a client that no longer submits.
+        Skipped,
+        // A resize waits until the window has a client area; the next present remakes the swap chain.
+        Deferred,
+        // The device is lost, or a present's copy never finished: nothing more is shown.
+        Lost,
+        // The swap chain could not be made.
+        Failed,
+    };
+
+    /**
+     * @brief Submits the present's copy: `accesses` lists the source, `record` records the copy, `signals` must be signalled when
+     * it finishes. False when the client takes no more work (its host shut down): the present is skipped.
+     */
+    using CopySubmit = std::function<bool(std::span<const ExternalClient::Access> accesses, const std::function<void(rhi::CommandList&)>& record,
+        std::shared_ptr<const void> keepAlive, std::span<const rhi::TimelinePoint> signals)>;
+
+    /** @brief One swap chain Present: the count of presents so far (1 for the first), its result and how long the call took. */
+    struct Presented {
+        uint64_t presents = 0;
+        rhi::Result result = rhi::Result::Ok;
+        std::chrono::steady_clock::duration call{};
+    };
+
+    struct Hooks {
+        // Lines for the host's log. Null: nothing is logged.
+        std::function<void(LogLevel, const std::string&)> log;
+        // A failure the presenter cannot go on from (a swap chain that cannot be resized). It must not return. Null: throws
+        // std::runtime_error.
+        std::function<void(const std::string&)> fatal;
+        // The present's own waits are over (its slot, the frame latency wait): the copy is recorded next.
+        std::function<void()> waitsDone;
+        // Just before the swap chain's Present, with the count it will be.
+        std::function<void(uint64_t presents)> beforePresent;
+        // Just after it, before its result is handled.
+        std::function<void(const Presented&)> afterPresent;
+        // A copy's GPU time, read when its slot comes round again (Desc::timeCopies).
+        std::function<void(uint64_t beginTick, uint64_t endTick, double ms)> copyTimed;
+    };
+
+    struct Desc {
+        rhi::Device device;
+        // The queue the copies run on and the swap chain presents from.
+        rhi::Queue queue;
+        // The window (HWND) the swap chain shows in.
+        void* window = nullptr;
+        // Made by the host. Its size and image count as asked for; Vulkan may make the images at another size.
+        rhi::SwapchainPtr swapchain;
+        uint32_t width = 0, height = 0, bufferCount = 2;
+        rhi::Format format = rhi::Format::R8G8B8A8_UNorm;
+        // D3D12: wait on the swap chain's frame latency object before each copy.
+        bool frameLatencyWait = false;
+        // A timestamp pair around each copy (Hooks::copyTimed).
+        bool timeCopies = false;
+        // Names the timeline ("<name>"), the timer's query pool ("<name> copy") and its readback ("<name> copy timestamps").
+        std::string name = "present";
+        CopySubmit submit;
+        Hooks hooks;
+    };
+
+    /** @brief A CopySubmit through `client` on queue slot `slot`. */
+    static CopySubmit SubmitThrough(std::shared_ptr<ExternalClient> client, uint32_t slot = 0);
+
+    /** @brief Null, logged, when the present timeline cannot be made. A timer that cannot be made leaves copies untimed (logged). */
+    static std::unique_ptr<Presenter> Create(Desc desc);
+
+    ~Presenter();
+    Presenter(const Presenter&) = delete;
+    Presenter& operator=(const Presenter&) = delete;
+
+    /**
+     * @brief Copies `source` (`width` by `height`, null: nothing to show) into the current image and presents it. A swap chain
+     * whose last present asked for it is remade first. The copy covers the smaller of the source and the images. `vsync` is the
+     * caller's; a swap chain made for a presentation layer keeps the vsync it was made with (Replace).
+     * @return Done once presented (a failed Present included: its result is handled); Skipped or Lost when nothing was shown.
+     */
+    Outcome Present(Resource* source, std::shared_ptr<const void> keepAlive, uint32_t width, uint32_t height, bool vsync);
+
+    /** @brief Waits until every present's copy finished on the GPU. False, logged, when one never does: the presenter is Lost. */
+    bool WaitPresents();
+
+    /**
+     * @brief Resizes the swap chain once its images are free: Deferred while the window has no client area (the next present
+     * remakes it), Lost when lost. A swap chain that cannot be resized is fatal (Hooks::fatal).
+     */
+    Outcome Resize(uint32_t bufferCount, uint32_t width, uint32_t height);
+
+    /**
+     * @brief Replaces the swap chain: drops it, runs `tornDown` (a presentation layer's step between the two), and makes one from
+     * `desc` (its size, image count and format are the presenter's). `layerVsync`: the vsync a presentation layer was made for,
+     * which its presents keep. Call WaitPresents first. Failed with `created` set when the new one cannot be made.
+     */
+    Outcome Replace(const rhi::SwapchainDesc& desc, std::optional<bool> layerVsync, const std::function<void()>& tornDown, rhi::Result* created = nullptr);
+
+    /** @brief Whether the window can show anything: not minimized and with a client area. */
+    bool WindowDrawable() const;
+
+    /** @brief Whether HDR10 (ST.2084) can be shown: the output takes it and the source is 10-bit (the copy is bit for bit). */
+    bool Hdr10Usable(bool tenBitSource) const;
+
+    /** @brief Stops presenting for good. Any thread. */
+    void MarkLost() noexcept { m_lost.store(true, std::memory_order_relaxed); }
+    bool Lost() const noexcept { return m_lost.load(std::memory_order_relaxed); }
+
+    rhi::SwapchainPtr& Swapchain() noexcept { return m_swapchain; }
+    /** @brief The swap chain's size and image count as last made. */
+    uint32_t Width() const noexcept { return m_width; }
+    uint32_t Height() const noexcept { return m_height; }
+    uint32_t BufferCount() const noexcept { return m_bufferCount; }
+    /** @brief With a presentation layer, the vsync its swap chain was made for. */
+    std::optional<bool> LayerVsync() const noexcept { return m_layerVsync; }
+
+    /** @brief The copies' timeline, and the value the newest copy signals (0 before the first). */
+    rhi::TimelinePtr& Timeline() noexcept { return m_timeline; }
+    uint64_t PresentValue() const noexcept { return m_presentValue; }
+    /** @brief Swap chain Presents so far. */
+    uint64_t Presents() const noexcept { return m_presents; }
+    /** @brief Whether copies are timed (Desc::timeCopies, and the timer could be made). */
+    bool CopiesTimed() const noexcept { return static_cast<bool>(m_timer.pool); }
+
+private:
+    explicit Presenter(Desc desc);
+    void Log(LogLevel level, const std::string& text) const;
+    [[noreturn]] void Fatal(const std::string& text) const;
+    void MakeTimer();
+    void BeginTimer(rhi::CommandList& list, uint32_t slot);
+    void EndTimer(rhi::CommandList& list, uint32_t slot);
+    void ReadTimer(uint32_t slot);
+    void Recreate();
+    Outcome Copy(Resource& source, std::shared_ptr<const void> keepAlive, uint32_t width, uint32_t height, uint32_t slot, rhi::ResourceHandle target, bool vsync);
+    void Finish(const rhi::TimelinePoint& signal, bool vsync);
+
+    Desc m_desc;
+    rhi::SwapchainPtr m_swapchain;
+    uint32_t m_width = 0, m_height = 0, m_bufferCount = 2;
+    rhi::Format m_format = rhi::Format::R8G8B8A8_UNorm;
+    std::optional<bool> m_layerVsync;
+    // The next present remakes the swap chain (a mode change, a failed Present, a resize deferred for the window).
+    bool m_recreate = false;
+    std::atomic<bool> m_lost = false;
+    rhi::TimelinePtr m_timeline;
+    uint64_t m_presentValue = 0;
+    uint64_t m_presents = 0;
+    // Each slot's copy value on the timeline.
+    std::array<uint64_t, kSlots> m_slotValues{};
+    struct Timer {
+        rhi::QueryPoolPtr pool;
+        rhi::ResourcePtr readback;
+        uint64_t stride = 8;
+        double msPerTick = 0.0;
+        std::array<bool, kSlots> pending{};
+    } m_timer;
+};
+
+} // namespace org::services

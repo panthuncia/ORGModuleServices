@@ -70,10 +70,10 @@ int TestCoalescing() {
     writer.Finish(runStart);
     // Part 0: buckets 0 and 1 share one run, bucket 2 another; bucket 3 made none. Part 1: one run. Part 2: one run.
     CHECK(runStart[0] == 0 && runStart[1] == 2 && runStart[2] == 3 && runStart[3] == 4);
-    CHECK(SamePipeline(runs[0].pipeline, Pipeline(10)) && runs[0].first == 100 && runs[0].count == 3 && runs[0].tag == 0);
-    CHECK(SamePipeline(runs[1].pipeline, Pipeline(20)) && runs[1].first == 103 && runs[1].count == 1 && runs[1].tag == 7);
-    CHECK(SamePipeline(runs[2].pipeline, Pipeline(20)) && runs[2].first == 108 && runs[2].count == 3);
-    CHECK(SamePipeline(runs[3].pipeline, Pipeline(10)) && runs[3].first == 111 && runs[3].count == 1);
+    CHECK(runs[0].pipeline == Pipeline(10) && runs[0].first == 100 && runs[0].count == 3 && runs[0].tag == 0);
+    CHECK(runs[1].pipeline == Pipeline(20) && runs[1].first == 103 && runs[1].count == 1 && runs[1].tag == 7);
+    CHECK(runs[2].pipeline == Pipeline(20) && runs[2].first == 108 && runs[2].count == 3);
+    CHECK(runs[3].pipeline == Pipeline(10) && runs[3].first == 111 && runs[3].count == 1);
     return 0;
 }
 
@@ -111,7 +111,7 @@ int TestRecording() {
     CHECK(drawn == 6);
     const std::vector<std::string> expected = { "push 0", "draw 4 x3", "draw 100 x1", "bind 20", "push 5", "draw 132 x2" };
     CHECK(list.commands == expected);
-    CHECK(state.binds == 1 && state.pushes == 2 && state.indirects == 3 && state.wordsPushed && SamePipeline(state.bound, Pipeline(20)));
+    CHECK(state.binds == 1 && state.pushes == 2 && state.indirects == 3 && state.wordsPushed && state.bound == Pipeline(20));
     // A second batch on the same list binds and pushes nothing new for the same pipeline.
     list.commands.clear();
     const std::vector<IndirectRun> more = { { Pipeline(20), 5, 6, 1 } };
