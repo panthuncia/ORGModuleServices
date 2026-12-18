@@ -95,7 +95,7 @@ int main() {
     const auto faces = org::services::PlanHzbArrayLayout(256, 256, 6, 512);
     CHECK(faces.array && faces.layers == 6 && faces.width == 128 && faces.mips == 8 && faces.firstStoredLevel == 0);
     const auto facesDesc = org::services::HzbTextureDescription(faces);
-    CHECK(facesDesc.isArray && facesDesc.arraySize == 6 && facesDesc.imageDimensions.size() == 8);
+    CHECK(facesDesc.isArray && facesDesc.arraySize == 6 && facesDesc.imageDimensions.size() == 6 * 8);
     const auto facesBuild = org::services::PlanHzbDispatches(faces, 256, 256, 1.0f);
     CHECK(facesBuild.size() == 1 && facesBuild[0].groupsZ == 6 && facesBuild[0].groupsX == 4);
     // A capped base stores the chain from the level that fits, and covers the same domain.

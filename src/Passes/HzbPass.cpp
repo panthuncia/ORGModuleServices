@@ -126,8 +126,11 @@ HzbExtent HzbDomain(const HzbLayout& layout) {
 TextureDescription HzbTextureDescription(const HzbLayout& layout) {
     TextureDescription desc{};
     desc.contentLifetime = rhi::ContentLifetime::History;
-    for (uint32_t mip = 0; mip < layout.mips; ++mip)
-        desc.imageDimensions.push_back({(std::max)(1u, layout.width >> mip), (std::max)(1u, layout.height >> mip), 0, 0});
+    // An array texture lists every layer's mip chain: ORG counts its mips as the entries over the layers.
+    const uint32_t layers = layout.array ? layout.layers : 1u;
+    for (uint32_t layer = 0; layer < layers; ++layer)
+        for (uint32_t mip = 0; mip < layout.mips; ++mip)
+            desc.imageDimensions.push_back({(std::max)(1u, layout.width >> mip), (std::max)(1u, layout.height >> mip), 0, 0});
     desc.isArray = layout.array;
     desc.arraySize = layout.array ? layout.layers : 1u;
     desc.format = rhi::Format::R32_Float;
