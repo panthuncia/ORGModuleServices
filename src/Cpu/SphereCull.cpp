@@ -2,6 +2,7 @@
 
 #include <ORGModuleServices/Cpu/SphereCull.h>
 
+#include <cmath>
 #include <emmintrin.h>
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -104,6 +105,33 @@ const char* NameOf(Level a_level)
 FrustumFn WideFrustum(Level a_level)
 {
     return a_level == Level::Avx512 ? &FrustumAvx512 : a_level == Level::Avx2 ? &FrustumAvx2 : nullptr;
+}
+
+void PlanesFromViewProj(const double a_viewProj[16], float a_planes[6][4])
+{
+    const double* r0 = a_viewProj;
+    const double* r1 = a_viewProj + 4;
+    const double* r2 = a_viewProj + 8;
+    const double* r3 = a_viewProj + 12;
+    const double raw[6][4] = {
+        { r3[0] + r0[0], r3[1] + r0[1], r3[2] + r0[2], r3[3] + r0[3] },
+        { r3[0] - r0[0], r3[1] - r0[1], r3[2] - r0[2], r3[3] - r0[3] },
+        { r3[0] + r1[0], r3[1] + r1[1], r3[2] + r1[2], r3[3] + r1[3] },
+        { r3[0] - r1[0], r3[1] - r1[1], r3[2] - r1[2], r3[3] - r1[3] },
+        { r2[0], r2[1], r2[2], r2[3] },
+        { r3[0] - r2[0], r3[1] - r2[1], r3[2] - r2[2], r3[3] - r2[3] },
+    };
+    for (int p = 0; p < 6; ++p) {
+        const double length = std::sqrt(raw[p][0] * raw[p][0] + raw[p][1] * raw[p][1] + raw[p][2] * raw[p][2]);
+        if (!(length > 0.0)) {
+            a_planes[p][0] = a_planes[p][1] = a_planes[p][2] = a_planes[p][3] = 0.0f;
+            continue;
+        }
+        a_planes[p][0] = static_cast<float>(raw[p][0] / length);
+        a_planes[p][1] = static_cast<float>(raw[p][1] / length);
+        a_planes[p][2] = static_cast<float>(raw[p][2] / length);
+        a_planes[p][3] = static_cast<float>(-raw[p][3] / length);
+    }
 }
 
 } // namespace org::cpu

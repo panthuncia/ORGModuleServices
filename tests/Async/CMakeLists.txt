@@ -34,6 +34,8 @@ add_test(NAME ORGKeptStateTests COMMAND ORGKeptStateTests)
 # Versions that readers pin, paged arrays and the one-consumer inbox (header-only, CPU only).
 add_executable(ORGPinnedVersionsTests PinnedVersionsTests.cpp)
 target_link_libraries(ORGPinnedVersionsTests PRIVATE Threads::Threads ORGModuleServices::AsyncPrimitives)
+# SingleConsumerInbox is OpenRenderGraph's PushStack.
+target_include_directories(ORGPinnedVersionsTests PRIVATE $<TARGET_PROPERTY:OpenRenderGraph::OpenRenderGraph,INTERFACE_INCLUDE_DIRECTORIES>)
 target_compile_options(ORGPinnedVersionsTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
 add_test(NAME ORGPinnedVersionsTests COMMAND ORGPinnedVersionsTests)
 

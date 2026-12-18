@@ -53,4 +53,12 @@ const char* NameOf(Level a_level);
 /** @brief The wide frustum kernel for a_level, or null for Level::Sse (use FrustumSse). */
 FrustumFn WideFrustum(Level a_level);
 
+/**
+ * @brief A view-projection's normalised clip planes in world space, in FrustumFn's form: -x, +x, -y, +y, near, far.
+ * a_viewProj is row-major and maps a column vector (x, y, z, 1) to clip space, with depth from 0 to 1. Each plane is computed in
+ * double and rounded to float once. A degenerate plane is all zeros, which keeps every sphere. Built for the baseline
+ * instruction set.
+ */
+void PlanesFromViewProj(const double a_viewProj[16], float a_planes[6][4]);
+
 } // namespace org::cpu
