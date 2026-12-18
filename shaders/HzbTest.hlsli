@@ -64,9 +64,19 @@ struct HzbResult
 	int Mip;
 };
 
-// Occluded when every depth under the extent is nearer than the object's nearest point. Four corner taps at a mip coarse
-// enough to cover the extent, against the nearest point of a box holding the sphere, are conservative twice over.
-HzbResult HzbTest(HzbView a_view, float3 boundCentre, float boundRadius)
+// A texel of the HZB at a_view.Index: a Texture2D, or a layer of a Texture2DArray.
+float HzbLoad(uint a_index, bool a_array, uint a_layer, int2 a_texel, int a_mip)
+{
+	if (a_array) {
+		Texture2DArray<float> layers = ResourceDescriptorHeap[a_index];
+		return layers.Load(int4(a_texel, a_layer, a_mip));
+	}
+	Texture2D<float> hzb = ResourceDescriptorHeap[a_index];
+	return hzb.Load(int3(a_texel, a_mip));
+}
+
+// HzbTest and HzbTestLayer. a_array is a literal at each call, so each keeps one kind of load.
+HzbResult HzbTestOf(HzbView a_view, bool a_array, uint a_layer, float3 boundCentre, float boundRadius)
 {
 	HzbResult result = (HzbResult)0;
 	// One unsigned relational compare, not `Index == 0 || Mips == 0`. AMD's RDNA2 compiler can fold Index to 0 past such an
@@ -93,10 +103,9 @@ HzbResult HzbTest(HzbView a_view, float3 boundCentre, float boundRadius)
 	const int2 texelMin = clamp(int2(uvMin * float2(mipSize)), int2(0, 0), mipSize - 1);
 	const int2 texelMax = clamp(int2(uvMax * float2(mipSize)), int2(0, 0), mipSize - 1);
 
-	Texture2D<float> hzb = ResourceDescriptorHeap[a_view.Index];
 	const float farthest = max(
-		max(hzb.Load(int3(texelMin.x, texelMin.y, mip)), hzb.Load(int3(texelMax.x, texelMin.y, mip))),
-		max(hzb.Load(int3(texelMin.x, texelMax.y, mip)), hzb.Load(int3(texelMax.x, texelMax.y, mip))));
+		max(HzbLoad(a_view.Index, a_array, a_layer, int2(texelMin.x, texelMin.y), mip), HzbLoad(a_view.Index, a_array, a_layer, int2(texelMax.x, texelMin.y), mip)),
+		max(HzbLoad(a_view.Index, a_array, a_layer, int2(texelMin.x, texelMax.y), mip), HzbLoad(a_view.Index, a_array, a_layer, int2(texelMax.x, texelMax.y), mip)));
 
 	// nearestZ is raw clip space, but the HZB holds stored depth, which the depth pass's viewport depth range may scale. The error
 	// leans toward culling and hurts flat objects on surfaces, so err toward drawing. ORG_HZB_DEPTH_MARGIN sets the margin.
@@ -109,6 +118,19 @@ HzbResult HzbTest(HzbView a_view, float3 boundCentre, float boundRadius)
 	result.UvMax = uvMax;
 	result.Mip = mip;
 	return result;
+}
+
+// Occluded when every depth under the extent is nearer than the object's nearest point. Four corner taps at a mip coarse
+// enough to cover the extent, against the nearest point of a box holding the sphere, are conservative twice over.
+HzbResult HzbTest(HzbView a_view, float3 boundCentre, float boundRadius)
+{
+	return HzbTestOf(a_view, false, 0, boundCentre, boundRadius);
+}
+
+// HzbTest against layer a_layer of an array HZB (Hzb.hlsl with ORG_HZB_ARRAY), whose Index is a Texture2DArray view.
+HzbResult HzbTestLayer(HzbView a_view, uint a_layer, float3 boundCentre, float boundRadius)
+{
+	return HzbTestOf(a_view, true, a_layer, boundCentre, boundRadius);
 }
 
 #endif  // ORG_HZB_TEST_HLSLI

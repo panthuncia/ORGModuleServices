@@ -90,6 +90,25 @@ int main() {
     const auto two = org::services::PlanHzbDispatches(large, 5000, 5000, 0.0f);
     CHECK(two.size() == 2 && two[0].constants.mips == 6 && two[1].level == 6 && two[1].constants.fromDepth == 0);
     CHECK(two[1].constants.domainSize[0] == 128 && two[1].constants.mips == 7 && two[1].groupsX == 2 && two[1].constants.farValue == 0.0f);
+    CHECK(one[0].groupsZ == 1 && one[0].constants.firstStoredLevel == 0 && org::services::HzbDomain(hzb).width == 2048);
+    // An array pyramid: a layer per face, one dispatch for every layer.
+    const auto faces = org::services::PlanHzbArrayLayout(256, 256, 6, 512);
+    CHECK(faces.array && faces.layers == 6 && faces.width == 128 && faces.mips == 8 && faces.firstStoredLevel == 0);
+    const auto facesDesc = org::services::HzbTextureDescription(faces);
+    CHECK(facesDesc.isArray && facesDesc.arraySize == 6 && facesDesc.imageDimensions.size() == 8);
+    const auto facesBuild = org::services::PlanHzbDispatches(faces, 256, 256, 1.0f);
+    CHECK(facesBuild.size() == 1 && facesBuild[0].groupsZ == 6 && facesBuild[0].groupsX == 4);
+    // A capped base stores the chain from the level that fits, and covers the same domain.
+    const auto capped = org::services::PlanHzbArrayLayout(2048, 1024, 2, 256);
+    CHECK(capped.width == 256 && capped.height == 128 && capped.firstStoredLevel == 2 && capped.mips == 9);
+    CHECK(org::services::HzbDomain(capped).width == 2048 && org::services::HzbDomain(capped).height == 1024);
+    const auto cappedBuild = org::services::PlanHzbDispatches(capped, 2048, 1024, 1.0f);
+    CHECK(cappedBuild.size() == 1 && cappedBuild[0].constants.mips == 11 && cappedBuild[0].constants.firstStoredLevel == 2);
+    // The cap leaves level 5 stored, since SPD's last group reads it back.
+    const auto deep = org::services::PlanHzbArrayLayout(8192, 8192, 1, 16);
+    CHECK(deep.firstStoredLevel == org::services::kHzbMaxUnstoredLevels && deep.width == 128);
+    const auto deepBuild = org::services::PlanHzbDispatches(deep, 8192, 8192, 1.0f);
+    CHECK(deepBuild.size() == 2 && deepBuild[0].constants.mips == 6 && deepBuild[1].level == 6 && deepBuild[1].constants.firstStoredLevel == 0);
 #if defined(ORG_MODULE_SERVICES_HAS_DXC)
     constexpr char shader[] = "[numthreads(1,1,1)] void main() {}";
     org::services::ShaderCompileRequest request{};

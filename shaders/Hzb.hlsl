@@ -7,6 +7,8 @@
 // Texels outside the domain or a non-square level load as the reduction's identity for depth in [0, 1]. Stores outside a
 // level are dropped. A domain wider than 4096 overflows the last group's 64x64 at mip 5, so the host splits the chain into
 // several dispatches (Passes/HzbPass.cpp).
+// With ORG_HZB_ARRAY defined to 1 the source is a depth array and the HZB an array with a layer per depth layer: each group z
+// reduces its layer, with its own word of the counter. A capped layout leaves the first FirstStoredLevel written levels unstored.
 
 // Must match HzbConstants in Passes/HzbPass.h.
 cbuffer HzbConstants : register(b0)
@@ -21,7 +23,20 @@ cbuffer HzbConstants : register(b0)
 	uint CounterIndex;  // RWStructuredBuffer<uint>, finished groups, zeroed again by the last
 	float FarValue;     // what padding loads as
 	uint4 TargetIndices[3];  // RWTexture2D<float> per written level, 12 at most
+	uint FirstStoredLevel;   // written levels below this one are reduced only
 }
+
+#if defined(ORG_HZB_ARRAY) && ORG_HZB_ARRAY
+#	define HZB_SOURCE Texture2DArray<float>
+#	define HZB_LEVEL RWTexture2DArray<float>
+#	define HZB_AT(p, slice) uint3(p, slice)
+#	define HZB_DEPTH_AT(p, slice) int4(p, slice, 0)
+#else
+#	define HZB_SOURCE Texture2D<float>
+#	define HZB_LEVEL RWTexture2D<float>
+#	define HZB_AT(p, slice) (p)
+#	define HZB_DEPTH_AT(p, slice) int3(p, 0)
+#endif
 
 #if defined(ORG_HZB_REDUCE_MIN) && ORG_HZB_REDUCE_MIN
 static const float kNoArea = 1.0;
@@ -54,11 +69,11 @@ AF4 SpdLoadSourceImage(ASU2 p, AU1 slice)
 	if (any(p >= int2(ValidSize)))
 		return FarValue.xxxx;
 	if (FromDepth != 0) {
-		Texture2D<float> depth = ResourceDescriptorHeap[SourceIndex];
-		return depth.Load(int3(p, 0)).xxxx;
+		HZB_SOURCE depth = ResourceDescriptorHeap[SourceIndex];
+		return depth.Load(HZB_DEPTH_AT(p, slice)).xxxx;
 	}
-	RWTexture2D<float> source = ResourceDescriptorHeap[SourceIndex];
-	return source[p].xxxx;
+	HZB_LEVEL source = ResourceDescriptorHeap[SourceIndex];
+	return source[HZB_AT(p, slice)].xxxx;
 }
 
 // The last group's reads of level 5, written by every other group.
@@ -66,21 +81,24 @@ AF4 SpdLoad(ASU2 p, AU1 slice)
 {
 	if (!InsideLevel(p, 5))
 		return kNoArea.xxxx;
-	globallycoherent RWTexture2D<float> level = ResourceDescriptorHeap[TargetIndex(5)];
-	return level[p].xxxx;
+	globallycoherent HZB_LEVEL level = ResourceDescriptorHeap[TargetIndex(5)];
+	return level[HZB_AT(p, slice)].xxxx;
 }
 
 void SpdStore(ASU2 p, AF4 value, AU1 mip, AU1 slice)
 {
+	// A capped layout's unstored levels have no target.
+	if (mip < FirstStoredLevel)
+		return;
 	if (!InsideLevel(p, mip))
 		return;
 	if (mip == 5) {
-		globallycoherent RWTexture2D<float> level = ResourceDescriptorHeap[TargetIndex(5)];
-		level[p] = value.x;
+		globallycoherent HZB_LEVEL level = ResourceDescriptorHeap[TargetIndex(5)];
+		level[HZB_AT(p, slice)] = value.x;
 		return;
 	}
-	RWTexture2D<float> level = ResourceDescriptorHeap[NonUniformResourceIndex(TargetIndex(mip))];
-	level[p] = value.x;
+	HZB_LEVEL level = ResourceDescriptorHeap[NonUniformResourceIndex(TargetIndex(mip))];
+	level[HZB_AT(p, slice)] = value.x;
 }
 
 AF4 SpdReduce4(AF4 v0, AF4 v1, AF4 v2, AF4 v3)
@@ -97,7 +115,7 @@ void SpdIncreaseAtomicCounter(AU1 slice)
 	globallycoherent RWStructuredBuffer<uint> counter = ResourceDescriptorHeap[CounterIndex];
 	// This thread's level 5 store must be visible before the group arrives, and every arrival before the last group reads.
 	DeviceMemoryBarrier();
-	InterlockedAdd(counter[0], 1, spdCounter);
+	InterlockedAdd(counter[slice], 1, spdCounter);
 	DeviceMemoryBarrier();
 }
 
@@ -109,7 +127,7 @@ AU1 SpdGetAtomicCounter()
 void SpdResetAtomicCounter(AU1 slice)
 {
 	globallycoherent RWStructuredBuffer<uint> counter = ResourceDescriptorHeap[CounterIndex];
-	counter[0] = 0;
+	counter[slice] = 0;
 }
 
 AF4 SpdLoadIntermediate(AU1 x, AU1 y)
@@ -126,5 +144,5 @@ void SpdStoreIntermediate(AU1 x, AU1 y, AF4 value)
 
 [numthreads(256, 1, 1)] void main(uint3 groupID : SV_GroupID, uint localIndex : SV_GroupIndex)
 {
-	SpdDownsample(AU2(groupID.xy), AU1(localIndex), AU1(Mips), AU1(WorkGroups), AU1(0));
+	SpdDownsample(AU2(groupID.xy), AU1(localIndex), AU1(Mips), AU1(WorkGroups), AU1(groupID.z));
 }
