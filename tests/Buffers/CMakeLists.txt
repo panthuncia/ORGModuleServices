@@ -100,3 +100,10 @@ if(ORG_BUFFERS_TEST_DEPS_INCLUDE AND ORG_BUFFERS_TEST_VULKAN_INCLUDE AND EXISTS 
 else()
     message(STATUS "ORGBufferBuildTests: OpenRenderGraph's third-party headers or the Vulkan SDK not found; skipped")
 endif()
+
+# Standalone, header-only: the range allocator.
+add_executable(ORGRangeAllocatorTests RangeAllocatorTests.cpp)
+target_compile_features(ORGRangeAllocatorTests PRIVATE cxx_std_20)
+target_include_directories(ORGRangeAllocatorTests PRIVATE "${_services_root}/include")
+target_compile_options(ORGRangeAllocatorTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+add_test(NAME ORGRangeAllocatorTests COMMAND ORGRangeAllocatorTests)

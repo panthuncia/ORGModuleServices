@@ -145,11 +145,27 @@ void TestTouching() {
     for (std::uint32_t i = 0; i < 40; ++i) assert(sse[i] == 1);
 }
 
+// An orthographic view-projection: x and y from -2 to 2, z from 1 to 5. A sphere at the edge passes, one past it does not.
+void TestPlanesFromViewProj() {
+    const double viewProj[16] = {0.5, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 0.25, -0.25, 0, 0, 0, 1};
+    float planes[6][4];
+    org::cpu::PlanesFromViewProj(viewProj, planes);
+    const float expected[6][4] = {{1, 0, 0, -2}, {-1, 0, 0, -2}, {0, 1, 0, -2}, {0, -1, 0, -2}, {0, 0, 1, 1}, {0, 0, -1, -5}};
+    for (int p = 0; p < 6; ++p)
+        for (int c = 0; c < 4; ++c)
+            assert(std::fabs(planes[p][c] - expected[p][c]) < 1e-6f);
+    const float x[2] = {2.0f, 2.5f}, y[2] = {0, 0}, z[2] = {3, 3}, r[2] = {0.25f, 0.25f};
+    std::uint8_t pass[2] = {};
+    org::cpu::FrustumSse({x, y, z, r}, 2, planes, 6, pass);
+    assert(pass[0] == 1 && pass[1] == 0);
+}
+
 } // namespace
 
 int main() {
     TestLevels();
     TestTouching();
     TestRandomSpheres();
+    TestPlanesFromViewProj();
     return 0;
 }
