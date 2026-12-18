@@ -12,7 +12,7 @@ find_path(ORG_REFLECTION_TEST_DXC_INCLUDE dxcapi.h
         "$ENV{VULKAN_SDK}/Include/dxc")
 
 set(_services_root "${CMAKE_CURRENT_LIST_DIR}/../..")
-add_executable(ORGReflectionTests ReflectionTests.cpp "${_services_root}/src/ShaderReflection.cpp")
+add_executable(ORGReflectionTests ReflectionTests.cpp "${_services_root}/src/ShaderReflection.cpp" "${_services_root}/src/PipelineCensus.cpp")
 target_compile_features(ORGReflectionTests PRIVATE cxx_std_20)
 target_include_directories(ORGReflectionTests PRIVATE "${_services_root}/include")
 target_link_libraries(ORGReflectionTests PRIVATE Threads::Threads)

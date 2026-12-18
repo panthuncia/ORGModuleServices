@@ -68,6 +68,9 @@ bool ReflectDxil(std::span<const std::byte> a_dxil, ShaderReflection& a_out, con
     a_out.bindings.clear();
     a_out.blockMembers.clear();
     a_out.outputLocations = 0;
+    a_out.stageInputs.clear();
+    a_out.stageOutputs.clear();
+    a_out.constantBuffers.clear();
     const auto reflector = Reflector(a_dxil);
     D3D12_SHADER_DESC desc{};
     if (!reflector || FAILED(reflector->GetDesc(&desc)))
@@ -124,6 +127,26 @@ bool ReflectDxil(std::span<const std::byte> a_dxil, ShaderReflection& a_out, con
             D3D12_SHADER_VARIABLE_DESC variableDesc{};
             if (variable && SUCCEEDED(variable->GetDesc(&variableDesc)) && variableDesc.Name)
                 a_out.blockMembers.push_back({ bufferDesc.Name, variableDesc.Name, variableDesc.StartOffset });
+        }
+    }
+    // Every buffer DXC reports, structured buffers' element layouts included, with each member's size and array length.
+    for (UINT b = 0; b < desc.ConstantBuffers; ++b) {
+        auto* buffer = reflector->GetConstantBufferByIndex(b);
+        D3D12_SHADER_BUFFER_DESC bufferDesc{};
+        if (!buffer || FAILED(buffer->GetDesc(&bufferDesc)))
+            continue;
+        auto& reflected = a_out.constantBuffers.emplace_back();
+        reflected.name = bufferDesc.Name ? bufferDesc.Name : "";
+        reflected.size = bufferDesc.Size;
+        for (UINT v = 0; v < bufferDesc.Variables; ++v) {
+            auto* variable = buffer->GetVariableByIndex(v);
+            D3D12_SHADER_VARIABLE_DESC variableDesc{};
+            if (!variable || FAILED(variable->GetDesc(&variableDesc)))
+                continue;
+            D3D12_SHADER_TYPE_DESC typeDesc{};
+            if (auto* type = variable->GetType())
+                type->GetDesc(&typeDesc);
+            reflected.members.push_back({ variableDesc.Name ? variableDesc.Name : "", variableDesc.StartOffset, variableDesc.Size, typeDesc.Elements });
         }
     }
     return true;
