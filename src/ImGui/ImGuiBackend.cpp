@@ -447,6 +447,9 @@ public:
 
     PassFrame Prepare(const UploadBindings&, const PassPrepareContext&) const { return { m_shared->uploadSlots, nullptr }; }
 
+    // A late recording worker may record it: Record reads only its run's slot, and marks a texture uploaded atomically.
+    static constexpr bool kRecordOnWorker = true;
+
     static void Record(const UploadBindings& bindings, const PassFrame& pass, PassRecordContext& recording)
     {
         if (!pass.slots)
@@ -522,6 +525,9 @@ public:
     void Revision(std::vector<std::uint64_t>& out) const { out.push_back(0); }
 
     PassFrame Prepare(const DrawBindings&, const PassPrepareContext&) const { return { m_shared->drawSlots, m_name }; }
+
+    // A late recording worker may record it: Record reads only its run's slot, which holds a copy of the frame's draw data.
+    static constexpr bool kRecordOnWorker = true;
 
     static void Record(const DrawBindings& bindings, const PassFrame& pass, PassRecordContext& recording)
     {
