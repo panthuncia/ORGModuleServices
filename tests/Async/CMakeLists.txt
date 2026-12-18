@@ -90,3 +90,15 @@ if(WIN32)
         endforeach()
     endif()
 endif()
+
+# The lock-free latest shared value over pinned versions (header-only, CPU only).
+add_executable(ORGPublishedValueTests PublishedValueTests.cpp)
+target_link_libraries(ORGPublishedValueTests PRIVATE Threads::Threads ORGModuleServices::AsyncPrimitives)
+target_compile_options(ORGPublishedValueTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+add_test(NAME ORGPublishedValueTests COMMAND ORGPublishedValueTests)
+
+# Pooled snapshots brought up by replay, with spare catch-ups (header-only, CPU only).
+add_executable(ORGReplayPoolTests ReplayPoolTests.cpp)
+target_link_libraries(ORGReplayPoolTests PRIVATE Threads::Threads ORGModuleServices::AsyncPrimitives)
+target_compile_options(ORGReplayPoolTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+add_test(NAME ORGReplayPoolTests COMMAND ORGReplayPoolTests)
