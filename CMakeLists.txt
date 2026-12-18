@@ -182,35 +182,40 @@ target_sources(ORGModuleServices PRIVATE src/Programs/ShaderIncludePrefixes.cpp)
 # base library stays free of tree-sitter. It needs the host's tree-sitter runtime (vcpkg port tree-sitter) and the HLSL
 # grammar's generated sources, which it compiles.
 option(ORG_MODULE_SERVICES_SHADER_SLOTS "Build the named-slot shader scanner (needs tree-sitter and tree-sitter-hlsl)" ON)
+# ORGModuleServices::Fx (Fx/) is the FX compiler: it parses FX11-style .fx effects, lowers them to HLSL for BasicRHI's
+# bindless ABI, and rewrites FXC-only code DXC rejects. std only, except the rewrites, which parse with tree-sitter.
+option(ORG_MODULE_SERVICES_FX "Build the FX compiler (needs tree-sitter and tree-sitter-hlsl)" ON)
 set(ORG_MODULE_SERVICES_TREE_SITTER_HLSL_DIR "${CMAKE_CURRENT_LIST_DIR}/../tree-sitter-hlsl" CACHE PATH
     "A tree-sitter-hlsl checkout: the folder holding src/parser.c and src/scanner.c")
-if(ORG_MODULE_SERVICES_SHADER_SLOTS)
+if(ORG_MODULE_SERVICES_SHADER_SLOTS OR ORG_MODULE_SERVICES_FX)
     if(NOT TARGET unofficial::tree-sitter::tree-sitter)
         find_package(unofficial-tree-sitter CONFIG QUIET)
     endif()
     if(NOT TARGET unofficial::tree-sitter::tree-sitter)
-        message(FATAL_ERROR "ORGModuleServices: ORG_MODULE_SERVICES_SHADER_SLOTS is ON, but tree-sitter was not found "
-            "(find_package(unofficial-tree-sitter CONFIG), vcpkg port tree-sitter). Install it, or set "
-            "ORG_MODULE_SERVICES_SHADER_SLOTS=OFF to build without the named-slot scanner.")
+        message(FATAL_ERROR "ORGModuleServices: ORG_MODULE_SERVICES_SHADER_SLOTS or ORG_MODULE_SERVICES_FX is ON, but tree-sitter "
+            "was not found (find_package(unofficial-tree-sitter CONFIG), vcpkg port tree-sitter). Install it, give the target "
+            "unofficial::tree-sitter::tree-sitter before this project, or set both options OFF.")
     endif()
     set(_org_tree_sitter_hlsl_src "${ORG_MODULE_SERVICES_TREE_SITTER_HLSL_DIR}/src")
     if(NOT EXISTS "${_org_tree_sitter_hlsl_src}/parser.c" OR NOT EXISTS "${_org_tree_sitter_hlsl_src}/scanner.c")
-        message(FATAL_ERROR "ORGModuleServices: ORG_MODULE_SERVICES_SHADER_SLOTS is ON, but ORG_MODULE_SERVICES_TREE_SITTER_HLSL_DIR "
-            "(${ORG_MODULE_SERVICES_TREE_SITTER_HLSL_DIR}) has no src/parser.c and src/scanner.c. Point it at a tree-sitter-hlsl "
-            "checkout, or set ORG_MODULE_SERVICES_SHADER_SLOTS=OFF.")
+        message(FATAL_ERROR "ORGModuleServices: ORG_MODULE_SERVICES_TREE_SITTER_HLSL_DIR (${ORG_MODULE_SERVICES_TREE_SITTER_HLSL_DIR}) "
+            "has no src/parser.c and src/scanner.c. Point it at a tree-sitter-hlsl checkout, or set "
+            "ORG_MODULE_SERVICES_SHADER_SLOTS and ORG_MODULE_SERVICES_FX OFF.")
     endif()
     enable_language(C)
     add_library(ORGTreeSitterHlsl STATIC "${_org_tree_sitter_hlsl_src}/parser.c" "${_org_tree_sitter_hlsl_src}/scanner.c")
-    set_target_properties(ORGTreeSitterHlsl PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    set_target_properties(ORGTreeSitterHlsl PROPERTIES POSITION_INDEPENDENT_CODE ON UNITY_BUILD OFF)
     target_include_directories(ORGTreeSitterHlsl PRIVATE "${_org_tree_sitter_hlsl_src}")
     # Linked statically: tree_sitter_hlsl() is not exported from whatever links it.
     target_compile_definitions(ORGTreeSitterHlsl PRIVATE TREE_SITTER_HIDE_SYMBOLS)
-    # Generated code: its warnings are not ours to fix.
+    # Generated code: its warnings are not ours to fix. parser.c's tables are too large for some optimizers' defaults.
     if(MSVC)
-        target_compile_options(ORGTreeSitterHlsl PRIVATE /w)
+        target_compile_options(ORGTreeSitterHlsl PRIVATE /w /utf-8 /bigobj)
     else()
         target_compile_options(ORGTreeSitterHlsl PRIVATE -w)
     endif()
+endif()
+if(ORG_MODULE_SERVICES_SHADER_SLOTS)
     add_library(ORGShaderSlots STATIC
         src/ShaderSlots/ShaderSlots.cpp
         include/ORGModuleServices/ShaderSlots/ShaderSlots.h)
@@ -229,6 +234,47 @@ if(ORG_MODULE_SERVICES_SHADER_SLOTS)
         target_link_libraries(ORGShaderSlotsTests PRIVATE ORGModuleServices::ShaderSlots)
         target_compile_options(ORGShaderSlotsTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
         add_test(NAME ORGShaderSlotsTests COMMAND ORGShaderSlotsTests)
+    endif()
+endif()
+if(ORG_MODULE_SERVICES_FX)
+    add_library(ORGFx STATIC
+        src/Fx/FxLower.cpp
+        src/Fx/FxParser.cpp
+        src/Fx/FxRewrite.cpp
+        src/Fx/FxSourceText.cpp
+        src/Fx/FxValues.cpp)
+    add_library(ORGModuleServices::Fx ALIAS ORGFx)
+    set_target_properties(ORGFx PROPERTIES EXPORT_NAME Fx POSITION_INDEPENDENT_CODE ON)
+    target_compile_features(ORGFx PUBLIC cxx_std_20)
+    target_include_directories(ORGFx PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>)
+    target_link_libraries(ORGFx PRIVATE unofficial::tree-sitter::tree-sitter ORGTreeSitterHlsl)
+    if(MSVC)
+        target_compile_options(ORGFx PRIVATE /utf-8)
+    endif()
+    if(ORG_MODULE_SERVICES_BUILD_TESTS)
+        enable_testing()
+        # Values against FX11's accessors: conversions, vectors, raw bounds. CPU only.
+        add_executable(ORGFxValuesTests tests/Fx/FxValuesTests.cpp)
+        target_link_libraries(ORGFxValuesTests PRIVATE ORGModuleServices::Fx)
+        add_test(NAME ORGFxValuesTests COMMAND ORGFxValuesTests)
+    endif()
+    if(ORG_MODULE_SERVICES_BUILD_TESTS AND WIN32)
+        # fx-parse-check over the test effects: the parse, $Globals layout and defaults against FXC's reflection, and the DXC
+        # rewrites. Windows only (D3DCompiler). Also a console tool for preset folders (its header has the options).
+        add_executable(ORGFxParseCheck tests/Fx/FxParseCheck.cpp)
+        target_link_libraries(ORGFxParseCheck PRIVATE ORGModuleServices::Fx d3dcompiler dxguid)
+        target_compile_features(ORGFxParseCheck PRIVATE cxx_std_23)
+        target_compile_definitions(ORGFxParseCheck PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        if(MSVC)
+            target_compile_options(ORGFxParseCheck PRIVATE /utf-8)
+        endif()
+        set(_org_fx_testdata "${CMAKE_CURRENT_SOURCE_DIR}/tests/Fx/testdata")
+        add_test(NAME ORGFxParseCheck.constructs COMMAND ORGFxParseCheck "${_org_fx_testdata}/constructs.fx")
+        add_test(NAME ORGFxParseCheck.packing COMMAND ORGFxParseCheck "${_org_fx_testdata}/packing.fx")
+        add_test(NAME ORGFxParseCheck.many-resources COMMAND ORGFxParseCheck "${_org_fx_testdata}/many-resources.fx")
+        add_test(NAME ORGFxParseCheck.dxc-rewrites COMMAND ORGFxParseCheck --expect-rewrites 3 "${_org_fx_testdata}/dxc-rewrites.fx")
     endif()
 endif()
 if(ORG_MODULE_SERVICES_BUILD_TESTS)
