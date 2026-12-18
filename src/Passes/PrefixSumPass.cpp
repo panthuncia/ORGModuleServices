@@ -40,6 +40,9 @@ struct PrefixSumFrame {
 
 class PrefixSumPass final : public TypedRenderGraphPass<PrefixSumPass, PrefixSumFrame, PrefixSumBindings> {
 public:
+    // Recorded at execution, a late recording worker may record it: Record reads only its bindings and prepared frame.
+    static constexpr bool kRecordOnWorker = true;
+
     explicit PrefixSumPass(PrefixSumDesc desc) : m_desc(std::move(desc)) {}
 
     PrefixSumBindings Declare(PassBuilder& builder) {

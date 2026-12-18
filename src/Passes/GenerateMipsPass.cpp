@@ -34,6 +34,9 @@ struct MipsFrame {
 
 class GenerateMipsPass final : public TypedRenderGraphPass<GenerateMipsPass, MipsFrame, MipsBindings> {
 public:
+    // Recorded at execution, a late recording worker may record it: Record reads only its bindings and prepared frame.
+    static constexpr bool kRecordOnWorker = true;
+
     GenerateMipsPass(GenerateMipsProgram program, std::shared_ptr<Resource> texture, GenerateMipsGate gate)
         : m_program(std::move(program)), m_texture(std::move(texture)), m_gate(std::move(gate)) {}
 

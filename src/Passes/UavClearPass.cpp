@@ -27,6 +27,9 @@ struct ClearFrame {
 
 class UavClearPass final : public TypedRenderGraphPass<UavClearPass, ClearFrame, ClearBindings> {
 public:
+    // Recorded at execution, a late recording worker may record it: Record reads only its bindings and prepared frame.
+    static constexpr bool kRecordOnWorker = true;
+
     UavClearPass(UavClearTarget target, std::array<float, 4> value, UavClearGate gate)
         : m_target(std::move(target)), m_value(value), m_gate(std::move(gate)) {}
 

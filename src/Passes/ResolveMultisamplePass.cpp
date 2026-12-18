@@ -30,6 +30,9 @@ struct ResolveFrame {
 
 class ResolveMultisamplePass final : public TypedRenderGraphPass<ResolveMultisamplePass, ResolveFrame, ResolveBindings> {
 public:
+    // Recorded at execution, a late recording worker may record it: Record reads only its bindings and prepared frame.
+    static constexpr bool kRecordOnWorker = true;
+
     ResolveMultisamplePass(std::shared_ptr<const ComputeKernel> kernel, std::shared_ptr<Resource> source, std::shared_ptr<Resource> destination,
         uint32_t destinationMip)
         : m_kernel(std::move(kernel)), m_source(std::move(source)), m_destination(std::move(destination)), m_destinationMip(destinationMip) {}

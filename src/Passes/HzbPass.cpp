@@ -28,6 +28,9 @@ struct HzbFrame {
 
 class HzbPass final : public TypedRenderGraphPass<HzbPass, HzbFrame, HzbBindings> {
 public:
+    // Recorded at execution, a late recording worker may record it: Record reads only its bindings and prepared frame.
+    static constexpr bool kRecordOnWorker = true;
+
     explicit HzbPass(HzbDesc desc) : m_desc(std::move(desc)) {}
 
     HzbBindings Declare(PassBuilder& builder) {
