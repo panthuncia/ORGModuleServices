@@ -134,6 +134,10 @@ if(ORG_MODULE_SERVICES_BUILD_TESTS)
     add_executable(ORGIndirectRunsTests tests/Passes/IndirectRunsTests.cpp)
     target_link_libraries(ORGIndirectRunsTests PRIVATE ORGModuleServices::ORGModuleServices)
     add_test(NAME ORGIndirectRunsTests COMMAND ORGIndirectRunsTests)
+    # Bucket planning and bucketed draw recording, against a fake command list. CPU only.
+    add_executable(ORGBucketsTests tests/Passes/BucketsTests.cpp)
+    target_link_libraries(ORGBucketsTests PRIVATE ORGModuleServices::ORGModuleServices)
+    add_test(NAME ORGBucketsTests COMMAND ORGBucketsTests)
     # The ImGui backend's device-free parts, when it is built with an ImGui target to link.
     if(TARGET ORGModuleServices::ImGui AND TARGET ${ORG_MODULE_SERVICES_IMGUI_TARGET})
         add_executable(ORGImGuiBackendTests tests/ImGui/ImGuiBackendTests.cpp)
