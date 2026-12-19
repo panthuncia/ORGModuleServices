@@ -24,7 +24,8 @@ uint2 HzbUnpackSize(uint a_packed) { return uint2(a_packed & 0xFFFF, a_packed >>
 float2 HzbUnpackUvScale(uint a_packed) { return float2(a_packed & 0xFFFF, a_packed >> 16) / 65535.0; }
 
 // The bound's screen extent and nearest depth, in the view-projection's clip space. False when a corner is behind the near
-// plane, so the object is kept.
+// plane, or when the bound lies wholly outside the view, so the object is kept: the HZB says nothing about what it never saw.
+// That second case happens when the view-projection is the camera that drew the HZB rather than this frame's.
 bool HzbScreenExtent(float4x4 a_viewProj, float3 a_eye, float3 boundCentre, float boundRadius, out float2 uvMin, out float2 uvMax, out float nearestZ)
 {
 	uvMin = float2(1, 1);
@@ -46,6 +47,8 @@ bool HzbScreenExtent(float4x4 a_viewProj, float3 a_eye, float3 boundCentre, floa
 		ndcMax = max(ndcMax, ndc.xy);
 		minZ = min(minZ, ndc.z);
 	}
+	if (any(ndcMax < -1.0) || any(ndcMin > 1.0))
+		return false;
 	// Clip to texture space. The y axis flips: clip space y is up and texture v is down.
 	uvMin = saturate(float2(ndcMin.x, -ndcMax.y) * 0.5 + 0.5);
 	uvMax = saturate(float2(ndcMax.x, -ndcMin.y) * 0.5 + 0.5);
