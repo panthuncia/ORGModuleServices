@@ -23,10 +23,11 @@ class RetirementChain {
         Returned* next = nullptr;
     };
     struct Node {
-        explicit Node(RetirementChain* a_chain) : chain(a_chain) {}
+        explicit Node(RetirementChain* a_chain) : chain(a_chain) { chain->liveNodes.fetch_add(1, std::memory_order_relaxed); }
         Node(const Node&) = delete;
         Node& operator=(const Node&) = delete;
         ~Node() {
+            chain->liveNodes.fetch_sub(1, std::memory_order_relaxed);
             if (!batch.Empty()) chain->Return(std::move(batch));
             // Newer nodes go with this one when nothing else holds them. Done iteratively, not by recursion through the chain.
             auto newer = std::move(next);
@@ -77,20 +78,35 @@ public:
             auto* next = ordered->next;
             a_take(std::move(ordered->batch));
             delete ordered;
+            returnedCount.fetch_sub(1, std::memory_order_relaxed);
             ordered = next;
             ++count;
         }
         return count;
     }
 
+    struct Stats {
+        std::size_t liveNodes = 0;  // nodes a publication still holds, the open one not counted
+        std::size_t returned = 0;   // batches returned and not drained yet
+    };
+    /** @brief Any thread. The chain's census: what it still holds. */
+    Stats GetStats() const {
+        const auto live = liveNodes.load(std::memory_order_relaxed);
+        return {live > 0 ? live - 1 : 0, returnedCount.load(std::memory_order_relaxed)};
+    }
+
 private:
     void Return(Batch&& a_batch) {
         auto* node = new Returned{std::move(a_batch)};
         node->next = returned.load(std::memory_order_relaxed);
+        returnedCount.fetch_add(1, std::memory_order_relaxed);
         while (!returned.compare_exchange_weak(node->next, node, std::memory_order_release, std::memory_order_relaxed)) {}
         if (returnedNotify) returnedNotify();
     }
 
+    // Declared before open, so they outlive the nodes the destructor lets go of.
+    std::atomic<std::size_t> liveNodes{0};
+    std::atomic<std::size_t> returnedCount{0};
     std::shared_ptr<Node> open;
     std::atomic<Returned*> returned{nullptr};
     ReturnNotify returnedNotify;
