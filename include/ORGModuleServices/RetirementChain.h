@@ -12,7 +12,8 @@ namespace org::services {
 /**
  * @brief Deferred reclamation by ownership: nothing is freed while a published version that may name it lives.
  * The owner retires into the open node, and each publication holds the node opened with it. Each node holds the next newer one.
- * When the last publication up to a node goes, on whatever thread, the batch returns and the owner Drains it.
+ * When the last publication up to a node goes, on whatever thread, the batch returns and the owner Drains it. An owner that drains
+ * only when woken passes a_returned, which that thread calls after the batch is queued: a node may die after the owner's last drain.
  * Batch must be movable, with Empty().
  */
 template <class Batch>
@@ -41,10 +42,12 @@ class RetirementChain {
     };
 
 public:
-    RetirementChain() : open(std::make_shared<Node>(this)) {}
+    using ReturnNotify = void (*)();
+    explicit RetirementChain(ReturnNotify a_returned = nullptr) : open(std::make_shared<Node>(this)), returnedNotify(a_returned) {}
     RetirementChain(const RetirementChain&) = delete;
     RetirementChain& operator=(const RetirementChain&) = delete;
     ~RetirementChain() {
+        returnedNotify = nullptr;
         open.reset();
         Drain([](Batch&&) {});
     }
@@ -85,10 +88,12 @@ private:
         auto* node = new Returned{std::move(a_batch)};
         node->next = returned.load(std::memory_order_relaxed);
         while (!returned.compare_exchange_weak(node->next, node, std::memory_order_release, std::memory_order_relaxed)) {}
+        if (returnedNotify) returnedNotify();
     }
 
     std::shared_ptr<Node> open;
     std::atomic<Returned*> returned{nullptr};
+    ReturnNotify returnedNotify;
 };
 
 /**
