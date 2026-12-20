@@ -13,7 +13,7 @@ rhi::Result CreateModulePipelineLayout(rhi::Device device, ModuleLayoutKind kind
     rhi::PushConstantRangeDesc pushConstants[] = {
         { rhi::ShaderStage::All, NumMiscUintRootConstants, 0, MiscUintRootSignatureIndex, rhi::PushConstantRangeType::EmulatedRootConstants },
         { rhi::ShaderStage::All, NumResourceDescriptorIndicesRootConstants, 0, ResourceDescriptorIndicesRootSignatureIndex,
-            rhi::PushConstantRangeType::EmulatedRootConstants },
+            rhi::PushConstantRangeType::EmulatedRootConstants, /*descriptorIndices=*/true },
         { rhi::ShaderStage::All, NumIndirectCommandSignatureRootConstants, 0, IndirectCommandSignatureRegister,
             rhi::PushConstantRangeType::RootConstants32 },
     };
