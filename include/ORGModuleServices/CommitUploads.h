@@ -31,20 +31,26 @@
 namespace org::services {
 
 /**
- * @brief Reuses a released batch from pool (one only the pool holds), or adds a new one. The batch comes back reset. The free
- * batches passed over let go of their pages once idle (StagedUploadBatch::TrimIdle): the pool grows in a load's burst and the
- * first free batch serves the play that follows.
+ * @brief Reuses a released batch from pool (one only the pool holds), or adds a new one. The batch comes back reset. The pool
+ * grows in a load's burst and the first free batch serves the play that follows, so past kKeptFreeBatches the free batches
+ * passed over are removed, and the ones kept let go of their pages once idle (StagedUploadBatch::TrimIdle).
  */
 inline std::shared_ptr<org::runtime::StagedUploadBatch> AcquireStagedBatch(
     std::vector<std::shared_ptr<org::runtime::StagedUploadBatch>>& pool, std::size_t pageSize = std::size_t{4} << 20) {
+    constexpr std::size_t kKeptFreeBatches = 2;
     std::shared_ptr<org::runtime::StagedUploadBatch> batch;
-    for (const auto& candidate : pool) {
-        if (candidate.use_count() != 1) continue;
-        if (!batch)
+    std::size_t keptFree = 0;
+    std::erase_if(pool, [&](const std::shared_ptr<org::runtime::StagedUploadBatch>& candidate) {
+        if (candidate.use_count() != 1) return false;
+        if (!batch) {
             batch = candidate;
-        else
-            candidate->TrimIdle();
-    }
+            return false;
+        }
+        if (keptFree == kKeptFreeBatches) return true;
+        ++keptFree;
+        candidate->TrimIdle();
+        return false;
+    });
     if (!batch) {
         batch = org::runtime::StagedUploadBatch::Create(pageSize);
         pool.push_back(batch);

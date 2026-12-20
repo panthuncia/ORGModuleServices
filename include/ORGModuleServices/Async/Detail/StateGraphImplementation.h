@@ -685,6 +685,9 @@ struct StateGraph<Binding>::Impl : std::enable_shared_from_this<typename StateGr
             maxControlQueueWaitMicros.load(std::memory_order_relaxed);
         snapshot->archivedVersions = versions.size();
         snapshot->reclaimedVersions = reclaimedVersions;
+        snapshot->versionSignatures = versionSignatures.size();
+        snapshot->generationAliases = generationAliases.size();
+        snapshot->versionGenerations = versionGenerations.size();
         snapshot->stateCounts = nodeStateCounts;
         snapshot->exactWaiters = exactWaiterCount;
         publishedStats.store(std::move(snapshot), std::memory_order_release);
@@ -1283,6 +1286,29 @@ struct StateGraph<Binding>::Impl : std::enable_shared_from_this<typename StateGr
             });
     }
 
+    // The tables keyed by (address, revision) go with the revision's last version
+    // once a newer revision was asked for: a request of it again is a new one,
+    // with a new generation and no signature to conflict with.
+    void EraseSupersededRevision(const StoredVersionKey& reclaimed) {
+        if (const auto address = versionsByAddress.find(reclaimed.address); address != versionsByAddress.end()) {
+            const auto other = address->second.lower_bound({ reclaimed.revision, 0 });
+            if (other != address->second.end() && other->first.first == reclaimed.revision) return;
+        }
+        if (const auto node = nodes.find(reclaimed.address);
+            node != nodes.end() && node->second.latestRequestedRevision <= reclaimed.revision) return;
+        const VersionKey revision{ reclaimed.address, reclaimed.revision };
+        versionSignatures.erase(revision);
+        versionGenerations.erase(revision);
+        reservedGenerations.erase(revision);
+        if (const auto aliases = generationAliasesByAddress.find(reclaimed.address);
+            aliases != generationAliasesByAddress.end()) {
+            std::erase_if(aliases->second, [&](const std::pair<std::uint64_t, std::uint64_t>& alias) {
+                return generationAliases.erase(StoredVersionKey{ reclaimed.address, reclaimed.revision, alias.first }) != 0;
+            });
+            if (aliases->second.empty()) generationAliasesByAddress.erase(aliases);
+        }
+    }
+
     // Waiters and recipe pins registered against a predicted version have to
     // follow it to the version the drain installed, or they never fire.
     void MigrateAliasedVersion(const StoredVersionKey& predicted,
@@ -1529,6 +1555,7 @@ struct StateGraph<Binding>::Impl : std::enable_shared_from_this<typename StateGr
                 address->second.erase({ reclaimed.revision, reclaimed.generation });
                 if (address->second.empty()) versionsByAddress.erase(address);
             }
+            EraseSupersededRevision(reclaimed);
             ++reclaimedVersions;
 			++reclaimedInBatch;
 			if (const auto lease = versionLeases.find(reclaimed);

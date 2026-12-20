@@ -408,6 +408,10 @@ struct AsyncStateGraphStats {
     std::uint64_t reclaimCandidates = 0;
     std::uint64_t archivedVersions = 0;
     std::uint64_t reclaimedVersions = 0;
+    // The tables keyed by (address, revision): they go with a superseded revision's last version.
+    std::uint64_t versionSignatures = 0;
+    std::uint64_t generationAliases = 0;
+    std::uint64_t versionGenerations = 0;
     std::uint64_t externallyLeasedVersions = 0;
     std::uint64_t desiredVersions = 0;
     std::uint64_t recipePinnedVersions = 0;
