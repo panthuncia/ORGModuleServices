@@ -30,15 +30,20 @@
 
 namespace org::services {
 
-/** @brief Reuses a released batch from pool (one only the pool holds), or adds a new one. The batch comes back reset. */
+/**
+ * @brief Reuses a released batch from pool (one only the pool holds), or adds a new one. The batch comes back reset. The free
+ * batches passed over let go of their pages once idle (StagedUploadBatch::TrimIdle): the pool grows in a load's burst and the
+ * first free batch serves the play that follows.
+ */
 inline std::shared_ptr<org::runtime::StagedUploadBatch> AcquireStagedBatch(
     std::vector<std::shared_ptr<org::runtime::StagedUploadBatch>>& pool, std::size_t pageSize = std::size_t{4} << 20) {
     std::shared_ptr<org::runtime::StagedUploadBatch> batch;
     for (const auto& candidate : pool) {
-        if (candidate.use_count() == 1) {
+        if (candidate.use_count() != 1) continue;
+        if (!batch)
             batch = candidate;
-            break;
-        }
+        else
+            candidate->TrimIdle();
     }
     if (!batch) {
         batch = org::runtime::StagedUploadBatch::Create(pageSize);
