@@ -76,16 +76,19 @@ Level Detect()
     const int leaves = info[0];
     Cpuid(info, 1, 0);
     const bool osxsave = (info[2] & (1 << 27)) != 0, avx = (info[2] & (1 << 28)) != 0;
-    if (!osxsave || !avx || leaves < 7)
+    if (!osxsave || !avx)
         return Level::Sse;
     const unsigned long long xcr0 = Xcr0();
     if ((xcr0 & 0x6) != 0x6)
         return Level::Sse;  // the OS does not keep the YMM state
+    if (leaves < 7)
+        return Level::Avx;
     Cpuid(info, 7, 0);
     const bool avx2 = (info[1] & (1 << 5)) != 0;
-    const bool avx512 = (info[1] & (1 << 16)) != 0 && (info[1] & (1 << 30)) != 0;  // F and BW
+    constexpr unsigned int kAvx512 = 1u << 16 | 1u << 17 | 1u << 30 | 1u << 31;  // F, DQ, BW and VL
+    const bool avx512 = (static_cast<unsigned int>(info[1]) & kAvx512) == kAvx512;
     if (!avx2)
-        return Level::Sse;
+        return Level::Avx;
     return avx512 && (xcr0 & 0xE6) == 0xE6 ? Level::Avx512 : Level::Avx2;  // the opmask and ZMM state must be kept too
 }
 
@@ -99,7 +102,7 @@ Level Supported()
 
 const char* NameOf(Level a_level)
 {
-    return a_level == Level::Avx512 ? "AVX-512" : a_level == Level::Avx2 ? "AVX2" : "SSE";
+    return a_level == Level::Avx512 ? "AVX-512" : a_level == Level::Avx2 ? "AVX2" : a_level == Level::Avx ? "AVX" : "SSE";
 }
 
 FrustumFn WideFrustum(Level a_level)

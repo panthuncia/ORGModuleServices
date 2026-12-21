@@ -36,10 +36,14 @@ void FrustumAvx512(const Spheres& a_spheres, std::uint32_t a_count, const float 
  */
 void FrustumSse(const Spheres& a_spheres, std::uint32_t a_count, const float (*a_planes)[4], std::uint32_t a_planeCount, std::uint8_t* a_pass);
 
-/** @brief The widest kernels the CPU and OS support. AVX2 needs the YMM state, AVX-512 needs F, BW and the ZMM state. */
+/**
+ * @brief The widest kernels the CPU and OS support, narrowest first. AVX and AVX2 need the YMM state. AVX-512 needs F, BW, DQ, VL (what
+ * a compiler's AVX-512 option uses) and the ZMM state.
+ */
 enum class Level : std::uint8_t
 {
     Sse,
+    Avx,
     Avx2,
     Avx512,
 };
@@ -47,10 +51,10 @@ enum class Level : std::uint8_t
 /** @brief The level from CPUID and XCR0, read once. */
 Level Supported();
 
-/** @brief "SSE", "AVX2" or "AVX-512". */
+/** @brief "SSE", "AVX", "AVX2" or "AVX-512". */
 const char* NameOf(Level a_level);
 
-/** @brief The wide frustum kernel for a_level, or null for Level::Sse (use FrustumSse). */
+/** @brief The wide frustum kernel for a_level, or null for Level::Sse and Level::Avx (use FrustumSse). */
 FrustumFn WideFrustum(Level a_level);
 
 /**

@@ -118,9 +118,11 @@ void TestLevels() {
     const Level supported = org::cpu::Supported();
     assert(org::cpu::Supported() == supported);
     assert(org::cpu::WideFrustum(Level::Sse) == nullptr);
+    assert(org::cpu::WideFrustum(Level::Avx) == nullptr);
     assert(org::cpu::WideFrustum(Level::Avx2) == &org::cpu::FrustumAvx2);
     assert(org::cpu::WideFrustum(Level::Avx512) == &org::cpu::FrustumAvx512);
     assert(std::strcmp(org::cpu::NameOf(Level::Sse), "SSE") == 0);
+    assert(std::strcmp(org::cpu::NameOf(Level::Avx), "AVX") == 0);
     assert(std::strcmp(org::cpu::NameOf(Level::Avx2), "AVX2") == 0);
     assert(std::strcmp(org::cpu::NameOf(Level::Avx512), "AVX-512") == 0);
     std::printf("sphere cull: the CPU supports %s\n", org::cpu::NameOf(supported));
