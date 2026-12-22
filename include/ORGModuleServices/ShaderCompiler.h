@@ -48,6 +48,9 @@ struct ShaderArtifact {
     ShaderBinaryFormat format{};
     std::vector<std::byte> binary;
     std::string diagnostics;
+    // What this library found worth a warning in the compiled code (ComputeLocalArrayWarning, ShaderReflection.h). Only from the
+    // request that really compiled it: empty when fromCache is set. The artifact is good either way.
+    std::string warning;
     bool fromCache{};
     ShaderStoreHash variantKey;  // The store's record, whose dependencies are the files this read.
     explicit operator bool() const noexcept { return !binary.empty(); }

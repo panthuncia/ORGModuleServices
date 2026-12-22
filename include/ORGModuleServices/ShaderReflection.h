@@ -5,8 +5,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace org::services {
@@ -80,5 +82,32 @@ struct DxilFragmentFacts {
     bool exportsSampleMask = false;
 };
 DxilFragmentFacts DxilFragment(std::span<const std::byte> a_dxil);
+
+// A DXIL module's optimized code as text (dxcompiler.dll's disassembler): without the debug module, so it stays small. Empty when
+// it cannot be read here (see ReflectDxil).
+std::string DisassembleDxil(std::span<const std::byte> a_dxil);
+
+// The memory a DXIL module's functions reserve for their local variables, for each thread. What is left of them in optimized code
+// is mostly arrays indexed at run time, since other variables live in registers.
+struct DxilLocalArrays {
+    uint64_t bytes = 0;         // over every function: what a compute, pixel or other single-entry stage needs
+    uint64_t largestBytes = 0;  // of the one function that reserves most: what matters in a library, whose entries run apart
+    std::string largestFunction;
+};
+// From DisassembleDxil's text.
+DxilLocalArrays LocalArraysInDisassembly(std::string_view a_text);
+// Nothing when the module cannot be read here (see ReflectDxil). About 1.5 ms for a median compute shader, 0.1 s for the largest.
+std::optional<DxilLocalArrays> MeasureDxilLocalArrays(std::span<const std::byte> a_dxil);
+
+// A compute shader whose local arrays take more than this for each thread gets a warning when it is compiled. The number is from
+// an experiment, not from a document: on an RTX 5070 Laptop with driver 621.14, binding a compute pipeline that needs 5632 bytes
+// removes the device (0x887A0005) while another queue has work, and one that needs 5376 bytes does not. The driver's register
+// spills go into the same memory and cannot be seen in DXIL, so the limit leaves about 1.3 KB for them.
+inline constexpr uint32_t kComputeLocalArrayWarningBytes = 4096;
+
+// The warning for a compute stage above the limit, naming the shader, the entry, its bytes and the limit. Empty when it is within
+// the limit, is not DXIL or cannot be read. For the moment after a real compile: a stored result was checked when it was built.
+// Never throws.
+std::string ComputeLocalArrayWarning(std::span<const std::byte> a_dxil, std::string_view a_shader, std::string_view a_entry) noexcept;
 
 }

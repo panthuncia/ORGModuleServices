@@ -10,6 +10,7 @@ Provided services:
 - DXIL targets by default and optional SPIR-V targets through `ORG_MODULE_SERVICES_ENABLE_VULKAN`.
 - One-shot asynchronous pipeline builds (`BuildPipeline`) and live pipeline slots for hot reload, with pinned versions and retirement (`PipelineRegistry`). Graph builds that pin a generation, carried in a recording tag (`PipelinePins`, `VersionFor`).
 - Stage reflection (`ShaderReflection.h`): inputs, used bindings, constant buffer members and outputs of DXC's SPIR-V (read word by word) and DXIL (through the loaded dxcompiler.dll, on Windows), with DXIL registers shifted onto the host's SPIR-V binding numbers. Tests: `tests/Reflection`.
+- Local array check (`ShaderReflection.h`): `ComputeLocalArrayWarning` measures the local arrays of a compute shader's optimized DXIL and names those over `kComputeLocalArrayWarningBytes` (4 KB for each thread), which can remove the device on some drivers. `ShaderCompiler` runs it on each real compile (`ShaderArtifact::warning`), never on a cache hit. `ORGShaderLocalArrays <store folder>` (`tools/`, option `ORG_MODULE_SERVICES_BUILD_TOOLS`) reports what a shader store already holds. SPIR-V is not measured.
 - Runtime-compiled programs (`Programs/`): `ComputeProgram` (a `ComputeKernel`) and `RasterProgram`, built from HLSL by
   the shader compiler into live pipeline slots, and `ProgramService`, which builds them several at once on a scheduler
   and gates on them without waiting. The host gives the shader root, the backend, its defines and the pipeline version

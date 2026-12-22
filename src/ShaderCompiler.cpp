@@ -1,4 +1,5 @@
 #include <ORGModuleServices/ShaderCompiler.h>
+#include <ORGModuleServices/ShaderReflection.h>
 #include "CompletionFlight.h"
 #include <rhi_shader_abi.h> // not rhi.h: on Linux its Win32 adapter clashes with DXC's
 #include <BasicTelemetry/Tracy.h>
@@ -362,7 +363,7 @@ public:
     ShaderArtifact CompileOwned(ShaderCompileRequest request, std::vector<std::byte> source, uint64_t key) {
         request.source = source;
         ShaderArtifact result{ key, request.format };
-        { std::scoped_lock lock(mutex_); if (auto found = memory_.find(key); found != memory_.end()) { result = found->second; result.fromCache = true; return result; } }
+        { std::scoped_lock lock(mutex_); if (auto found = memory_.find(key); found != memory_.end()) { result = found->second; result.fromCache = true; result.warning.clear(); return result; } }
         if (!compiler_ || !utils_) { result.diagnostics = "dxcompiler.dll is unavailable"; return result; }
 #if !defined(ORG_MODULE_SERVICES_HAS_SPIRV)
         if (request.format == ShaderBinaryFormat::Spirv) { result.diagnostics = "SPIR-V support was not compiled into ORGModuleServices"; return result; }
@@ -384,6 +385,11 @@ public:
         if (resolved.outcome == ShaderStoreOutcome::Failed) return result;
         result.binary = std::move(resolved.binary);
         result.fromCache = resolved.outcome != ShaderStoreOutcome::Compiled;
+        if (!result.fromCache && request.format == ShaderBinaryFormat::Dxil && request.target.starts_with(L"cs_")) {
+            std::string entry;  // HLSL names are ASCII.
+            for (const wchar_t c : request.entryPoint) entry += static_cast<char>(c);
+            result.warning = ComputeLocalArrayWarning(result.binary, request.sourceName, entry);
+        }
         if (request.keepInMemory) { std::scoped_lock lock(mutex_); memory_[key] = result; }
         return result;
     }

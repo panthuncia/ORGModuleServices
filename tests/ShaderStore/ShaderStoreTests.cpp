@@ -1690,6 +1690,282 @@ void TestClearAndTheProtectedSet() {
     CHECK(Held(fixture, keys) == "0001");
 }
 
+// The newest index slot, read and written by the format's rules (schema 2) and not by the store's own code, so these tests also
+// hold the format still for builds that read it.
+struct SavedIndex {
+#pragma pack(push, 1)
+    struct Header { uint32_t magic, schema; uint64_t saveCount, payloadSize; ShaderStoreHash payloadHash; };
+    struct File { uint32_t path; uint8_t exists; ShaderStoreHash hash; };
+    struct Variant { ShaderStoreHash key, root, compileKey; uint32_t set; uint8_t status, format; uint32_t lastUsed; };
+#pragma pack(pop)
+    fs::path slot;
+    Header header{};
+    uint32_t startCount{};
+    std::vector<std::string> paths;
+    std::vector<File> files;
+    std::vector<std::vector<uint32_t>> sets;
+    std::vector<std::pair<Variant, std::string>> variants;
+    std::string rest;  // packs and artifacts
+
+    explicit SavedIndex(const fs::path& cache) {
+        std::string data;
+        for (const auto* name : { "index.a", "index.b" }) {
+            const auto text = ReadFile(cache / name);
+            Header found{};
+            if (text.size() < sizeof(found)) continue;
+            std::memcpy(&found, text.data(), sizeof(found));
+            CHECK(found.magic == 0x58495353 && found.schema == 2 && found.payloadSize == text.size() - sizeof(found));
+            CHECK(HashShaderText(std::string_view(text).substr(sizeof(found))) == found.payloadHash);
+            if (!data.empty() && found.saveCount < header.saveCount) continue;
+            header = found; data = text; slot = cache / name;
+        }
+        CHECK(!data.empty());
+        size_t at = sizeof(header);
+        const auto take = [&](auto& value) { CHECK(data.size() - at >= sizeof(value)); std::memcpy(&value, data.data() + at, sizeof(value)); at += sizeof(value); };
+        const auto count = [&] { uint32_t value{}; take(value); return value; };
+        const auto text = [&] { const auto size = count(); CHECK(data.size() - at >= size); at += size; return data.substr(at - size, size); };
+        startCount = count();
+        paths.resize(count());
+        for (auto& path : paths) path = text();
+        files.resize(count());
+        for (auto& file : files) { take(file); CHECK(file.path < paths.size()); }
+        sets.resize(count());
+        for (auto& set : sets) {
+            set.resize(count());
+            for (auto& id : set) { take(id); CHECK(id < files.size()); }
+            CHECK(std::is_sorted(set.begin(), set.end()));  // The store finds a set by its sorted ids.
+        }
+        variants.resize(count());
+        for (auto& [variant, diagnostics] : variants) { take(variant); CHECK(variant.set < sets.size()); diagnostics = text(); }
+        rest = data.substr(at);
+    }
+
+    void Write() {
+        std::string payload;
+        const auto put = [&](const auto& value) { payload.append(reinterpret_cast<const char*>(&value), sizeof(value)); };
+        const auto count = [&](size_t value) { put(static_cast<uint32_t>(value)); };
+        put(startCount);
+        count(paths.size());
+        for (const auto& path : paths) { count(path.size()); payload += path; }
+        count(files.size());
+        for (const auto& file : files) put(file);
+        count(sets.size());
+        for (const auto& set : sets) { count(set.size()); for (const auto id : set) put(id); }
+        count(variants.size());
+        for (const auto& [variant, diagnostics] : variants) { put(variant); count(diagnostics.size()); payload += diagnostics; }
+        payload += rest;
+        header.payloadSize = payload.size();
+        header.payloadHash = HashShaderText(payload);
+        WriteFile(slot, std::string(reinterpret_cast<const char*>(&header), sizeof(header)) + payload);
+    }
+
+    // Every set is used by a variant, every file by a set and every path by a file.
+    bool Compact() const {
+        std::set<uint32_t> usedSets, usedFiles, usedPaths;
+        for (const auto& [variant, diagnostics] : variants) usedSets.insert(variant.set);
+        for (const auto& set : sets) usedFiles.insert(set.begin(), set.end());
+        for (const auto& file : files) usedPaths.insert(file.path);
+        return usedSets.size() == sets.size() && usedFiles.size() == files.size() && usedPaths.size() == paths.size();
+    }
+
+    // What a build that never dropped anything leaves: entries nothing uses, before and between the used ones.
+    void AddUnused(uint32_t count) {
+        paths.insert(paths.begin(), "shaders/removed.hlsli");
+        for (auto& file : files) ++file.path;
+        std::vector<File> old;
+        for (uint32_t i = 0; i < count; ++i) old.push_back({ 0, 1, HashShaderText("old" + std::to_string(i)) });
+        files.insert(files.begin(), old.begin(), old.end());
+        for (auto& set : sets) for (auto& id : set) id += count;
+        std::vector<std::vector<uint32_t>> grown;
+        for (uint32_t i = 0; i < count; ++i) grown.push_back({ i });
+        for (auto& set : sets) { grown.push_back(set); grown.push_back({ 0, set.empty() ? 1u : set.back() }); }
+        for (auto& [variant, diagnostics] : variants) variant.set = count + variant.set * 2;
+        sets = std::move(grown);
+    }
+};
+
+// Four variants: two read their own include besides the shared one, one looks for a file that is not there, one fails.
+const std::vector<Variant> kIndexed{ { "One.hlsl" }, { "Two.hlsl" }, { "Shadow.hlsl" }, { "Bad.hlsl" } };
+
+void WriteIndexed(const Fixture& fixture) {
+    WriteFile(fixture.shaders() / "Shared.hlsli", "shared 0\n");
+    WriteFile(fixture.shaders() / "OnlyOne.hlsli", "one 0\n");
+    WriteFile(fixture.shaders() / "OnlyTwo.hlsli", "two 0\n");
+    WriteFile(fixture.shaders() / "One.hlsl", "#include \"Shared.hlsli\"\n#include \"OnlyOne.hlsli\"\nroot one\n");
+    WriteFile(fixture.shaders() / "Two.hlsl", "#include \"Shared.hlsli\"\n#include \"OnlyTwo.hlsli\"\nroot two\n");
+    WriteFile(fixture.shaders() / "Shadow.hlsl", "#include \"Shared.hlsli\"\nroot shadow\n");
+    WriteFile(fixture.shaders() / "Bad.hlsl", "#include \"Shared.hlsli\"\ncompile_error\n");
+}
+
+// The search folder before the shaders' own holds nothing, so each include records a file that does not exist.
+std::vector<ShaderStoreResult> RunIndexed(ShaderStore& store, const Fixture& fixture) {
+    std::vector<ShaderStoreResult> results;
+    for (const auto& variant : kIndexed) results.push_back(Run(store, fixture, variant, { fixture.shaders() / "Local", fixture.shaders() }));
+    return results;
+}
+
+// A new store answers every variant from its record: nothing is preprocessed or compiled.
+void CheckIndexedIsWarm(const Fixture& fixture) {
+    Boot(fixture, [&](ShaderStore& store) {
+        const auto results = RunIndexed(store, fixture);
+        for (size_t i = 0; i + 1 < results.size(); ++i) CHECK(results[i].outcome == ShaderStoreOutcome::Hit);
+        CHECK(results.back().outcome == ShaderStoreOutcome::Failed && results.back().failureFromCache && results.back().diagnostics == "compile error");
+        CHECK(g_preprocesses == 0 && g_compiles == 0);
+        // The records still name their own files, by the renumbered ids.
+        std::set<std::string> read;
+        CHECK(store.ForEachDependency(VariantKeyOf(kIndexed[1]), [&](const fs::path& path) { read.insert(path.filename().string()); }));
+        CHECK(read == (std::set<std::string>{ "shared.hlsli", "onlytwo.hlsli" }));
+    });
+}
+
+// Each edit of a shared include gives every variant a new set. Only the last ones are saved.
+void TestSavedIndexHoldsOnlyUsedSets() {
+    Fixture fixture;
+    WriteIndexed(fixture);
+    Boot(fixture, [&](ShaderStore& store) {
+        for (int edit = 0; edit < 20; ++edit) {
+            WriteFile(fixture.shaders() / "Shared.hlsli", "shared " + std::to_string(edit) + "\n");
+            if (edit % 4 == 0) WriteFile(fixture.shaders() / "OnlyOne.hlsli", "one " + std::to_string(edit) + "\n");
+            store.BeginGeneration();
+            RunIndexed(store, fixture);
+            store.Flush();
+        }
+        CHECK(store.IndexInfo().dependencySets == 60);  // In memory they stay until the store closes.
+    });
+    const SavedIndex saved(fixture.cache());
+    CHECK(saved.Compact());
+    CHECK(saved.variants.size() == 4 && saved.sets.size() == 3 && saved.files.size() == 6 && saved.paths.size() == 6);
+    CheckIndexedIsWarm(fixture);
+    // A change is still found, and blamed on the right file.
+    WriteFile(fixture.shaders() / "OnlyTwo.hlsli", "two changed\n");
+    Boot(fixture, [&](ShaderStore& store) {
+        const auto results = RunIndexed(store, fixture);
+        CHECK(results[0].outcome == ShaderStoreOutcome::Hit && results[2].outcome == ShaderStoreOutcome::Hit);
+        CHECK(results[1].outcome == ShaderStoreOutcome::Compiled && results[1].changedFile == "shaders/onlytwo.hlsli");
+    });
+    // So is a file that did not exist.
+    WriteFile(fixture.shaders() / "Local" / "OnlyOne.hlsli", "local one\n");
+    Boot(fixture, [&](ShaderStore& store) {
+        const auto results = RunIndexed(store, fixture);
+        CHECK(results[0].outcome == ShaderStoreOutcome::Compiled && results[0].changedFile == "shaders/local/onlyone.hlsli");
+        CHECK(results[1].outcome == ShaderStoreOutcome::Hit);
+    });
+}
+
+// An index that kept every set, as builds before this wrote it: read, answered from, and saved without them. Nothing a
+// variant, an artifact or the protected set needs goes with them.
+void TestIndexWithUnusedSetsShrinks() {
+    Fixture fixture;
+    WriteIndexed(fixture);
+    Boot(fixture, [&](ShaderStore& store) {
+        CHECK(store.BeginProtectedSet());
+        RunIndexed(store, fixture);
+        CHECK(store.CommitProtectedSet(ShaderStoreProtect::Replace) == ShaderStoreProtectResult::Committed);
+    });
+    SavedIndex index(fixture.cache());
+    const auto before = index;
+    index.AddUnused(500);
+    index.Write();
+    CHECK(!SavedIndex(fixture.cache()).Compact());
+    // A read-only store reads it and leaves it alone.
+    auto readOnly = fixture.Options();
+    readOnly.readOnly = true;
+    Boot(readOnly, [&](ShaderStore& store) {
+        CHECK(store.IndexInfo().dependencySets == 506);
+        CHECK(RunIndexed(store, fixture)[0].outcome == ShaderStoreOutcome::Hit);
+    });
+    CHECK(SavedIndex(fixture.cache()).sets.size() == 506);
+    CheckIndexedIsWarm(fixture);
+    const SavedIndex after(fixture.cache());
+    CHECK(after.Compact());
+    CHECK(after.sets == before.sets && after.paths == before.paths && after.files.size() == before.files.size());
+    CHECK(after.variants.size() == before.variants.size());
+    Boot(fixture, [&](ShaderStore& store) {
+        const auto info = store.IndexInfo();
+        CHECK(info.dependencySets == 3 && info.artifacts == 3 && info.protectedArtifacts == 3 && info.protectedMissing == 0);
+    });
+    CheckIndexedIsWarm(fixture);
+}
+
+// The save that shrinks the index is cut short, or cannot be written: the other slot still answers everything.
+void TestShrinkingSaveCanFail() {
+    for (const bool torn : { true, false }) {
+        Fixture fixture;
+        WriteIndexed(fixture);
+        Boot(fixture, [&](ShaderStore& store) { RunIndexed(store, fixture); });
+        SavedIndex index(fixture.cache());
+        index.AddUnused(500);
+        index.Write();
+        const auto other = fixture.cache() / (index.slot.filename() == "index.a" ? "index.b" : "index.a");
+        std::error_code ec;
+        if (torn) {
+            Boot(fixture, [&](ShaderStore& store) { RunIndexed(store, fixture); });
+            CHECK(SavedIndex(fixture.cache()).slot == other);
+            const auto text = ReadFile(other);
+            WriteFile(other, text.substr(0, text.size() / 2));
+        } else {
+            fs::remove(other, ec);
+            fs::create_directories(other / "blocks the write");
+            Boot(fixture, [&](ShaderStore& store) {
+                RunIndexed(store, fixture);
+                store.Flush();
+                CHECK(store.IndexInfo().savedBytes == 0);
+            });
+            fs::remove_all(other, ec);
+        }
+        CheckIndexedIsWarm(fixture);
+        CHECK(SavedIndex(fixture.cache()).slot == other && SavedIndex(fixture.cache()).Compact());
+        CheckIndexedIsWarm(fixture);
+    }
+}
+
+// Saves run while other threads look up, build and record. Every state saved is whole, and so is the last.
+void TestSavesDuringLookups() {
+    Fixture fixture;
+    constexpr int kVariants = 64;
+    WriteFile(fixture.shaders() / "Shared.hlsli", "shared\n");
+    for (int i = 0; i < kVariants; ++i) {
+        WriteFile(fixture.shaders() / ("Own" + std::to_string(i) + ".hlsli"), "own 0\n");
+        WriteFile(fixture.shaders() / ("V" + std::to_string(i) + ".hlsl"), "#include \"Shared.hlsli\"\n#include \"Own" + std::to_string(i) + ".hlsli\"\n" + std::to_string(i) + "\n");
+    }
+    const auto runAll = [&](ShaderStore& store) {
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 8; ++t) {
+            threads.emplace_back([&, t] {
+                for (int i = 0; i < kVariants; ++i) {
+                    const int which = (i + t * 8) % kVariants;
+                    const auto result = Run(store, fixture, Variant{ "V" + std::to_string(which) + ".hlsl" });
+                    CHECK(result.outcome != ShaderStoreOutcome::Failed);
+                    CHECK(Text(result).find("\n" + std::to_string(which) + "\n") != std::string::npos);
+                }
+            });
+        }
+        for (auto& thread : threads) thread.join();
+    };
+    Boot(fixture, [&](ShaderStore& store) {
+        runAll(store);
+        std::atomic<bool> stop{};
+        std::thread saver([&] {
+            while (!stop) {
+                store.Flush();
+                CHECK(SavedIndex(fixture.cache()).Compact());
+            }
+        });
+        for (int edit = 1; edit <= 10; ++edit) {
+            for (int i = edit; i < kVariants; i += 3) WriteFile(fixture.shaders() / ("Own" + std::to_string(i) + ".hlsli"), "own " + std::to_string(edit) + "\n");
+            store.BeginGeneration();
+            runAll(store);
+        }
+        stop = true;
+        saver.join();
+    });
+    Boot(fixture, [&](ShaderStore& store) {
+        CHECK(store.IndexInfo().dependencySets == kVariants);
+        runAll(store);
+        CHECK(g_preprocesses == 0 && g_compiles == 0);
+    });
+}
+
 // The startup cost of an index the size of the game's, about 7,000 artifacts. Printed, not checked.
 void TestIndexLoadTimeAtGameSize() {
     Fixture fixture;
@@ -1774,6 +2050,10 @@ int main() {
     TestOnlyTheOwnerProtects();
     TestProtectedSetWriteFailure();
     TestClearAndTheProtectedSet();
+    TestSavedIndexHoldsOnlyUsedSets();
+    TestIndexWithUnusedSetsShrinks();
+    TestShrinkingSaveCanFail();
+    TestSavesDuringLookups();
     TestIndexLoadTimeAtGameSize();
     std::puts("ShaderStore tests passed");
     return 0;

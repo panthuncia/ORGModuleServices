@@ -808,29 +808,64 @@ struct ShaderStore::Impl {
         });
     }
 
-    // Holds tableMutex shared.
-    std::string SerializeIndex() const {
-        Writer writer;
-        writer.Value(startCount);
-        writer.Value(static_cast<uint32_t>(paths.size()));
-        for (const auto& path : paths) writer.Text(path);
-        writer.Value(static_cast<uint32_t>(files.size()));
-        for (const auto& file : files) {
-            writer.Value(file.pathId);
-            writer.Value(static_cast<uint8_t>(file.exists));
-            writer.Value(file.hash);
+    // Which entries of a table are saved, and their ids in the saved index.
+    struct SavedIds {
+        static constexpr uint32_t kUnused = ~0u;
+        explicit SavedIds(size_t size) : ids(size, kUnused) {}
+        void Use(uint32_t id) { ids[id] = 0; }
+        // Numbers the used entries in their old order, so a sorted list of old ids gives a sorted list of new ones.
+        void Assign() {
+            for (auto& id : ids)
+                if (id != kUnused) id = count++;
         }
-        writer.Value(static_cast<uint32_t>(sets.size()));
-        for (const auto& set : sets) {
-            writer.Value(static_cast<uint32_t>(set.files.size()));
-            for (const auto id : set.files) writer.Value(id);
+        bool Used(size_t id) const { return ids[id] != kUnused; }
+        std::vector<uint32_t> ids;
+        uint32_t count{};
+    };
+
+    // Writes only the dependency sets that a variant uses, and the files and paths those name. A variant whose sources changed
+    // gets a new set, and nothing else ever drops its old one. This drops them from the saved index alone: the tables in memory
+    // only grow until the store closes, so ids that lookups and builds hold stay valid. Holds tableMutex shared.
+    std::string SerializeIndex() const {
+        SavedIds savedSets(sets.size()), savedFiles(files.size()), savedPaths(paths.size());
+        for (const auto& [key, variant] : variants) savedSets.Use(variant.dependencySet);
+        size_t entries = 0;
+        for (size_t i = 0; i < sets.size(); ++i) {
+            if (!savedSets.Used(i)) continue;
+            entries += sets[i].files.size();
+            for (const auto id : sets[i].files) savedFiles.Use(id);
+        }
+        for (size_t i = 0; i < files.size(); ++i)
+            if (savedFiles.Used(i)) savedPaths.Use(files[i].pathId);
+        savedSets.Assign();
+        savedFiles.Assign();
+        savedPaths.Assign();
+
+        Writer writer;
+        writer.bytes.reserve(entries * sizeof(uint32_t) + (variants.size() + artifacts.size()) * 80);
+        writer.Value(startCount);
+        writer.Value(savedPaths.count);
+        for (size_t i = 0; i < paths.size(); ++i)
+            if (savedPaths.Used(i)) writer.Text(paths[i]);
+        writer.Value(savedFiles.count);
+        for (size_t i = 0; i < files.size(); ++i) {
+            if (!savedFiles.Used(i)) continue;
+            writer.Value(savedPaths.ids[files[i].pathId]);
+            writer.Value(static_cast<uint8_t>(files[i].exists));
+            writer.Value(files[i].hash);
+        }
+        writer.Value(savedSets.count);
+        for (size_t i = 0; i < sets.size(); ++i) {
+            if (!savedSets.Used(i)) continue;
+            writer.Value(static_cast<uint32_t>(sets[i].files.size()));
+            for (const auto id : sets[i].files) writer.Value(savedFiles.ids[id]);
         }
         writer.Value(static_cast<uint32_t>(variants.size()));
         for (const auto& [key, variant] : variants) {
             writer.Value(key);
             writer.Value(variant.rootHash);
             writer.Value(variant.compileKey);
-            writer.Value(variant.dependencySet);
+            writer.Value(savedSets.ids[variant.dependencySet]);
             writer.Value(static_cast<uint8_t>(variant.status));
             writer.Value(variant.format);
             writer.Value(variant.lastUsedStart.load(std::memory_order_relaxed));

@@ -24,7 +24,8 @@
 //     comment edits, inactive code, reverted edits and variants that compile to the same thing.
 //  3. Otherwise compile, and save the result.
 //
-// The index only speeds up step 1. Losing it costs preprocessing, never a compile.
+// The index only speeds up step 1. Losing it costs preprocessing, never a compile. Each save writes only the file lists that a
+// variant's record uses, so edits do not make it grow: what older sources read is gone at the next start.
 //
 // Artifacts are zstd-compressed records appended to a few large pack files. The index says where each
 // one is, and a start reads only what was appended after the last save, so a killed process loses
