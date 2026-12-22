@@ -120,5 +120,19 @@ int main() {
     const auto keyA = compiler.BuildKey(request), keyB = compiler.BuildKey(request);
     CHECK(keyA != 0 && keyA == keyB);
     if (compiler.Available()) { auto artifact = compiler.Compile(request); if (!artifact) std::fprintf(stderr, "%s\n", artifact.diagnostics.c_str()); CHECK(artifact); }
+    if (compiler.Available()) {
+        // The inspector sees each result once: the compile, not the memory-cache hit after it. It may compile a changed request.
+        org::services::ShaderCompiler inspected;
+        int plain = 0, debug = 0, wrong = 0;
+        inspected.Inspect([&](const org::services::ShaderCompileRequest& seen, const org::services::ShaderArtifact& artifact) {
+            wrong += !artifact || seen.transform;
+            ++(seen.debugInfo ? debug : plain);
+            if (seen.debugInfo) return;
+            auto again = seen; again.debugInfo = true;
+            wrong += !inspected.CompileHere(std::move(again));
+        });
+        CHECK(inspected.CompileHere(request)); CHECK(inspected.CompileHere(request));
+        CHECK(plain == 1 && debug == 1 && wrong == 0);
+    }
 #endif
 }
