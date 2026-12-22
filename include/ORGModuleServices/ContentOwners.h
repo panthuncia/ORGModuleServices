@@ -46,8 +46,8 @@ public:
     void Set(const void* target, std::uint64_t offset, std::uint64_t bytes, std::span<const std::shared_ptr<const void>> owners);
 
     /**
-     * @brief One owner holding all current and recently replaced owners, made by seal. Rebuilt only after a change;
-     * otherwise the last snapshot is returned and seal is not called. Null before the first change or when seal returns null.
+     * @brief One owner holding all current and recently replaced owners, made by seal. Rebuilt only after a change, and once
+     * after a snapshot that held replaced owners; otherwise the last snapshot is returned and seal is not called. Null before the first change or when seal returns null.
      */
     std::shared_ptr<const void> Snapshot(const Seal& seal);
     /** @brief The same snapshot, its owners handed to seal as two lists. */

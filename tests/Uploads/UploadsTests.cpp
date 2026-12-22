@@ -169,7 +169,11 @@ int TestReplacedBinding() {
     lists = ListsOf(content);
     CHECK(Same(lists.active, {next, sampler}));
     CHECK(Same(lists.retiring, {texture})); // not the sampler, which the bytes still name
-    // One snapshot only.
+    // One snapshot only, though nothing changes any more.
+    lists = ListsOf(content);
+    CHECK(Same(lists.active, {next, sampler}) && lists.retiring.empty());
+    lists = ListsOf(content);
+    CHECK(lists.active.empty() && lists.retiring.empty());
     content.Set(&target, 64, 4, Owners{next});
     lists = ListsOf(content);
     CHECK(Same(lists.active, {next, next, sampler}) && lists.retiring.empty());
