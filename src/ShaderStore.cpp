@@ -44,6 +44,10 @@ constexpr uint32_t kRecordMagic = 0x52435353;  // "SSCR"
 // Bump when the meaning of a key or of any file format changes. 2: pack files of zstd records.
 constexpr uint32_t kSchema = 2;
 constexpr const char* kIndexSlots[2] = { "index.a", "index.b" };
+constexpr uint32_t kProtectedMagic = 0x54505353;  // "SSPT"
+// The protected set's own format. It is apart from kSchema, since the set's keys mean nothing else to the other files.
+constexpr uint32_t kProtectedSchema = 1;
+constexpr const char* kProtectedSlots[2] = { "protected.a", "protected.b" };
 constexpr const char* kPackFolder = "packs";
 // A remembered failure keeps the start of its message. One broken header can fail thousands of variants.
 constexpr size_t kMaxRememberedDiagnostics = 4096;
@@ -57,9 +61,10 @@ struct HashOf {
 ShaderStoreHash ToHash(XXH128_hash_t hash) noexcept { return { hash.high64, hash.low64 }; }
 
 #pragma pack(push, 1)
-struct IndexHeader {
-    uint32_t magic{ kIndexMagic };
-    uint32_t schema{ kSchema };
+// The start of an index slot or a protected set slot.
+struct SlotHeader {
+    uint32_t magic{};
+    uint32_t schema{};
     uint64_t saveCount{};
     uint64_t payloadSize{};
     ShaderStoreHash payloadHash;
@@ -140,6 +145,55 @@ bool ReadWholeFile(const fs::path& path, std::string& out) {
     stream.seekg(0);
     return out.empty() || static_cast<bool>(stream.read(out.data(), static_cast<std::streamsize>(out.size())));
 }
+
+// A file kept in two slots, written in turn. A torn write fails the hash check, and the other slot is used. There is no rename.
+struct SlotFile {
+    const char* const (&names)[2];
+    uint32_t magic{};
+    uint32_t schema{};
+    int next{};            // The slot the next write goes to: the older one.
+    uint64_t saveCount{};  // The newest slot's.
+
+    // The newest payload that passes its check and that parse accepts. False if there is none.
+    template <typename Parse> bool Load(const fs::path& directory, Parse&& parse) {
+        struct Slot { int index; std::string data; uint64_t saveCount; };
+        std::vector<Slot> slots;
+        for (int slot = 0; slot < 2; ++slot) {
+            std::string data;
+            if (!ReadWholeFile(directory / names[slot], data) || data.size() < sizeof(SlotHeader)) continue;
+            SlotHeader header{};
+            std::memcpy(&header, data.data(), sizeof(header));
+            const std::string_view payload(data.data() + sizeof(header), data.size() - sizeof(header));
+            if (header.magic != magic || header.schema != schema || header.payloadSize != payload.size() || !(HashShaderText(payload) == header.payloadHash)) continue;
+            slots.push_back({ slot, std::move(data), header.saveCount });
+        }
+        std::sort(slots.begin(), slots.end(), [](const Slot& a, const Slot& b) { return a.saveCount > b.saveCount; });
+        for (const auto& slot : slots) {
+            if (!parse(std::string_view(slot.data).substr(sizeof(SlotHeader)))) continue;
+            next = 1 - slot.index;
+            saveCount = slot.saveCount;
+            return true;
+        }
+        return false;
+    }
+
+    // False if the write failed. The other slot is still good then, and the next write goes to the same one.
+    bool Write(const fs::path& directory, std::string_view payload) {
+        SlotHeader header{};
+        header.magic = magic;
+        header.schema = schema;
+        header.saveCount = ++saveCount;
+        header.payloadSize = payload.size();
+        header.payloadHash = HashShaderText(payload);
+        std::ofstream stream(directory / names[next], std::ios::binary | std::ios::trunc);
+        stream.write(reinterpret_cast<const char*>(&header), sizeof(header));
+        stream.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        stream.close();
+        if (!stream) return false;
+        next = 1 - next;
+        return true;
+    }
+};
 
 ShaderStoreHash RecordHash(const RecordHeader& header, std::span<const std::byte> stored) noexcept {
     XXH3_state_t state;
@@ -555,6 +609,7 @@ struct ShaderStore::Impl {
             ClaimIndex();
             auto start = std::chrono::steady_clock::now();
             LoadIndex();
+            LoadProtectedSet();
             indexLoadMicroseconds = MicrosecondsSince(start);
             start = std::chrono::steady_clock::now();
             OpenPacks();
@@ -745,28 +800,12 @@ struct ShaderStore::Impl {
     }
 
     void LoadIndex() {
-        // Try the newest slot first. The other slot is the fallback if the newest is damaged.
-        struct Slot { int index; std::string data; uint64_t saveCount; };
-        std::vector<Slot> slots;
-        for (int slot = 0; slot < 2; ++slot) {
-            std::string data;
-            if (!ReadWholeFile(options.cacheDirectory / kIndexSlots[slot], data) || data.size() < sizeof(IndexHeader)) continue;
-            IndexHeader header{};
-            std::memcpy(&header, data.data(), sizeof(header));
-            const std::string_view payload(data.data() + sizeof(header), data.size() - sizeof(header));
-            if (header.magic != kIndexMagic || header.schema != kSchema || header.payloadSize != payload.size() || !(HashShaderText(payload) == header.payloadHash)) continue;
-            slots.push_back({ slot, std::move(data), header.saveCount });
-        }
-        std::sort(slots.begin(), slots.end(), [](const Slot& a, const Slot& b) { return a.saveCount > b.saveCount; });
         std::unique_lock lock(tableMutex);
-        for (const auto& slot : slots) {
-            if (ParseIndex(std::string_view(slot.data).substr(sizeof(IndexHeader)))) {
-                nextSlot = 1 - slot.index;
-                saveCount = slot.saveCount;
-                return;
-            }
+        indexFile.Load(options.cacheDirectory, [&](std::string_view payload) {
+            if (ParseIndex(payload)) return true;
             ResetTables();
-        }
+            return false;
+        });
     }
 
     // Holds tableMutex shared.
@@ -822,31 +861,22 @@ struct ShaderStore::Impl {
         return std::move(writer.bytes);
     }
 
-    // Writes over the older slot. There is no rename. A torn write fails the hash check on load, and the other slot is used.
-    void Save() {
-        if (!Writable()) return;
+    // False if the index changed and could not be written.
+    bool Save() {
+        if (!Writable()) return true;
         std::scoped_lock saving(saveMutex);
         std::string payload;
         {
             std::shared_lock lock(tableMutex);
-            if (!dirty.exchange(false)) return;
+            if (!dirty.exchange(false)) return true;
             payload = SerializeIndex();
         }
-        IndexHeader header{};
-        header.saveCount = ++saveCount;
-        header.payloadSize = payload.size();
-        header.payloadHash = HashShaderText(payload);
-        const auto path = options.cacheDirectory / kIndexSlots[nextSlot];
-        std::ofstream stream(path, std::ios::binary | std::ios::trunc);
-        stream.write(reinterpret_cast<const char*>(&header), sizeof(header));
-        stream.write(payload.data(), static_cast<std::streamsize>(payload.size()));
-        stream.close();
-        if (stream) {
-            nextSlot = 1 - nextSlot;
-            savedBytes.store(sizeof(header) + payload.size(), std::memory_order_relaxed);
-        } else {
-            dirty = true;  // Try again next time. The other slot is still good.
+        if (indexFile.Write(options.cacheDirectory, payload)) {
+            savedBytes.store(sizeof(SlotHeader) + payload.size(), std::memory_order_relaxed);
+            return true;
         }
+        dirty = true;  // Try again next time. The other slot is still good.
+        return false;
     }
 
     // The periodic save, on the host's scheduler (ShaderStoreOptions::scheduleAfter). Each save schedules the next. A refused
@@ -860,6 +890,73 @@ struct ShaderStore::Impl {
             live->Save();
             ScheduleSave(live);
         });
+    }
+
+    // --- Protected set -----------------------------------------------------------------------------------------
+
+    void LoadProtectedSet() {
+        std::unique_lock lock(tableMutex);
+        protectedFile.Load(options.cacheDirectory, [&](std::string_view payload) {
+            Reader reader(payload);
+            protectedKeys.clear();
+            const auto count = reader.Count(sizeof(ShaderStoreHash));
+            protectedKeys.reserve(count);
+            for (uint32_t i = 0; i < count && !reader.failed; ++i) protectedKeys.insert(reader.Value<ShaderStoreHash>());
+            if (reader.failed) protectedKeys.clear();
+            return !reader.failed;
+        });
+    }
+
+    bool BeginProtectedSet() {
+        if (!Writable()) return false;
+        std::scoped_lock lock(collectMutex);
+        if (collecting) return false;
+        collected.clear();
+        collecting = true;
+        return true;
+    }
+
+    void DiscardProtectedSet() {
+        std::scoped_lock lock(collectMutex);
+        collected.clear();
+        collecting = false;
+    }
+
+    // By variant, so that a variant built again from changed sources gives only its last artifact.
+    void Collect(const ShaderStoreHash& variantKey, const ShaderStoreResult& result) {
+        if (result.outcome == ShaderStoreOutcome::Failed || !collecting) return;
+        std::scoped_lock lock(collectMutex);
+        if (collecting) collected.insert_or_assign(variantKey, result.compileKey);
+    }
+
+    ShaderStoreProtectResult CommitProtectedSet(ShaderStoreProtect mode) {
+        std::scoped_lock committing(protectMutex);
+        std::unordered_map<ShaderStoreHash, ShaderStoreHash, HashOf> taken;
+        {
+            std::scoped_lock lock(collectMutex);
+            if (!collecting) return ShaderStoreProtectResult::NotCollecting;
+            collecting = false;
+            taken.swap(collected);
+        }
+        if (taken.empty()) return ShaderStoreProtectResult::Empty;
+        std::unordered_set<ShaderStoreHash, HashOf> keys;
+        {
+            std::shared_lock lock(tableMutex);
+            if (mode == ShaderStoreProtect::Add) keys = protectedKeys;
+            for (const auto& [variant, key] : taken) {
+                if (!artifacts.contains(key)) return ShaderStoreProtectResult::ArtifactMissing;
+                keys.insert(key);
+            }
+        }
+        // The variants' records first: a protected artifact without its record costs a preprocess on its next request.
+        if (!Save()) return ShaderStoreProtectResult::WriteFailed;
+        Writer writer;
+        writer.Value(static_cast<uint32_t>(keys.size()));
+        for (const auto& key : keys) writer.Value(key);
+        if (!protectedFile.Write(options.cacheDirectory, writer.bytes)) return ShaderStoreProtectResult::WriteFailed;
+        std::unique_lock lock(tableMutex);
+        protectedKeys = std::move(keys);
+        return ShaderStoreProtectResult::Committed;
     }
 
     // --- Packs -------------------------------------------------------------------------------------------------
@@ -1047,6 +1144,7 @@ struct ShaderStore::Impl {
     }
 
     // Runs once at startup, before any request. Drops entries from the table; Compact then frees their bytes.
+    // Protected artifacts are no candidates, and the limit is for the others alone.
     void Evict() {
         if (!Writable()) return;
         struct Candidate { ShaderStoreHash key; uint64_t bytes; uint32_t lastUsedStart; bool referenced; uint32_t pack; uint64_t offset; };
@@ -1060,6 +1158,7 @@ struct ShaderStore::Impl {
         candidates.reserve(artifacts.size());
         uint64_t total = 0;
         for (const auto& [key, entry] : artifacts) {
+            if (protectedKeys.contains(key)) continue;
             const auto found = lastUsed.find(key);
             candidates.push_back({ key, entry.RecordBytes(), found == lastUsed.end() ? 0u : found->second, found != lastUsed.end(), entry.pack, entry.offset });
             total += entry.RecordBytes();
@@ -1088,12 +1187,16 @@ struct ShaderStore::Impl {
     }
 
     // Runs once at startup, after Evict. A pack that is more than half dead bytes (removed, evicted or replaced
-    // records, or a torn tail) has its live records copied to the newest pack, and is deleted. Over the size limit,
-    // the packs with the most dead bytes go too, until what is left fits.
+    // records, or a torn tail) has its live records copied to the newest pack, and is deleted. Over the size limit
+    // (protected records aside), the packs with the most dead bytes go too, until what is left fits.
     void Compact() {
         if (!Writable()) return;
         std::map<uint32_t, uint64_t> live;
-        for (const auto& [key, entry] : artifacts) live[entry.pack] += entry.RecordBytes();
+        uint64_t protectedBytes = 0;
+        for (const auto& [key, entry] : artifacts) {
+            live[entry.pack] += entry.RecordBytes();
+            if (protectedKeys.contains(key)) protectedBytes += entry.RecordBytes();
+        }
         struct Candidate { uint32_t id; uint64_t used; uint64_t dead; };
         std::vector<Candidate> candidates;
         uint64_t disk = 0;
@@ -1109,7 +1212,7 @@ struct ShaderStore::Impl {
         std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) { return a.dead > b.dead; });
         for (const auto& candidate : candidates) {
             const bool mostlyDead = candidate.dead > 0 && candidate.dead * 2 > candidate.used;
-            const bool overLimit = candidate.dead > 0 && left > options.maxBytes;
+            const bool overLimit = candidate.dead > 0 && left > protectedBytes && left - protectedBytes > options.maxBytes;
             if (!mostlyDead && !overLimit) continue;
             victims.push_back(candidate.id);
             left -= candidate.dead;
@@ -1192,6 +1295,12 @@ struct ShaderStore::Impl {
     };
 
     ShaderStoreResult Resolve(const ShaderVariantRequest& request) {
+        auto result = ResolveVariant(request);
+        Collect(request.variantKey, result);
+        return result;
+    }
+
+    ShaderStoreResult ResolveVariant(const ShaderVariantRequest& request) {
         ShaderStoreResult result;
         // The root: generated bytes from the caller, or the file as the snapshot sees it.
         std::shared_ptr<const ShaderSourceFile> rootFile;
@@ -1345,13 +1454,19 @@ struct ShaderStore::Impl {
 
     std::atomic<bool> dirty{};
     std::mutex saveMutex;
-    int nextSlot{};
-    uint64_t saveCount{};
+    SlotFile indexFile{ kIndexSlots, kIndexMagic, kSchema };  // Guarded by saveMutex after startup.
     std::atomic<uint64_t> savedBytes{};
     bool ownsIndex{};
 #if defined(_WIN32)
     HANDLE indexMutex{};
 #endif
+
+    std::unordered_set<ShaderStoreHash, HashOf> protectedKeys;  // Artifact keys. Guarded by tableMutex.
+    std::mutex protectMutex;                                    // Held for a whole commit. Taken before every other mutex.
+    SlotFile protectedFile{ kProtectedSlots, kProtectedMagic, kProtectedSchema };  // Guarded by protectMutex after startup.
+    std::mutex collectMutex;  // Guards collected and changes to collecting.
+    std::atomic<bool> collecting{};
+    std::unordered_map<ShaderStoreHash, ShaderStoreHash, HashOf> collected;  // Variant key to artifact key.
 
     std::mutex compilingMutex;
     std::condition_variable compilingDone;
@@ -1368,6 +1483,9 @@ ShaderStoreResult ShaderStore::Resolve(const ShaderVariantRequest& request) { re
 void ShaderStore::BeginGeneration() { impl_->snapshot.BeginGeneration(); }
 uint64_t ShaderStore::Generation() const { return impl_->snapshot.Generation(); }
 void ShaderStore::Flush() { impl_->Save(); }
+bool ShaderStore::BeginProtectedSet() { return impl_->BeginProtectedSet(); }
+ShaderStoreProtectResult ShaderStore::CommitProtectedSet(ShaderStoreProtect mode) { return impl_->CommitProtectedSet(mode); }
+void ShaderStore::DiscardProtectedSet() { impl_->DiscardProtectedSet(); }
 bool ShaderStore::OwnsIndex() const noexcept { return impl_->Writable(); }
 
 bool ShaderStore::Persistent() const noexcept { return impl_->options.persistent; }
@@ -1417,6 +1535,12 @@ ShaderStoreIndexInfo ShaderStore::IndexInfo() const {
     for (const auto& [key, entry] : impl_->artifacts) {
         info.storedBytes += entry.storedSize;
         info.rawBytes += entry.rawSize;
+    }
+    for (const auto& key : impl_->protectedKeys) {
+        const auto found = impl_->artifacts.find(key);
+        if (found == impl_->artifacts.end()) { ++info.protectedMissing; continue; }
+        ++info.protectedArtifacts;
+        info.protectedBytes += found->second.RecordBytes();
     }
     return info;
 }
@@ -1491,6 +1615,11 @@ void ShaderStore::ClearIndex() {
 
 void ShaderStore::Clear() {
     std::vector<fs::path> remove;
+    std::scoped_lock protecting(impl_->protectMutex);
+    {
+        std::scoped_lock lock(impl_->collectMutex);
+        impl_->collected.clear();
+    }
     {
         std::scoped_lock appending(impl_->appendMutex);
         std::unique_lock lock(impl_->tableMutex);
@@ -1502,6 +1631,7 @@ void ShaderStore::Clear() {
         impl_->packs.clear();
         impl_->retiredPacks.clear();
         impl_->activePack.reset();
+        impl_->protectedKeys.clear();
         impl_->dirty = true;
     }
     // Another process's packs are not this one's to delete.
@@ -1509,6 +1639,7 @@ void ShaderStore::Clear() {
     std::error_code ec;
     for (const auto& path : remove) fs::remove(path, ec);
     for (const auto* slot : kIndexSlots) fs::remove(impl_->options.cacheDirectory / slot, ec);
+    for (const auto* slot : kProtectedSlots) fs::remove(impl_->options.cacheDirectory / slot, ec);
 }
 
 }  // namespace org::services

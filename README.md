@@ -96,7 +96,10 @@ must do that in its nonblocking acceptance predicate before claiming native work
 `ORGModuleServices::ShaderStore` is a persistent shader cache that needs no renderer, RHI or compiler. A saved shader
 is used only when every file it read last time still has the same contents, so file times do not matter and a
 rebuild has a stated reason. `ShaderCompiler` uses it for DXC, and a host can give it other compilers through
-`ShaderVariantBuild`. Tests: `tests/ShaderStore` (engine, with a fake compiler) and `tests/Services` (real DXC).
+`ShaderVariantBuild`. At startup the store evicts down to a size limit, least recently used first. A host that builds a known
+set of variants ahead of time protects them with `BeginProtectedSet`, the requests, then `CommitProtectedSet`: they are
+never evicted and do not count towards the limit, until a later commit replaces the set. A collection that is not committed
+changes nothing. Tests: `tests/ShaderStore` (engine, with a fake compiler) and `tests/Services` (real DXC).
 
 ## Shader slots and module shader roots
 
