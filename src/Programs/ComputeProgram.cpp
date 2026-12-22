@@ -67,6 +67,8 @@ LiveRebuild RebuildCompute(std::weak_ptr<const ComputeProgram> weakProgram, rhi:
                 const ShaderArtifact& artifact) {
                 if (!artifact)
                     return done({ .error = std::format("{} build ({}) failed:\n{}", ShaderFormatName(build::Format()), entry, artifact.diagnostics.substr(0, 2000)) });
+                if (!artifact.warning.empty())
+                    build::Log(ProgramLogLevel::Warning, artifact.warning);
                 const std::uint64_t fingerprint = build::HashBinary(artifact.binary);
                 if (fingerprint == request.fingerprint && !request.force)
                     return done({ .fingerprint = fingerprint });
@@ -160,6 +162,8 @@ std::shared_ptr<const ComputeProgram> ComputeProgram::Load(rhi::Device device, c
             std::format("{} build of {} ({}) failed:\n{}", ShaderFormatName(build::Format()), desc.source, entry, artifact.diagnostics.substr(0, 2000)));
         return {};
     }
+    if (!artifact.warning.empty())
+        build::Log(ProgramLogLevel::Warning, artifact.warning);
 
     auto program = std::make_shared<ComputeProgram>();
     program->constantWords = desc.constantWords;

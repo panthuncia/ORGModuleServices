@@ -24,11 +24,16 @@
 //     comment edits, inactive code, reverted edits and variants that compile to the same thing.
 //  3. Otherwise compile, and save the result.
 //
-// The index only speeds up step 1. Losing it costs preprocessing, never a compile.
+// The index only speeds up step 1. Losing it costs preprocessing, never a compile. Each save writes only the file lists that a
+// variant's record uses, so edits do not make it grow: what older sources read is gone at the next start.
 //
 // Artifacts are zstd-compressed records appended to a few large pack files. The index says where each
 // one is, and a start reads only what was appended after the last save, so a killed process loses
 // nothing it finished writing. docs/development/shader-cache.md in Community Shaders has the layout.
+//
+// Startup evicts down to a size limit, least recently used first. A host that builds a known set of variants ahead of time
+// protects them from that: BeginProtectedSet, the requests, CommitProtectedSet. The set is a list of artifact keys in its own
+// files beside the index (protected.a and protected.b), which a build without this feature neither reads nor writes.
 namespace org::services {
 
 struct ShaderStoreHash {
@@ -173,7 +178,8 @@ struct ShaderStoreStats {
 struct ShaderStoreIndexInfo {
     uint64_t variants{}, dependencySets{}, dependencyEntries{}, files{}, savedBytes{};
     // What startup found and did. artifactBytesAtStart counts the stored (compressed) records, which is what
-    // maxBytes limits. overCapBytes is what stayed over maxBytes because recent starts used it.
+    // maxBytes limits, with the protected ones, which it does not. overCapBytes is what stayed over maxBytes, protected
+    // artifacts aside, because recent starts used it.
     uint64_t artifactsAtStart{}, artifactBytesAtStart{}, artifactsEvicted{}, overCapBytes{};
     // The pack files at startup: how many, their bytes on disk, and the artifacts found past the saved index,
     // which a killed process appended.
@@ -187,6 +193,23 @@ struct ShaderStoreIndexInfo {
     uint64_t indexLoadMicroseconds{}, packScanMicroseconds{}, compactMicroseconds{};
     // The artifacts now: how many, their stored bytes, and their bytes before compression.
     uint64_t artifacts{}, storedBytes{}, rawBytes{};
+    // The protected set now: its artifacts the store holds, their stored records' bytes (which maxBytes does not limit), and
+    // its artifacts the store lacks (damaged, removed or evicted by a build without protected sets). A missing one is
+    // protected again once a request rebuilds it.
+    uint64_t protectedArtifacts{}, protectedBytes{}, protectedMissing{};
+};
+
+enum class ShaderStoreProtect : uint8_t {
+    Replace,  // The collected artifacts become the protected set. The ones only the old set had are evictable again.
+    Add,      // The collected artifacts join the protected set. Nothing leaves it.
+};
+
+enum class ShaderStoreProtectResult : uint8_t {
+    Committed,
+    NotCollecting,    // No BeginProtectedSet succeeded before this.
+    Empty,            // No request gave an artifact.
+    ArtifactMissing,  // The store no longer has a collected artifact, or could not write it (a full disk).
+    WriteFailed,      // The index or the set could not be written.
 };
 
 struct ShaderStoreOptions {
@@ -194,7 +217,7 @@ struct ShaderStoreOptions {
     std::filesystem::path sourceRoot;
     std::filesystem::path cacheDirectory;
     // Evict down to this size at startup. Anything used in the last keepGenerations starts is kept even over this size:
-    // evicting a live shader would rebuild it on every start.
+    // evicting a live shader would rebuild it on every start. The protected set is kept too, and does not count towards this size.
     uint64_t maxBytes{ 4ull << 30 };
     uint32_t keepGenerations{ 3 };
     // How often a changed index is saved, through scheduleAfter. Zero saves only on Flush and in the destructor, for tests.
@@ -230,6 +253,18 @@ public:
     // Saves the index now if it changed. Call this when a batch of compiles ends.
     void Flush();
 
+    // Starts collecting the artifact of every request that ends well from now on, hits included, on any thread. Call it before
+    // the first request that must count: earlier ones do not. If a variant is requested again after its sources changed, only
+    // its last artifact is collected. False, and nothing starts, while another collection runs or when this store may not
+    // write (OwnsIndex).
+    bool BeginProtectedSet();
+    // Ends the collection and protects what it holds. Call it once every request of the batch has returned, and only if the
+    // batch was complete: this is the host's statement that the set is whole. The change is all or nothing. On any result but
+    // Committed, and if the process dies first, the protected set stays as it was. Either way the collection is over.
+    ShaderStoreProtectResult CommitProtectedSet(ShaderStoreProtect mode);
+    // Ends the collection and forgets it. The protected set stays as it was.
+    void DiscardProtectedSet();
+
     // Calls fn with the absolute path of each file the variant read, for hot reload. False if there is no record.
     bool ForEachDependency(const ShaderStoreHash& variantKey, const std::function<void(const std::filesystem::path&)>& fn) const;
 
@@ -253,9 +288,9 @@ public:
     // Removes one artifact, for one the host could not use (a device rejected it). The next request builds it again.
     // Its bytes stay in the pack until compaction.
     void RemoveArtifact(const ShaderStoreHash& compileKey);
-    // Removes every artifact and the index.
+    // Removes every artifact, the index and the protected set. A running collection starts over.
     void Clear();
-    // Removes only the variant records. The next start preprocesses but does not compile.
+    // Removes only the variant records. The next start preprocesses but does not compile. The protected set stays.
     void ClearIndex();
 
 private:

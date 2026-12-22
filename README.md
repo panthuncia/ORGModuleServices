@@ -10,6 +10,7 @@ Provided services:
 - DXIL targets by default and optional SPIR-V targets through `ORG_MODULE_SERVICES_ENABLE_VULKAN`.
 - One-shot asynchronous pipeline builds (`BuildPipeline`) and live pipeline slots for hot reload, with pinned versions and retirement (`PipelineRegistry`). Graph builds that pin a generation, carried in a recording tag (`PipelinePins`, `VersionFor`).
 - Stage reflection (`ShaderReflection.h`): inputs, used bindings, constant buffer members and outputs of DXC's SPIR-V (read word by word) and DXIL (through the loaded dxcompiler.dll, on Windows), with DXIL registers shifted onto the host's SPIR-V binding numbers; constant buffers with member sizes and array lengths, and SPIR-V stage variables with their shape, interpolation and built-in flag. Fragment facts for early depth tests from either format (`DxilFragment`, `SpirvFragment`). Tests: `tests/Reflection`.
+- Local array check (`ShaderReflection.h`): `ComputeLocalArrayWarning` measures the local arrays of a compute shader's optimized DXIL and names those over `kComputeLocalArrayWarningBytes` (4 KB for each thread), which can remove the device on some drivers. `ShaderCompiler` runs it on each real compile (`ShaderArtifact::warning`), never on a cache hit. `ORGShaderLocalArrays <store folder>` (`tools/`, option `ORG_MODULE_SERVICES_BUILD_TOOLS`) reports what a shader store already holds. SPIR-V is not measured.
 - A pipeline census (`PipelineCensus.h`): the pipelines and stages a host made, as CSV for a capture, with a check of each SPIR-V fragment stage against its pipeline's depth state.
 - Runtime-compiled programs (`Programs/`): `ComputeProgram` (a `ComputeKernel`) and `RasterProgram`, built from HLSL by
   the shader compiler into live pipeline slots, and `ProgramService`, which builds them several at once on a scheduler
@@ -106,7 +107,10 @@ must do that in its nonblocking acceptance predicate before claiming native work
 `ORGModuleServices::ShaderStore` is a persistent shader cache that needs no renderer, RHI or compiler. A saved shader
 is used only when every file it read last time still has the same contents, so file times do not matter and a
 rebuild has a stated reason. `ShaderCompiler` uses it for DXC, and a host can give it other compilers through
-`ShaderVariantBuild`. Tests: `tests/ShaderStore` (engine, with a fake compiler) and `tests/Services` (real DXC).
+`ShaderVariantBuild`. At startup the store evicts down to a size limit, least recently used first. A host that builds a known
+set of variants ahead of time protects them with `BeginProtectedSet`, the requests, then `CommitProtectedSet`: they are
+never evicted and do not count towards the limit, until a later commit replaces the set. A collection that is not committed
+changes nothing. Tests: `tests/ShaderStore` (engine, with a fake compiler) and `tests/Services` (real DXC).
 
 ## Shader slots and module shader roots
 

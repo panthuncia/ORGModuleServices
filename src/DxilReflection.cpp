@@ -10,6 +10,7 @@
 #include <d3d12shader.h>
 #include <wrl/client.h>
 
+#include <cstring>
 #include <string_view>
 
 namespace org::services {
@@ -46,6 +47,32 @@ IDxcCompiler3* Compiler()
         if (const auto create = CreateInstance())
             (void)create(kClsidDxcCompiler, __uuidof(IDxcCompiler3), reinterpret_cast<void**>(compiler.GetAddressOf()));
     return compiler.Get();
+}
+
+// The optimized program's bitcode in a DXIL container (LLVM bitcode behind a DxilProgramHeader), or nothing.
+std::span<const std::byte> Bitcode(std::span<const std::byte> a_dxil)
+{
+    const auto word = [&](size_t a_offset) {
+        uint32_t value = 0;
+        if (a_offset <= a_dxil.size() && a_dxil.size() - a_offset >= sizeof(value))
+            std::memcpy(&value, a_dxil.data() + a_offset, sizeof(value));
+        return value;
+    };
+    // The container: a 32 byte header whose last word counts the parts, then each part's offset. A part: its name and size, then its
+    // data. The program: two words, then "DXIL", a version, and the bitcode's offset from that name and its size.
+    constexpr size_t kPartCount = 28, kPartOffsets = 32, kPartHeader = 8, kProgramName = 8, kBitcodeOffset = 16, kBitcodeSize = 20;
+    constexpr uint32_t kDxil = 0x4C495844;  // "DXIL"
+    for (uint32_t part = 0; IsDxil(a_dxil) && part < word(kPartCount) && part < 64; ++part) {
+        const size_t offset = word(kPartOffsets + size_t{ 4 } * part);
+        if (word(offset) != kDxil)
+            continue;
+        const size_t program = offset + kPartHeader;
+        const size_t begin = program + kProgramName + word(program + kBitcodeOffset), size = word(program + kBitcodeSize);
+        if (word(program + kProgramName) != kDxil || begin > a_dxil.size() || size > a_dxil.size() - begin)
+            return {};
+        return a_dxil.subspan(begin, size);
+    }
+    return {};
 }
 
 ComPtr<ID3D12ShaderReflection> Reflector(std::span<const std::byte> a_dxil)
@@ -157,8 +184,7 @@ DxilFragmentFacts DxilFragment(std::span<const std::byte> a_dxil)
     DxilFragmentFacts facts;
     const auto reflector = Reflector(a_dxil);
     D3D12_SHADER_DESC desc{};
-    auto* compiler = Compiler();
-    if (!reflector || !compiler || FAILED(reflector->GetDesc(&desc)))
+    if (!reflector || FAILED(reflector->GetDesc(&desc)))
         return facts;
     for (UINT i = 0; i < desc.OutputParameters; ++i) {
         D3D12_SIGNATURE_PARAMETER_DESC output{};
@@ -170,18 +196,30 @@ DxilFragmentFacts DxilFragment(std::span<const std::byte> a_dxil)
     }
     // Discards, texture and typed buffer stores and atomics are found by name in the disassembly. Raw buffer stores are not
     // counted, matching what a word scan of SPIR-V finds.
-    const DxcBuffer buffer{ a_dxil.data(), a_dxil.size(), 0 };
+    const std::string disassembly = DisassembleDxil(a_dxil);
+    if (disassembly.empty())
+        return facts;
+    bool writes = false;
+    for (const std::string_view op : { "@dx.op.discard", "@dx.op.textureStore", "@dx.op.bufferStore", "@dx.op.atomicBinOp", "@dx.op.atomicCompareExchange" })
+        writes = writes || disassembly.find(op) != std::string::npos;
+    facts.defersDepth = writes || facts.exportsDepth || facts.exportsSampleMask;
+    return facts;
+}
+
+std::string DisassembleDxil(std::span<const std::byte> a_dxil)
+{
+    // The bitcode alone: given the container, DXC disassembles the debug module instead when there is one, with every source in it.
+    const auto bitcode = Bitcode(a_dxil);
+    auto* compiler = bitcode.empty() ? nullptr : Compiler();
+    if (!compiler)
+        return {};
+    const DxcBuffer buffer{ bitcode.data(), bitcode.size(), 0 };
     ComPtr<IDxcResult> result;
     ComPtr<IDxcBlobUtf8> text;
     if (FAILED(compiler->Disassemble(&buffer, __uuidof(IDxcResult), reinterpret_cast<void**>(result.GetAddressOf()))) || !result ||
         FAILED(result->GetOutput(DXC_OUT_DISASSEMBLY, __uuidof(IDxcBlobUtf8), reinterpret_cast<void**>(text.GetAddressOf()), nullptr)) || !text)
-        return facts;
-    const std::string_view disassembly(text->GetStringPointer(), text->GetStringLength());
-    bool writes = false;
-    for (const std::string_view op : { "@dx.op.discard", "@dx.op.textureStore", "@dx.op.bufferStore", "@dx.op.atomicBinOp", "@dx.op.atomicCompareExchange" })
-        writes = writes || disassembly.find(op) != std::string_view::npos;
-    facts.defersDepth = writes || facts.exportsDepth || facts.exportsSampleMask;
-    return facts;
+        return {};
+    return { text->GetStringPointer(), text->GetStringLength() };
 }
 
 }

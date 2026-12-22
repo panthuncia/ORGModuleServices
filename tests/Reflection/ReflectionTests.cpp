@@ -123,6 +123,46 @@ void RejectsOtherBytes() {
     CHECK(!org::services::IsDxil(std::span(dxil).first(31)));
 }
 
+// The sizes of LLVM types as DXC's disassembler writes them. No compiler needed.
+void LocalArraysInText() {
+    constexpr std::string_view kText = R"(target datalayout = "e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
+%struct.Lobe = type { float, [3 x float], i32 }
+%"class.matrix.float.4.4" = type { [4 x <4 x float>] }
+%struct.Mixed = type { half, double, %struct.Lobe }
+@table = internal unnamed_addr constant [64 x float] zeroinitializer, align 4
+@shared = external addrspace(3) global [256 x i32], align 4
+
+define void @main() {
+  %1 = alloca [8 x float], align 4
+  %2 = alloca [2 x [3 x i32]], align 4
+  %3 = alloca [5 x %struct.Lobe]
+  %"name with = alloca" = alloca %"class.matrix.float.4.4", align 4
+  %4 = alloca i1
+  %5 = alloca [3 x half], align 2
+  %6 = alloca %struct.Mixed
+  %7 = getelementptr [8 x float], [8 x float]* %1, i32 0, i32 0
+  ret void
+}
+
+; Function Attrs: noinline
+define internal fastcc i32 @"\01?Helper@@YAHXZ"(i32 %a) #2 {
+  %1 = alloca [500 x i32], align 4
+  ret i32 0
+}
+
+!1 = !{!"  %x = alloca [9 x i32]"}
+)";
+    // 32 + 24 + 5 * 20 + 64 + 4 + 6 + (2 -> 8, 8, 20 -> 36 -> 40)
+    const auto arrays = org::services::LocalArraysInDisassembly(kText);
+    CHECK(arrays.largestBytes == 2000 && arrays.largestFunction == "\\01?Helper@@YAHXZ");
+    CHECK(arrays.bytes == 2000 + 270);
+    // Without native 16-bit types each half is stored in 32 bits.
+    const auto wide = org::services::LocalArraysInDisassembly("target datalayout = \"e-i8:32-i16:32-f16:32\"\ndefine void @main() {\n  %1 = alloca [3 x half], align 2\n}\n");
+    CHECK(wide.bytes == 12 && wide.largestFunction == "main");
+    CHECK(org::services::LocalArraysInDisassembly("").bytes == 0);
+    CHECK(org::services::LocalArraysInDisassembly("define void @f() {\n  %1 = alloca [4 x").bytes == 0);
+}
+
 #if defined(ORG_MODULE_SERVICES_HAS_DXC)
 // Shifts as a host's SPIR-V builds might use them; DXIL is read with the same layout.
 constexpr uint32_t kShiftT = 200, kShiftS = 400, kShiftU = 500;
@@ -372,6 +412,56 @@ void CompiledDxil() {
 }
 #endif
 
+#if defined(ORG_MODULE_SERVICES_HAS_DXC)
+// A compute shader that keeps kWords words in arrays indexed at run time, in the form the final code keeps.
+std::string ArraysShader(int words) {
+    return "RWByteAddressBuffer result : register(u0);\n[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {\n"
+           "    uint values[" + std::to_string(words) + "];\n    uint i;\n"
+           "    for (i = 0; i < " + std::to_string(words) + "; ++i) values[i] = result.Load(4 * i) + id.x;\n"
+           "    values[id.y % " + std::to_string(words) + "] += 1;\n"
+           "    result.Store(4 * id.x, values[id.z % " + std::to_string(words) + "]);\n}\n";
+}
+
+// The compiler measures what it built and warns only about compute above the limit, once, never on a cache hit.
+void WarnsAboutLargeLocalArrays() {
+    const auto cache = std::filesystem::temp_directory_path() / "org_local_array_test";
+    std::error_code ec;
+    std::filesystem::remove_all(cache, ec);
+    const auto build = [&](int words, bool debugInfo = false, org::services::ShaderBinaryFormat format = org::services::ShaderBinaryFormat::Dxil) {
+        static std::string source;
+        source = ArraysShader(words);
+        auto request = Request(source.c_str(), format);
+        request.sourceName = "arrays.hlsl";
+        request.target = L"cs_6_0";
+        request.debugInfo = debugInfo;
+        org::services::ShaderCompiler compiler(cache, CompilerDirectory());  // Its own: a second one finds the first one's store.
+        return compiler.CompileHere(request);
+    };
+    const auto atLimit = build(1024);
+    if (!atLimit) {
+        std::printf("  skipped: DXC could not compile here: %s\n", atLimit.diagnostics.c_str());
+        return;
+    }
+    const auto measured = org::services::MeasureDxilLocalArrays(atLimit.binary);
+    CHECK(measured && measured->bytes == 4096 && measured->largestBytes == 4096 && measured->largestFunction == "main");
+    CHECK(!atLimit.fromCache && atLimit.warning.empty());
+    for (const bool debugInfo : { false, true }) {
+        const auto over = build(1025, debugInfo);
+        CHECK(over && !over.fromCache);
+        for (const std::string_view part : { "arrays.hlsl", "main", "4100", "4096" }) CHECK(over.warning.find(part) != std::string::npos);
+        const auto again = build(1025, debugInfo);
+        CHECK(again && again.fromCache && again.warning.empty() && again.binary == over.binary);
+    }
+    const auto spirv = build(1025, false, org::services::ShaderBinaryFormat::Spirv);
+    CHECK(spirv.warning.empty());
+    CHECK(org::services::ComputeLocalArrayWarning({}, "none", "main").empty());
+    auto damaged = atLimit.binary;
+    std::fill(damaged.begin() + 32, damaged.end(), std::byte{ 0xFF });
+    CHECK(!org::services::MeasureDxilLocalArrays(damaged));
+    std::filesystem::remove_all(cache, ec);
+}
+#endif
+
 struct Test { const char* name; void (*run)(); };
 
 }
@@ -380,12 +470,14 @@ int main() {
     const Test tests[] = {
         { "HandWrittenSpirv", HandWrittenSpirv },
         { "RejectsOtherBytes", RejectsOtherBytes },
+        { "LocalArraysInText", LocalArraysInText },
 #if defined(ORG_MODULE_SERVICES_HAS_DXC)
         { "CompiledSpirv", CompiledSpirv },
         { "CompiledDxil", CompiledDxil },
         { "ConstantBuffersAndStageVariables", ConstantBuffersAndStageVariables },
         { "SourceTransform", SourceTransform },
         { "Census", Census },
+        { "WarnsAboutLargeLocalArrays", WarnsAboutLargeLocalArrays },
 #endif
     };
 #if !defined(ORG_MODULE_SERVICES_HAS_DXC)

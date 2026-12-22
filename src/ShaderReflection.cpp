@@ -2,6 +2,7 @@
 
 #include <ORGModuleServices/ShaderReflection.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cstring>
 #include <string_view>
@@ -679,6 +680,208 @@ DxilFragmentFacts DxilFragment(std::span<const std::byte>)
 {
     return {};
 }
+
+std::string DisassembleDxil(std::span<const std::byte>)
+{
+    return {};
+}
 #endif
+
+namespace {
+
+// Reads the LLVM types in a disassembly, for their sizes.
+class LlvmTypes {
+public:
+    // One "%name = type { ... }" line, name with its %.
+    void Define(std::string_view a_name, std::string_view a_body) { m_structs.emplace(a_name, a_body); }
+
+    // The "target datalayout" line: without native 16-bit types, the small types are stored 32 bits apart.
+    void DataLayout(std::string_view a_line)
+    {
+        m_align8 = a_line.find("-i8:32") != std::string_view::npos ? 4 : 1;
+        m_align16 = a_line.find("-i16:32") != std::string_view::npos ? 4 : 2;
+    }
+
+    // The bytes of the type a_text starts with. A type it does not know counts as nothing.
+    uint64_t Size(std::string_view a_text)
+    {
+        m_text = a_text;
+        const Layout layout = Read(0);
+        return AlignUp(layout.size, layout.align);
+    }
+
+private:
+    struct Layout {
+        uint64_t size = 0;
+        uint64_t align = 1;
+    };
+    static constexpr int kMaxDepth = 32;
+
+    static uint64_t AlignUp(uint64_t a_value, uint64_t a_align) { return (a_value + a_align - 1) / a_align * a_align; }
+
+    void Skip()
+    {
+        while (!m_text.empty() && (m_text.front() == ' ' || m_text.front() == ','))
+            m_text.remove_prefix(1);
+    }
+    bool Take(std::string_view a_token)
+    {
+        Skip();
+        if (!m_text.starts_with(a_token))
+            return false;
+        m_text.remove_prefix(a_token.size());
+        return true;
+    }
+    uint64_t Number()
+    {
+        Skip();
+        uint64_t value = 0;
+        while (!m_text.empty() && m_text.front() >= '0' && m_text.front() <= '9') {
+            value = value * 10 + static_cast<uint64_t>(m_text.front() - '0');
+            m_text.remove_prefix(1);
+        }
+        return value;
+    }
+
+    Layout Read(int a_depth)
+    {
+        Layout layout = ReadValue(a_depth);
+        while (!m_text.empty() && m_text.front() == '*') {
+            m_text.remove_prefix(1);
+            layout = { 4, 4 };
+        }
+        return layout;
+    }
+
+    Layout ReadValue(int a_depth)
+    {
+        if (a_depth > kMaxDepth)
+            return {};
+        // [N x T] and <N x T>
+        for (const auto& [open, close] : { std::pair{ "[", "]" }, std::pair{ "<", ">" } }) {
+            if (!Take(open))
+                continue;
+            const uint64_t count = Number();
+            Take("x");
+            const Layout element = Read(a_depth + 1);
+            Take(close);
+            return { count * AlignUp(element.size, element.align), element.align };
+        }
+        if (Take("{")) {
+            Layout layout;
+            while (!m_text.empty() && !Take("}")) {
+                const size_t before = m_text.size();
+                const Layout member = Read(a_depth + 1);
+                if (m_text.size() == before)
+                    return layout;  // not a type
+                layout.size = AlignUp(layout.size, member.align) + member.size;
+                layout.align = std::max(layout.align, member.align);
+            }
+            layout.size = AlignUp(layout.size, layout.align);
+            return layout;
+        }
+        if (Take("%")) {
+            const size_t end = NameEnd(m_text);
+            const auto found = m_structs.find("%" + std::string(m_text.substr(0, end)));
+            m_text.remove_prefix(end);
+            if (found == m_structs.end())
+                return {};
+            const std::string_view rest = std::exchange(m_text, found->second);
+            const Layout layout = Read(a_depth + 1);
+            m_text = rest;
+            return layout;
+        }
+        const std::pair<std::string_view, Layout> scalars[] = { { "i64", { 8, 8 } }, { "i32", { 4, 4 } }, { "i16", { 2, m_align16 } }, { "i8", { 1, m_align8 } },
+            { "i1", { 4, 4 } }, { "float", { 4, 4 } }, { "half", { 2, m_align16 } }, { "double", { 8, 8 } } };
+        for (const auto& [name, layout] : scalars) {
+            if (Take(name))
+                return layout;
+        }
+        return {};
+    }
+
+public:
+    // Where the name after a % or @ ends: a quoted name at its closing quote.
+    static size_t NameEnd(std::string_view a_text)
+    {
+        if (a_text.starts_with('"')) {
+            const size_t quote = a_text.find('"', 1);
+            return quote == std::string_view::npos ? a_text.size() : quote + 1;
+        }
+        const size_t end = a_text.find_first_of(" ,*]>})(=");
+        return end == std::string_view::npos ? a_text.size() : end;
+    }
+
+private:
+    std::unordered_map<std::string, std::string> m_structs;
+    std::string_view m_text;
+    uint64_t m_align8 = 1, m_align16 = 2;
+};
+
+}
+
+DxilLocalArrays LocalArraysInDisassembly(std::string_view a_text)
+{
+    constexpr std::string_view kAlloca = " = alloca ", kType = " = type ";
+    DxilLocalArrays arrays;
+    LlvmTypes types;
+    std::string_view function;
+    uint64_t bytes = 0;
+    const auto endFunction = [&] {
+        arrays.bytes += bytes;
+        if (bytes > arrays.largestBytes) {
+            arrays.largestBytes = bytes;
+            arrays.largestFunction = function;
+        }
+        bytes = 0;
+    };
+    // The types are defined before the first function that uses them.
+    for (size_t position = 0; position < a_text.size();) {
+        const size_t end = std::min(a_text.find('\n', position), a_text.size());
+        const std::string_view line = a_text.substr(position, end - position);
+        position = end + 1;
+        if (line.starts_with("  %")) {
+            if (const size_t at = line.find(kAlloca); at != std::string_view::npos)
+                bytes += types.Size(line.substr(at + kAlloca.size()));
+        } else if (line.starts_with('%')) {
+            if (const size_t at = line.find(kType); at != std::string_view::npos)
+                types.Define(line.substr(0, at), line.substr(at + kType.size()));
+        } else if (line.starts_with("target datalayout")) {
+            types.DataLayout(line);
+        } else if (line.starts_with("define ")) {
+            endFunction();
+            const size_t at = line.find('@');
+            function = at == std::string_view::npos ? std::string_view{} : line.substr(at + 1);
+            function = function.substr(0, LlvmTypes::NameEnd(function));
+            if (function.size() > 1 && function.starts_with('"'))
+                function = function.substr(1, function.size() - 2);
+        }
+    }
+    endFunction();
+    return arrays;
+}
+
+std::optional<DxilLocalArrays> MeasureDxilLocalArrays(std::span<const std::byte> a_dxil)
+{
+    const std::string text = DisassembleDxil(a_dxil);
+    if (text.empty())
+        return std::nullopt;
+    return LocalArraysInDisassembly(text);
+}
+
+std::string ComputeLocalArrayWarning(std::span<const std::byte> a_dxil, std::string_view a_shader, std::string_view a_entry) noexcept
+{
+    try {
+        const auto arrays = MeasureDxilLocalArrays(a_dxil);
+        if (!arrays || arrays->bytes <= kComputeLocalArrayWarningBytes)
+            return {};
+        return "Compute shader " + std::string(a_shader) + ", entry " + std::string(a_entry) + ": its local arrays take " + std::to_string(arrays->bytes) +
+               " bytes for each thread, over the limit of " + std::to_string(kComputeLocalArrayWarningBytes) +
+               ". Some drivers remove the device when such a pipeline is bound (kComputeLocalArrayWarningBytes in ORGModuleServices/ShaderReflection.h). "
+               "Make the arrays smaller, or keep fewer of them alive at once.";
+    } catch (...) {
+        return {};  // Out of memory. The compile itself is good.
+    }
+}
 
 }

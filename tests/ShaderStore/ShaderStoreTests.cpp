@@ -1280,6 +1280,692 @@ void TestReadOnlyStoreWritesNothing() {
     CHECK(PackFiles(fixture.cache()).size() == 1);
 }
 
+// --- The protected set ---------------------------------------------------------------------------------------------
+
+constexpr const char* kProtectedFiles[2] = { "protected.a", "protected.b" };
+
+Variant Numbered(int i) { return Variant{ "S" + std::to_string(i) + ".hlsl" }; }
+
+// Writes the sources of S0 to S<count - 1>, each about 1 KB that zstd cannot shrink much.
+void WriteNumbered(const Fixture& fixture, int count) {
+    for (int i = 0; i < count; ++i) WriteFile(fixture.shaders() / Numbered(i).rootName, Noise(1000, 2000 + i));
+}
+
+// Requests S<first> to S<end - 1>. Returns how many of them compiled.
+int RunNumbered(ShaderStore& store, const Fixture& fixture, int first, int end) {
+    int compiled = 0;
+    for (int i = first; i < end; ++i) compiled += Run(store, fixture, Numbered(i)).outcome == ShaderStoreOutcome::Compiled;
+    return compiled;
+}
+
+void Protect(ShaderStore& store, const Fixture& fixture, int first, int end, ShaderStoreProtect mode = ShaderStoreProtect::Replace) {
+    CHECK(store.BeginProtectedSet());
+    RunNumbered(store, fixture, first, end);
+    CHECK(store.CommitProtectedSet(mode) == ShaderStoreProtectResult::Committed);
+}
+
+// Which of S0 to S<count - 1> the store holds, as one digit each. Asked read-only, so that nothing counts as used.
+std::string Held(const Fixture& fixture, const std::vector<ShaderStoreHash>& keys) {
+    auto options = fixture.Options();
+    options.readOnly = true;
+    ShaderStore store(options);
+    std::string held;
+    std::vector<std::byte> bytes;
+    for (const auto& key : keys) held += store.ReadArtifact(key, 1, bytes) ? '1' : '0';
+    return held;
+}
+
+// Builds S0 to S<count - 1> in one start and returns their artifact keys.
+std::vector<ShaderStoreHash> BuildNumbered(const Fixture& fixture, const ShaderStoreOptions& options, int count) {
+    WriteNumbered(fixture, count);
+    std::vector<ShaderStoreHash> keys;
+    Boot(options, [&](ShaderStore& store) {
+        for (int i = 0; i < count; ++i) keys.push_back(Run(store, fixture, Numbered(i)).compileKey);
+    });
+    return keys;
+}
+
+// Small packs and no protection by recent use: a start evicts whatever is over the limit and not protected.
+ShaderStoreOptions TightOptions(const Fixture& fixture, uint64_t maxBytes) {
+    auto options = fixture.Options();
+    options.packBytes = 4096;
+    options.keepGenerations = 0;
+    options.maxBytes = maxBytes;
+    return options;
+}
+
+constexpr uint64_t kUnlimited = 1ull << 30;
+
+void TestProtectedSetSurvivesALimitBelowItsSize() {
+    Fixture fixture;
+    const auto keys = BuildNumbered(fixture, TightOptions(fixture, kUnlimited), 20);
+    // Interleaved in the packs with what is evicted, so that compaction has to move protected records.
+    std::vector<std::string> texts;
+    Boot(TightOptions(fixture, kUnlimited), [&](ShaderStore& store) {
+        CHECK(store.BeginProtectedSet());
+        for (int i = 0; i < 20; i += 4) texts.push_back(Text(Run(store, fixture, Numbered(i))));
+        CHECK(g_compiles == 0);  // Hits count.
+        CHECK(store.IndexInfo().protectedArtifacts == 0);
+        CHECK(store.CommitProtectedSet(ShaderStoreProtect::Replace) == ShaderStoreProtectResult::Committed);
+        const auto info = store.IndexInfo();
+        CHECK(info.protectedArtifacts == 5);
+        CHECK(info.protectedBytes > 5 * 700);
+        CHECK(info.protectedMissing == 0);
+    });
+    // The limit is one byte: everything else goes, whatever the number of starts, and the set stays.
+    for (int start = 0; start < 6; ++start) {
+        Boot(TightOptions(fixture, 1), [&](ShaderStore& store) {
+            const auto info = store.IndexInfo();
+            CHECK(info.artifactsEvicted == (start == 0 ? 15u : 0u));
+            CHECK((info.packsCompacted > 0) == (start == 0));  // A set over the limit does not compact at every start.
+            CHECK(info.overCapBytes == 0);
+            CHECK(info.artifacts == 5);
+            CHECK(info.protectedArtifacts == 5);
+        });
+    }
+    CHECK(Held(fixture, keys) == "10001000100010001000");
+    Boot(TightOptions(fixture, 1), [&](ShaderStore& store) {
+        for (int i = 0; i < 5; ++i) {
+            const auto result = Run(store, fixture, Numbered(i * 4));
+            CHECK(result.outcome == ShaderStoreOutcome::Hit);  // The variants' records stayed too.
+            CHECK(Text(result) == texts[i]);
+        }
+    });
+}
+
+void TestTheLimitCountsUnprotectedBytesOnly() {
+    Fixture fixture;
+    const auto keys = BuildNumbered(fixture, TightOptions(fixture, kUnlimited), 12);
+    uint64_t protectedBytes = 0;
+    Boot(TightOptions(fixture, kUnlimited), [&](ShaderStore& store) {
+        Protect(store, fixture, 0, 8);
+        protectedBytes = store.IndexInfo().protectedBytes;
+    });
+    // S8 to S11 are about 3.4 KB. With the protected 6.8 KB counted they would not fit 5 KB. Without, they do.
+    CHECK(protectedBytes > 5000);
+    Boot(TightOptions(fixture, 5000), [&](ShaderStore& store) { CHECK(store.IndexInfo().artifactsEvicted == 0); });
+    CHECK(Held(fixture, keys) == std::string(12, '1'));
+    // The same for compaction: a few dead bytes in a pack are no reason to rewrite it while the rest fits.
+    Boot(TightOptions(fixture, kUnlimited), [&](ShaderStore& store) { store.RemoveArtifact(keys[9]); });
+    Boot(TightOptions(fixture, 5000), [&](ShaderStore& store) {
+        CHECK(store.IndexInfo().artifacts == 11);
+        CHECK(store.IndexInfo().packsCompacted == 0);
+    });
+    // Over the limit and used by recent starts: reported without the protected bytes.
+    auto options = TightOptions(fixture, 1000);
+    options.keepGenerations = 100;
+    Boot(options, [&](ShaderStore& store) {
+        const auto info = store.IndexInfo();
+        CHECK(info.artifactsEvicted == 0);
+        CHECK(info.overCapBytes == info.artifactBytesAtStart - protectedBytes - 1000);
+    });
+}
+
+void TestAbandonedProtectedSetChangesNothing() {
+    Fixture fixture;
+    const auto keys = BuildNumbered(fixture, TightOptions(fixture, kUnlimited), 9);
+    Boot(TightOptions(fixture, kUnlimited), [&](ShaderStore& store) { Protect(store, fixture, 0, 3); });
+    const auto before = ReadFile(fixture.cache() / kProtectedFiles[0]);
+    Boot(TightOptions(fixture, kUnlimited), [&](ShaderStore& store) {
+        CHECK(store.BeginProtectedSet());
+        RunNumbered(store, fixture, 3, 6);
+        store.DiscardProtectedSet();
+        CHECK(store.CommitProtectedSet(ShaderStoreProtect::Replace) == ShaderStoreProtectResult::NotCollecting);
+        // This one is never committed: the process ends, as a failed or killed preprocess does.
+        CHECK(store.BeginProtectedSet());
+        RunNumbered(store, fixture, 6, 9);
+        CHECK(store.IndexInfo().protectedArtifacts == 3);
+    });
+    CHECK(ReadFile(fixture.cache() / kProtectedFiles[0]) == before);
+    CHECK(!fs::exists(fixture.cache() / kProtectedFiles[1]));
+    Boot(TightOptions(fixture, 1), [&](ShaderStore&) {});
+    CHECK(Held(fixture, keys) == "111000000");
+}
+
+void TestNewProtectedSetReleasesTheOld() {
+    Fixture fixture;
+    const auto keys = BuildNumbered(fixture, TightOptions(fixture, kUnlimited), 10);
+    Boot(TightOptions(fixture, kUnlimited), [&](ShaderStore& store) {
+        Protect(store, fixture, 0, 4);
+        // A second batch in the same process.
+        Protect(store, fixture, 3, 6);
+        CHECK(store.IndexInfo().protectedArtifacts == 3);
+        // Add takes nothing out.
+        Protect(store, fixture, 7, 8, ShaderStoreProtect::Add);
+        CHECK(store.IndexInfo().protectedArtifacts == 4);
+    });
+    Boot(TightOptions(fixture, 1), [&](ShaderStore& store) { CHECK(store.IndexInfo().artifactsEvicted == 6); });
+    CHECK(Held(fixture, keys) == "0001110100");
+}
+
+void TestDamagedProtectedSetFallsBack() {
+    Fixture fixture;
+    const auto keys = BuildNumbered(fixture, TightOptions(fixture, kUnlimited), 6);
+    Boot(TightOptions(fixture, kUnlimited), [&](ShaderStore& store) {
+        Protect(store, fixture, 0, 2);
+        Protect(store, fixture, 2, 4);
+    });
+    // The newest commit was torn: the set before it holds.
+    const auto newest = fixture.cache() / kProtectedFiles[1];
+    const auto whole = ReadFile(newest);
+    WriteFile(newest, whole.substr(0, whole.size() - 5));
+    Boot(TightOptions(fixture, kUnlimited), [&](ShaderStore& store) {
+        CHECK(store.IndexInfo().protectedArtifacts == 2);
+        // The next commit writes over the torn slot, not over the good one.
+        CHECK(store.BeginProtectedSet());
+        RunNumbered(store, fixture, 4, 5);
+        CHECK(store.CommitProtectedSet(ShaderStoreProtect::Replace) == ShaderStoreProtectResult::Committed);
+    });
+    CHECK(ReadFile(newest).size() < whole.size());
+    Boot(TightOptions(fixture, 1), [&](ShaderStore&) {});
+    CHECK(Held(fixture, keys) == "000010");
+    // Both damaged: no set, and everything else as before.
+    for (const auto* name : kProtectedFiles) WriteFile(fixture.cache() / name, "not a protected set");
+    Boot(TightOptions(fixture, kUnlimited), [&](ShaderStore& store) {
+        CHECK(store.IndexInfo().protectedArtifacts == 0);
+        CHECK(Run(store, fixture, Numbered(4)).outcome == ShaderStoreOutcome::Hit);
+    });
+}
+
+// A build without protected sets reads and writes the index and the packs alone, as these stores do with the files moved away.
+void TestProtectedSetAndTheFormatBeforeIt() {
+    Fixture fixture;
+    const auto keys = BuildNumbered(fixture, TightOptions(fixture, kUnlimited), 8);
+    // Such a build's store: no set, and every variant is a hit.
+    for (const auto* name : kProtectedFiles) CHECK(!fs::exists(fixture.cache() / name));
+    Boot(TightOptions(fixture, kUnlimited), [&](ShaderStore& store) {
+        CHECK(store.IndexInfo().protectedArtifacts == 0);
+        CHECK(store.IndexInfo().artifacts == 8);
+        CHECK(RunNumbered(store, fixture, 0, 8) == 0);
+        CHECK(store.Stats().hits == 8);
+        Protect(store, fixture, 0, 4);
+    });
+    const auto away = fixture.folder / "away";
+    fs::rename(fixture.cache() / kProtectedFiles[0], away);
+    // Its start under a tight limit evicts protected artifacts too, and compaction moves the ones it keeps.
+    Boot(TightOptions(fixture, 5000), [&](ShaderStore& store) {
+        CHECK(store.IndexInfo().artifactsEvicted == 3);
+        CHECK(store.IndexInfo().packsCompacted > 0);
+        CHECK(Run(store, fixture, Numbered(7)).outcome == ShaderStoreOutcome::Hit);
+    });
+    fs::rename(away, fixture.cache() / kProtectedFiles[0]);
+    const auto held = Held(fixture, keys);
+    const auto lost = static_cast<uint64_t>(std::count(held.begin(), held.begin() + 4, '0'));
+    CHECK(lost > 0 && lost < 4);
+    Boot(TightOptions(fixture, kUnlimited), [&](ShaderStore& store) {
+        CHECK(store.IndexInfo().protectedArtifacts == 4 - lost);
+        CHECK(store.IndexInfo().protectedMissing == lost);
+        // Rebuilt on request, and protected again without a new commit.
+        CHECK(RunNumbered(store, fixture, 0, 4) == static_cast<int>(lost));
+        CHECK(store.IndexInfo().protectedMissing == 0);
+    });
+    Boot(TightOptions(fixture, 1), [&](ShaderStore&) {});
+    CHECK(Held(fixture, keys) == "11110000");
+}
+
+void TestProtectedSetCollectsFromManyThreads() {
+    Fixture fixture;
+    constexpr int kCount = 64, kProtectedCount = 48;
+    const auto keys = BuildNumbered(fixture, TightOptions(fixture, kUnlimited), kCount / 2);  // The other half compiles below.
+    WriteNumbered(fixture, kCount);
+    Boot(TightOptions(fixture, kUnlimited), [&](ShaderStore& store) {
+        CHECK(store.BeginProtectedSet());
+        std::atomic<int> next{}, second{};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 8; ++t) {
+            threads.emplace_back([&] {
+                if (store.BeginProtectedSet()) ++second;
+                for (int i = next++; i < kProtectedCount * 3; i = next++) Run(store, fixture, Numbered(i % kProtectedCount));
+            });
+        }
+        for (auto& thread : threads) thread.join();
+        CHECK(second == 0);  // One collection at a time, and a refused Begin does not disturb it.
+        CHECK(store.CommitProtectedSet(ShaderStoreProtect::Replace) == ShaderStoreProtectResult::Committed);
+        CHECK(store.IndexInfo().protectedArtifacts == kProtectedCount);
+        RunNumbered(store, fixture, kProtectedCount, kCount);
+        CHECK(store.IndexInfo().protectedArtifacts == kProtectedCount);
+    });
+    Boot(TightOptions(fixture, 1), [&](ShaderStore& store) {
+        CHECK(store.IndexInfo().artifacts == kProtectedCount);
+        CHECK(RunNumbered(store, fixture, 0, kProtectedCount) == 0);
+    });
+}
+
+void TestWhatAProtectedSetCollects() {
+    Fixture fixture;
+    WriteBasicShaders(fixture);
+    WriteNumbered(fixture, 2);
+    WriteFile(fixture.shaders() / "Bad.hlsl", "compile_error\n");
+    WriteFile(fixture.shaders() / "Broken.hlsl", "#error no\n");
+    std::vector<ShaderStoreHash> keys;
+    Boot(TightOptions(fixture, kUnlimited), [&](ShaderStore& store) {
+        // Before Begin: not collected.
+        keys.push_back(Run(store, fixture, Numbered(0)).compileKey);
+        CHECK(store.BeginProtectedSet());
+        // Failures give nothing to protect, and do not stop the set.
+        CHECK(Run(store, fixture, Variant{ "Bad.hlsl" }).outcome == ShaderStoreOutcome::Failed);
+        CHECK(Run(store, fixture, Variant{ "Broken.hlsl" }).outcome == ShaderStoreOutcome::Failed);
+        CHECK(Run(store, fixture, Numbered(1), {}, nullptr, true).outcome == ShaderStoreOutcome::Failed);
+        // Two variants that share an artifact.
+        const auto first = Run(store, fixture, Variant{ "Root.hlsl", "A=1" });
+        const auto second = Run(store, fixture, Variant{ "Root.hlsl", "A=2" });
+        CHECK(second.outcome == ShaderStoreOutcome::Absorbed && first.compileKey == second.compileKey);
+        CHECK(store.CommitProtectedSet(ShaderStoreProtect::Replace) == ShaderStoreProtectResult::Committed);
+        CHECK(store.IndexInfo().protectedArtifacts == 1);
+        keys.push_back(first.compileKey);
+        // A hot reload while collecting: the variant's last artifact counts.
+        CHECK(store.BeginProtectedSet());
+        Run(store, fixture);
+        WriteFile(fixture.shaders() / "Common.hlsli", "edited code\n");
+        store.BeginGeneration();
+        const auto edited = Run(store, fixture);
+        CHECK(edited.outcome == ShaderStoreOutcome::Compiled);
+        CHECK(store.CommitProtectedSet(ShaderStoreProtect::Replace) == ShaderStoreProtectResult::Committed);
+        CHECK(store.IndexInfo().protectedArtifacts == 1);
+        keys.push_back(edited.compileKey);
+        // Nothing but failures: not a set.
+        CHECK(store.BeginProtectedSet());
+        Run(store, fixture, Variant{ "Bad.hlsl" });
+        CHECK(store.CommitProtectedSet(ShaderStoreProtect::Replace) == ShaderStoreProtectResult::Empty);
+        CHECK(store.IndexInfo().protectedArtifacts == 1);
+    });
+    Boot(TightOptions(fixture, 1), [&](ShaderStore&) {});
+    CHECK(Held(fixture, keys) == "001");
+}
+
+void TestMissingProtectedArtifacts() {
+    Fixture fixture;
+    const auto keys = BuildNumbered(fixture, TightOptions(fixture, kUnlimited), 4);
+    Boot(TightOptions(fixture, kUnlimited), [&](ShaderStore& store) {
+        Protect(store, fixture, 0, 2);
+        // An artifact lost before the commit: the store cannot keep what the host states, so the old set stays.
+        CHECK(store.BeginProtectedSet());
+        RunNumbered(store, fixture, 2, 4);
+        store.RemoveArtifact(keys[3]);
+        CHECK(store.CommitProtectedSet(ShaderStoreProtect::Replace) == ShaderStoreProtectResult::ArtifactMissing);
+        CHECK(store.IndexInfo().protectedArtifacts == 2);
+        // One lost after it: still in the set, and protected again once it is rebuilt.
+        store.RemoveArtifact(keys[1]);
+        CHECK(store.IndexInfo().protectedMissing == 1);
+    });
+    Boot(TightOptions(fixture, kUnlimited), [&](ShaderStore& store) {
+        CHECK(store.IndexInfo().protectedMissing == 1);
+        CHECK(Run(store, fixture, Numbered(1)).outcome == ShaderStoreOutcome::Compiled);
+        CHECK(store.IndexInfo().protectedMissing == 0);
+    });
+    Boot(TightOptions(fixture, 1), [&](ShaderStore&) {});
+    CHECK(Held(fixture, keys) == "1100");
+    // A damaged record: found by the request that reads it, rebuilt, and still protected.
+    const auto pack = PackFiles(fixture.cache()).front();
+    auto bytes = ReadFile(pack);
+    bytes[16 + 48 + 10] ^= 1;  // Past the pack's and the first record's headers.
+    WriteFile(pack, bytes);
+    Boot(TightOptions(fixture, 1), [&](ShaderStore& store) {
+        CHECK(RunNumbered(store, fixture, 0, 2) == 1);
+        CHECK(store.Stats().misses[static_cast<size_t>(ShaderStoreMiss::ArtifactInvalid)] == 1);
+        CHECK(store.IndexInfo().protectedArtifacts == 2);
+    });
+    Boot(TightOptions(fixture, 1), [&](ShaderStore&) {});
+    CHECK(Held(fixture, keys) == "1100");
+}
+
+void TestOnlyTheOwnerProtects() {
+    Fixture fixture;
+    const auto keys = BuildNumbered(fixture, TightOptions(fixture, kUnlimited), 4);
+    ShaderStore owner(TightOptions(fixture, kUnlimited));
+    Protect(owner, fixture, 0, 2);
+    const auto before = ReadFile(fixture.cache() / kProtectedFiles[0]);
+    const auto refuses = [&](const ShaderStoreOptions& options) {
+        ShaderStore store(options);
+        CHECK(!store.BeginProtectedSet());
+        RunNumbered(store, fixture, 2, 4);
+        CHECK(store.CommitProtectedSet(ShaderStoreProtect::Replace) == ShaderStoreProtectResult::NotCollecting);
+        return store.IndexInfo().protectedArtifacts;
+    };
+    auto readOnly = fixture.Options();
+    readOnly.readOnly = true;
+    CHECK(refuses(readOnly) == 2);  // It reads the set, for its report.
+    auto notPersistent = fixture.Options();
+    notPersistent.persistent = false;
+    CHECK(refuses(notPersistent) == 0);
+#if defined(_WIN32)
+    CHECK(refuses(fixture.Options()) == 2);  // Another process's store.
+#endif
+    CHECK(ReadFile(fixture.cache() / kProtectedFiles[0]) == before);
+    CHECK(!fs::exists(fixture.cache() / kProtectedFiles[1]));
+}
+
+void TestProtectedSetWriteFailure() {
+    Fixture fixture;
+    const auto keys = BuildNumbered(fixture, TightOptions(fixture, kUnlimited), 4);
+    Boot(TightOptions(fixture, kUnlimited), [&](ShaderStore& store) {
+        Protect(store, fixture, 0, 2);
+        // A folder where the next slot goes, so the write fails.
+        fs::create_directories(fixture.cache() / kProtectedFiles[1]);
+        CHECK(store.BeginProtectedSet());
+        RunNumbered(store, fixture, 2, 4);
+        CHECK(store.CommitProtectedSet(ShaderStoreProtect::Replace) == ShaderStoreProtectResult::WriteFailed);
+        CHECK(store.IndexInfo().protectedArtifacts == 2);
+    });
+    // The same when the set's file could be written but the index could not.
+    std::error_code ec;
+    fs::remove(fixture.cache() / kProtectedFiles[1], ec);
+    const IndexCopy index(fixture.cache());
+    for (const auto* name : { "index.a", "index.b" }) {
+        fs::remove(fixture.cache() / name, ec);
+        fs::create_directories(fixture.cache() / name);
+    }
+    Boot(TightOptions(fixture, kUnlimited), [&](ShaderStore& store) {
+        CHECK(store.BeginProtectedSet());
+        RunNumbered(store, fixture, 2, 4);
+        CHECK(store.CommitProtectedSet(ShaderStoreProtect::Replace) == ShaderStoreProtectResult::WriteFailed);
+    });
+    CHECK(!fs::exists(fixture.cache() / kProtectedFiles[1]));
+    for (const auto* name : { "index.a", "index.b" }) fs::remove(fixture.cache() / name, ec);
+    index.Restore();
+    Boot(TightOptions(fixture, 1), [&](ShaderStore&) {});
+    CHECK(Held(fixture, keys) == "1100");
+}
+
+void TestClearAndTheProtectedSet() {
+    Fixture fixture;
+    const auto keys = BuildNumbered(fixture, TightOptions(fixture, kUnlimited), 4);
+    Boot(TightOptions(fixture, kUnlimited), [&](ShaderStore& store) {
+        Protect(store, fixture, 0, 2);
+        store.ClearIndex();
+    });
+    // Without records nothing is referenced, and the set alone decides.
+    Boot(TightOptions(fixture, 1), [&](ShaderStore& store) {
+        CHECK(store.IndexInfo().protectedArtifacts == 2);
+        CHECK(Run(store, fixture, Numbered(0)).outcome == ShaderStoreOutcome::Absorbed);
+        CHECK(store.BeginProtectedSet());
+        RunNumbered(store, fixture, 0, 2);
+        store.Clear();
+        for (const auto* name : kProtectedFiles) CHECK(!fs::exists(fixture.cache() / name));
+        // The collection goes on, without what was cleared.
+        RunNumbered(store, fixture, 3, 4);
+        CHECK(store.CommitProtectedSet(ShaderStoreProtect::Replace) == ShaderStoreProtectResult::Committed);
+        CHECK(store.IndexInfo().protectedArtifacts == 1);
+    });
+    CHECK(Held(fixture, keys) == "0001");
+}
+
+// The newest index slot, read and written by the format's rules (schema 2) and not by the store's own code, so these tests also
+// hold the format still for builds that read it.
+struct SavedIndex {
+#pragma pack(push, 1)
+    struct Header { uint32_t magic, schema; uint64_t saveCount, payloadSize; ShaderStoreHash payloadHash; };
+    struct File { uint32_t path; uint8_t exists; ShaderStoreHash hash; };
+    struct Variant { ShaderStoreHash key, root, compileKey; uint32_t set; uint8_t status, format; uint32_t lastUsed; };
+#pragma pack(pop)
+    fs::path slot;
+    Header header{};
+    uint32_t startCount{};
+    std::vector<std::string> paths;
+    std::vector<File> files;
+    std::vector<std::vector<uint32_t>> sets;
+    std::vector<std::pair<Variant, std::string>> variants;
+    std::string rest;  // packs and artifacts
+
+    explicit SavedIndex(const fs::path& cache) {
+        std::string data;
+        for (const auto* name : { "index.a", "index.b" }) {
+            const auto text = ReadFile(cache / name);
+            Header found{};
+            if (text.size() < sizeof(found)) continue;
+            std::memcpy(&found, text.data(), sizeof(found));
+            CHECK(found.magic == 0x58495353 && found.schema == 2 && found.payloadSize == text.size() - sizeof(found));
+            CHECK(HashShaderText(std::string_view(text).substr(sizeof(found))) == found.payloadHash);
+            if (!data.empty() && found.saveCount < header.saveCount) continue;
+            header = found; data = text; slot = cache / name;
+        }
+        CHECK(!data.empty());
+        size_t at = sizeof(header);
+        const auto take = [&](auto& value) { CHECK(data.size() - at >= sizeof(value)); std::memcpy(&value, data.data() + at, sizeof(value)); at += sizeof(value); };
+        const auto count = [&] { uint32_t value{}; take(value); return value; };
+        const auto text = [&] { const auto size = count(); CHECK(data.size() - at >= size); at += size; return data.substr(at - size, size); };
+        startCount = count();
+        paths.resize(count());
+        for (auto& path : paths) path = text();
+        files.resize(count());
+        for (auto& file : files) { take(file); CHECK(file.path < paths.size()); }
+        sets.resize(count());
+        for (auto& set : sets) {
+            set.resize(count());
+            for (auto& id : set) { take(id); CHECK(id < files.size()); }
+            CHECK(std::is_sorted(set.begin(), set.end()));  // The store finds a set by its sorted ids.
+        }
+        variants.resize(count());
+        for (auto& [variant, diagnostics] : variants) { take(variant); CHECK(variant.set < sets.size()); diagnostics = text(); }
+        rest = data.substr(at);
+    }
+
+    void Write() {
+        std::string payload;
+        const auto put = [&](const auto& value) { payload.append(reinterpret_cast<const char*>(&value), sizeof(value)); };
+        const auto count = [&](size_t value) { put(static_cast<uint32_t>(value)); };
+        put(startCount);
+        count(paths.size());
+        for (const auto& path : paths) { count(path.size()); payload += path; }
+        count(files.size());
+        for (const auto& file : files) put(file);
+        count(sets.size());
+        for (const auto& set : sets) { count(set.size()); for (const auto id : set) put(id); }
+        count(variants.size());
+        for (const auto& [variant, diagnostics] : variants) { put(variant); count(diagnostics.size()); payload += diagnostics; }
+        payload += rest;
+        header.payloadSize = payload.size();
+        header.payloadHash = HashShaderText(payload);
+        WriteFile(slot, std::string(reinterpret_cast<const char*>(&header), sizeof(header)) + payload);
+    }
+
+    // Every set is used by a variant, every file by a set and every path by a file.
+    bool Compact() const {
+        std::set<uint32_t> usedSets, usedFiles, usedPaths;
+        for (const auto& [variant, diagnostics] : variants) usedSets.insert(variant.set);
+        for (const auto& set : sets) usedFiles.insert(set.begin(), set.end());
+        for (const auto& file : files) usedPaths.insert(file.path);
+        return usedSets.size() == sets.size() && usedFiles.size() == files.size() && usedPaths.size() == paths.size();
+    }
+
+    // What a build that never dropped anything leaves: entries nothing uses, before and between the used ones.
+    void AddUnused(uint32_t count) {
+        paths.insert(paths.begin(), "shaders/removed.hlsli");
+        for (auto& file : files) ++file.path;
+        std::vector<File> old;
+        for (uint32_t i = 0; i < count; ++i) old.push_back({ 0, 1, HashShaderText("old" + std::to_string(i)) });
+        files.insert(files.begin(), old.begin(), old.end());
+        for (auto& set : sets) for (auto& id : set) id += count;
+        std::vector<std::vector<uint32_t>> grown;
+        for (uint32_t i = 0; i < count; ++i) grown.push_back({ i });
+        for (auto& set : sets) { grown.push_back(set); grown.push_back({ 0, set.empty() ? 1u : set.back() }); }
+        for (auto& [variant, diagnostics] : variants) variant.set = count + variant.set * 2;
+        sets = std::move(grown);
+    }
+};
+
+// Four variants: two read their own include besides the shared one, one looks for a file that is not there, one fails.
+const std::vector<Variant> kIndexed{ { "One.hlsl" }, { "Two.hlsl" }, { "Shadow.hlsl" }, { "Bad.hlsl" } };
+
+void WriteIndexed(const Fixture& fixture) {
+    WriteFile(fixture.shaders() / "Shared.hlsli", "shared 0\n");
+    WriteFile(fixture.shaders() / "OnlyOne.hlsli", "one 0\n");
+    WriteFile(fixture.shaders() / "OnlyTwo.hlsli", "two 0\n");
+    WriteFile(fixture.shaders() / "One.hlsl", "#include \"Shared.hlsli\"\n#include \"OnlyOne.hlsli\"\nroot one\n");
+    WriteFile(fixture.shaders() / "Two.hlsl", "#include \"Shared.hlsli\"\n#include \"OnlyTwo.hlsli\"\nroot two\n");
+    WriteFile(fixture.shaders() / "Shadow.hlsl", "#include \"Shared.hlsli\"\nroot shadow\n");
+    WriteFile(fixture.shaders() / "Bad.hlsl", "#include \"Shared.hlsli\"\ncompile_error\n");
+}
+
+// The search folder before the shaders' own holds nothing, so each include records a file that does not exist.
+std::vector<ShaderStoreResult> RunIndexed(ShaderStore& store, const Fixture& fixture) {
+    std::vector<ShaderStoreResult> results;
+    for (const auto& variant : kIndexed) results.push_back(Run(store, fixture, variant, { fixture.shaders() / "Local", fixture.shaders() }));
+    return results;
+}
+
+// A new store answers every variant from its record: nothing is preprocessed or compiled.
+void CheckIndexedIsWarm(const Fixture& fixture) {
+    Boot(fixture, [&](ShaderStore& store) {
+        const auto results = RunIndexed(store, fixture);
+        for (size_t i = 0; i + 1 < results.size(); ++i) CHECK(results[i].outcome == ShaderStoreOutcome::Hit);
+        CHECK(results.back().outcome == ShaderStoreOutcome::Failed && results.back().failureFromCache && results.back().diagnostics == "compile error");
+        CHECK(g_preprocesses == 0 && g_compiles == 0);
+        // The records still name their own files, by the renumbered ids.
+        std::set<std::string> read;
+        CHECK(store.ForEachDependency(VariantKeyOf(kIndexed[1]), [&](const fs::path& path) { read.insert(path.filename().string()); }));
+        CHECK(read == (std::set<std::string>{ "shared.hlsli", "onlytwo.hlsli" }));
+    });
+}
+
+// Each edit of a shared include gives every variant a new set. Only the last ones are saved.
+void TestSavedIndexHoldsOnlyUsedSets() {
+    Fixture fixture;
+    WriteIndexed(fixture);
+    Boot(fixture, [&](ShaderStore& store) {
+        for (int edit = 0; edit < 20; ++edit) {
+            WriteFile(fixture.shaders() / "Shared.hlsli", "shared " + std::to_string(edit) + "\n");
+            if (edit % 4 == 0) WriteFile(fixture.shaders() / "OnlyOne.hlsli", "one " + std::to_string(edit) + "\n");
+            store.BeginGeneration();
+            RunIndexed(store, fixture);
+            store.Flush();
+        }
+        CHECK(store.IndexInfo().dependencySets == 60);  // In memory they stay until the store closes.
+    });
+    const SavedIndex saved(fixture.cache());
+    CHECK(saved.Compact());
+    CHECK(saved.variants.size() == 4 && saved.sets.size() == 3 && saved.files.size() == 6 && saved.paths.size() == 6);
+    CheckIndexedIsWarm(fixture);
+    // A change is still found, and blamed on the right file.
+    WriteFile(fixture.shaders() / "OnlyTwo.hlsli", "two changed\n");
+    Boot(fixture, [&](ShaderStore& store) {
+        const auto results = RunIndexed(store, fixture);
+        CHECK(results[0].outcome == ShaderStoreOutcome::Hit && results[2].outcome == ShaderStoreOutcome::Hit);
+        CHECK(results[1].outcome == ShaderStoreOutcome::Compiled && results[1].changedFile == "shaders/onlytwo.hlsli");
+    });
+    // So is a file that did not exist.
+    WriteFile(fixture.shaders() / "Local" / "OnlyOne.hlsli", "local one\n");
+    Boot(fixture, [&](ShaderStore& store) {
+        const auto results = RunIndexed(store, fixture);
+        CHECK(results[0].outcome == ShaderStoreOutcome::Compiled && results[0].changedFile == "shaders/local/onlyone.hlsli");
+        CHECK(results[1].outcome == ShaderStoreOutcome::Hit);
+    });
+}
+
+// An index that kept every set, as builds before this wrote it: read, answered from, and saved without them. Nothing a
+// variant, an artifact or the protected set needs goes with them.
+void TestIndexWithUnusedSetsShrinks() {
+    Fixture fixture;
+    WriteIndexed(fixture);
+    Boot(fixture, [&](ShaderStore& store) {
+        CHECK(store.BeginProtectedSet());
+        RunIndexed(store, fixture);
+        CHECK(store.CommitProtectedSet(ShaderStoreProtect::Replace) == ShaderStoreProtectResult::Committed);
+    });
+    SavedIndex index(fixture.cache());
+    const auto before = index;
+    index.AddUnused(500);
+    index.Write();
+    CHECK(!SavedIndex(fixture.cache()).Compact());
+    // A read-only store reads it and leaves it alone.
+    auto readOnly = fixture.Options();
+    readOnly.readOnly = true;
+    Boot(readOnly, [&](ShaderStore& store) {
+        CHECK(store.IndexInfo().dependencySets == 506);
+        CHECK(RunIndexed(store, fixture)[0].outcome == ShaderStoreOutcome::Hit);
+    });
+    CHECK(SavedIndex(fixture.cache()).sets.size() == 506);
+    CheckIndexedIsWarm(fixture);
+    const SavedIndex after(fixture.cache());
+    CHECK(after.Compact());
+    CHECK(after.sets == before.sets && after.paths == before.paths && after.files.size() == before.files.size());
+    CHECK(after.variants.size() == before.variants.size());
+    Boot(fixture, [&](ShaderStore& store) {
+        const auto info = store.IndexInfo();
+        CHECK(info.dependencySets == 3 && info.artifacts == 3 && info.protectedArtifacts == 3 && info.protectedMissing == 0);
+    });
+    CheckIndexedIsWarm(fixture);
+}
+
+// The save that shrinks the index is cut short, or cannot be written: the other slot still answers everything.
+void TestShrinkingSaveCanFail() {
+    for (const bool torn : { true, false }) {
+        Fixture fixture;
+        WriteIndexed(fixture);
+        Boot(fixture, [&](ShaderStore& store) { RunIndexed(store, fixture); });
+        SavedIndex index(fixture.cache());
+        index.AddUnused(500);
+        index.Write();
+        const auto other = fixture.cache() / (index.slot.filename() == "index.a" ? "index.b" : "index.a");
+        std::error_code ec;
+        if (torn) {
+            Boot(fixture, [&](ShaderStore& store) { RunIndexed(store, fixture); });
+            CHECK(SavedIndex(fixture.cache()).slot == other);
+            const auto text = ReadFile(other);
+            WriteFile(other, text.substr(0, text.size() / 2));
+        } else {
+            fs::remove(other, ec);
+            fs::create_directories(other / "blocks the write");
+            Boot(fixture, [&](ShaderStore& store) {
+                RunIndexed(store, fixture);
+                store.Flush();
+                CHECK(store.IndexInfo().savedBytes == 0);
+            });
+            fs::remove_all(other, ec);
+        }
+        CheckIndexedIsWarm(fixture);
+        CHECK(SavedIndex(fixture.cache()).slot == other && SavedIndex(fixture.cache()).Compact());
+        CheckIndexedIsWarm(fixture);
+    }
+}
+
+// Saves run while other threads look up, build and record. Every state saved is whole, and so is the last.
+void TestSavesDuringLookups() {
+    Fixture fixture;
+    constexpr int kVariants = 64;
+    WriteFile(fixture.shaders() / "Shared.hlsli", "shared\n");
+    for (int i = 0; i < kVariants; ++i) {
+        WriteFile(fixture.shaders() / ("Own" + std::to_string(i) + ".hlsli"), "own 0\n");
+        WriteFile(fixture.shaders() / ("V" + std::to_string(i) + ".hlsl"), "#include \"Shared.hlsli\"\n#include \"Own" + std::to_string(i) + ".hlsli\"\n" + std::to_string(i) + "\n");
+    }
+    const auto runAll = [&](ShaderStore& store) {
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 8; ++t) {
+            threads.emplace_back([&, t] {
+                for (int i = 0; i < kVariants; ++i) {
+                    const int which = (i + t * 8) % kVariants;
+                    const auto result = Run(store, fixture, Variant{ "V" + std::to_string(which) + ".hlsl" });
+                    CHECK(result.outcome != ShaderStoreOutcome::Failed);
+                    CHECK(Text(result).find("\n" + std::to_string(which) + "\n") != std::string::npos);
+                }
+            });
+        }
+        for (auto& thread : threads) thread.join();
+    };
+    Boot(fixture, [&](ShaderStore& store) {
+        runAll(store);
+        std::atomic<bool> stop{};
+        std::thread saver([&] {
+            while (!stop) {
+                store.Flush();
+                CHECK(SavedIndex(fixture.cache()).Compact());
+            }
+        });
+        for (int edit = 1; edit <= 10; ++edit) {
+            for (int i = edit; i < kVariants; i += 3) WriteFile(fixture.shaders() / ("Own" + std::to_string(i) + ".hlsli"), "own " + std::to_string(edit) + "\n");
+            store.BeginGeneration();
+            runAll(store);
+        }
+        stop = true;
+        saver.join();
+    });
+    Boot(fixture, [&](ShaderStore& store) {
+        CHECK(store.IndexInfo().dependencySets == kVariants);
+        runAll(store);
+        CHECK(g_preprocesses == 0 && g_compiles == 0);
+    });
+}
+
 // The startup cost of an index the size of the game's, about 7,000 artifacts. Printed, not checked.
 void TestIndexLoadTimeAtGameSize() {
     Fixture fixture;
@@ -1352,6 +2038,22 @@ int main() {
     TestCompactionReclaimsSpace();
     TestEvictionCompactsThePacks();
     TestReadOnlyStoreWritesNothing();
+    TestProtectedSetSurvivesALimitBelowItsSize();
+    TestTheLimitCountsUnprotectedBytesOnly();
+    TestAbandonedProtectedSetChangesNothing();
+    TestNewProtectedSetReleasesTheOld();
+    TestDamagedProtectedSetFallsBack();
+    TestProtectedSetAndTheFormatBeforeIt();
+    TestProtectedSetCollectsFromManyThreads();
+    TestWhatAProtectedSetCollects();
+    TestMissingProtectedArtifacts();
+    TestOnlyTheOwnerProtects();
+    TestProtectedSetWriteFailure();
+    TestClearAndTheProtectedSet();
+    TestSavedIndexHoldsOnlyUsedSets();
+    TestIndexWithUnusedSetsShrinks();
+    TestShrinkingSaveCanFail();
+    TestSavesDuringLookups();
     TestIndexLoadTimeAtGameSize();
     std::puts("ShaderStore tests passed");
     return 0;
