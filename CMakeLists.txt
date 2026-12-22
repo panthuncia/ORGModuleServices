@@ -71,6 +71,8 @@ add_library(ORGModuleServices::ORGModuleServices ALIAS ORGModuleServices)
 # The module's shaders (the passes', ImGui/ImGuiBackend.h's, RasterProgram's default vertex stage). A host compiles them with its own
 # programs and ships this folder's files under "ORGModuleServices/" in its shader folder.
 set(ORG_MODULE_SERVICES_SHADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders" CACHE INTERNAL "ORGModuleServices pass shaders")
+# What the CMake projects of render graph modules share is OrgModule.cmake in this folder.
+set(ORG_MODULE_SERVICES_CMAKE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/cmake" CACHE INTERNAL "ORGModuleServices CMake scripts")
 target_compile_features(ORGModuleServices PUBLIC cxx_std_20)
 target_include_directories(ORGModuleServices PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
