@@ -72,8 +72,9 @@ std::shared_ptr<const void> ContentOwners::Snapshot(const SealLists& seal) {
     if (!m_changed)
         return m_sealed;
     auto lists = TakeLists();
+    // The next snapshot leaves the retiring owners out. Kept as the last one, this would hold them for as long as nothing changes.
+    m_changed = !lists.retiring.empty();
     m_sealed = seal ? seal(std::move(lists)) : nullptr;
-    m_changed = false;
     ++m_snapshotsMade;
     return m_sealed;
 }
