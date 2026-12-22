@@ -137,6 +137,13 @@ public:
     // Setup: call before the compiler is shared with other threads. Requests submitted earlier keep their executor.
     // Queued compiles keep the compiler's internals alive, so destroying the ShaderCompiler before they run is safe.
     void Configure(Submit submit);
+    // Looks at every result with a binary before it is returned: one just compiled and one from the store. A memory-cache hit
+    // was looked at when it was made. Runs on the compile's thread with no lock held. request is what DXC compiled: after a
+    // transform, the rewritten source and no transform. The inspector may compile a changed request with CompileHere, for
+    // example with debugInfo, and that result is inspected too.
+    using Inspector = std::function<void(const ShaderCompileRequest& request, const ShaderArtifact& artifact)>;
+    // Setup: call before the compiler is shared with other threads. Empty (the default) inspects nothing.
+    void Inspect(Inspector inspector);
     void ClearMemoryCache();
 
 private:

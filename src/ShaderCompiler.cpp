@@ -445,6 +445,7 @@ public:
             if (!Transform(request, arguments, source, transformed, result.diagnostics)) return result;
             source.assign(reinterpret_cast<const std::byte*>(transformed.data()), reinterpret_cast<const std::byte*>(transformed.data()) + transformed.size());
             request.source = source;
+            request.transform.reset();
         }
         Build build(*this, arguments, request.format);
         ShaderVariantRequest variant;
@@ -467,6 +468,7 @@ public:
             for (const wchar_t c : request.entryPoint) entry += static_cast<char>(c);
             result.warning = ComputeLocalArrayWarning(result.binary, request.sourceName, entry);
         }
+        if (inspector_ && !result.binary.empty()) inspector_(request, result);
         if (request.keepInMemory) { std::scoped_lock lock(mutex_); memory_[key] = result; }
         return result;
     }
@@ -506,6 +508,7 @@ public:
     std::unordered_map<uint64_t, ShaderArtifact> memory_;
     std::unordered_map<uint64_t, std::shared_ptr<Flight>> flights_;
     Submit submit_;
+    Inspector inspector_;
 };
 
 namespace {
@@ -618,6 +621,7 @@ std::shared_future<ShaderArtifact> ShaderCompiler::Start(ShaderCompileRequest re
     return future;
 }
 void ShaderCompiler::Configure(Submit submit) { std::scoped_lock lock(impl_->mutex_); impl_->submit_ = std::move(submit); }
+void ShaderCompiler::Inspect(Inspector inspector) { impl_->inspector_ = std::move(inspector); }
 ShaderArtifact ShaderCompiler::Compile(ShaderCompileRequest request) { return CompileAsync(std::move(request)).get(); }
 ShaderArtifact ShaderCompiler::CompileHere(ShaderCompileRequest request) { return Start(std::move(request), {}, true).get(); }
 void ShaderCompiler::ClearMemoryCache() { std::scoped_lock lock(impl_->mutex_); impl_->memory_.clear(); }
