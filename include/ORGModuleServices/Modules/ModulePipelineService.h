@@ -146,6 +146,9 @@ public:
     // Whether the primary device's build is ready to bind without waiting. A pipeline a graph build declared (DeclarePipeline)
     // is ready by the graph's first frame, so the default answers true; a requested one (RequestPipeline) answers its build.
     virtual bool Ready() const noexcept { return true; }
+    // Whether the primary device's build failed: it is not ready and nothing is building it, so waiting for it would not end. A
+    // shader reload may still build it. The default suits a host that throws on a failed build.
+    virtual bool Failed() const noexcept { return false; }
 };
 
 // The host's side of a command signature handle. BasicRenderer wraps a br::CommandSignatureState.
@@ -167,6 +170,8 @@ public:
     explicit operator bool() const noexcept { return static_cast<bool>(m_source); }
     // Whether it can be bound now without waiting (IPipelineSource::Ready). False when none was declared.
     bool Ready() const noexcept { return m_source && m_source->Ready(); }
+    // Whether its build failed (IPipelineSource::Failed). False when none was declared.
+    bool Failed() const noexcept { return m_source && m_source->Failed(); }
 
     std::shared_ptr<const org::PipelineStatePayload> Bound() const {
         if (!m_source) throw std::runtime_error("ModulePipeline: no pipeline was declared");

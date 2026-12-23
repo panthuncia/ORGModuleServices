@@ -397,6 +397,17 @@ void TestContracts() {
     // An undeclared pipeline handle is empty and has no revision identity.
     ModulePipeline empty;
     assert(!empty && empty.PeekPayload() == nullptr && empty.GetGeneration() == 0);
+    assert(!empty.Ready() && !empty.Failed());
+
+    // A failed build is neither ready nor pending, so nothing waits for it.
+    struct FailedSource final : IPipelineSource {
+        std::shared_ptr<const org::PipelineStatePayload> Bound() const override { throw std::runtime_error("the build failed"); }
+        const org::PipelineStatePayload* Peek() const noexcept override { return nullptr; }
+        bool Ready() const noexcept override { return false; }
+        bool Failed() const noexcept override { return true; }
+    };
+    const ModulePipeline failed{ std::make_shared<FailedSource>() };
+    assert(failed && !failed.Ready() && failed.Failed());
     std::vector<uint64_t> revision;
     AppendPipelineRevision(revision, empty);
     assert((revision == std::vector<uint64_t>{ 0, 0 }));
