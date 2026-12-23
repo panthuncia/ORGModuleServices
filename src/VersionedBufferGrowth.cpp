@@ -67,12 +67,20 @@ GrownVersion MakeAndFill(const VersionGrowthRequest& request, std::vector<std::s
     return out;
 }
 
+// The fills queued for versions that are given up. Their backings go back to the pool, so nothing may write them any more.
+void CancelFills(const std::vector<std::shared_ptr<TrackedUploadTicket>>& tickets) {
+    for (const auto& ticket : tickets) ticket->Cancel();
+}
+
 } // namespace
 
 GrownVersion GrowVersion(const VersionGrowthRequest& request) {
     std::vector<std::shared_ptr<TrackedUploadTicket>> tickets;
     auto out = MakeAndFill(request, tickets);
-    if (!out.error.empty()) return out;
+    if (!out.error.empty()) {
+        CancelFills(tickets);
+        return out;
+    }
     out.ready = TokenForTickets(std::move(tickets));
     return out;
 }
@@ -85,6 +93,7 @@ GrownVersions GrowVersions(std::span<const VersionGrowthRequest> requests) {
     for (const auto& request : requests) {
         auto grown = MakeAndFill(request, tickets);
         if (!grown.error.empty()) {
+            CancelFills(tickets);
             GrownVersions failed;
             failed.error = std::move(grown.error);
             return failed;

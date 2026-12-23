@@ -78,6 +78,30 @@ void Forget(Backing& backing) noexcept {
     backing.contentEpoch.store(0, std::memory_order_release);
 }
 
+// The version's token, which forgets the backing's contents once an upload into it is cancelled or found cancelled: the bytes its
+// contentEpoch names never arrived, so the next version writes it whole.
+std::shared_ptr<const async::GpuSubmissionSet> ForgetWhenFailed(
+    std::shared_ptr<const async::GpuSubmissionSet> token, const std::shared_ptr<Backing>& backing) {
+    if (!token) return {};
+    auto watching = std::make_shared<async::GpuSubmissionSet>(*token);
+    const std::weak_ptr<Backing> filled = backing;
+    const auto forget = [filled] {
+        // Not the image: it is the lease holder's, and is read only with a contentEpoch.
+        if (const auto held = filled.lock()) held->contentEpoch.store(0, std::memory_order_release);
+    };
+    watching->isFailed = [failed = token->isFailed, forget] {
+        if (!failed || !failed()) return false;
+        forget();
+        return true;
+    };
+    watching->cancel = [cancel = token->cancel, forget] {
+        if (!cancel || !cancel()) return false;
+        forget();
+        return true;
+    };
+    return watching;
+}
+
 VersionedBufferBuildOutcome Build(const VersionedBufferBuildInput& input, const VersionedBufferBuildContext& context) {
     const auto stopped = [&] { return context.stopRequested && context.stopRequested(); };
     if (!input.uploadService || input.elementStride == 0u) return Fail("versioned buffer input/upload service/stride missing");
@@ -162,6 +186,11 @@ VersionedBufferBuildOutcome Build(const VersionedBufferBuildInput& input, const 
         if (dirtyRanges.size() > 128u || dirtyBytes * 2u > image->ByteSize()) dirtyRanges.assign(1u, DirtyRange{0, image->ByteSize()});
         // From here the backing's contents change: until the new contentEpoch is set it holds nothing a successor may rely on.
         Forget(backing);
+        // Gives the version up: the uploads queued already must not write into the backing once the pool has it back.
+        const auto giveUp = [&](const char* error) {
+            for (const auto& queued : tickets) queued->Cancel();
+            return Fail(error);
+        };
         for (const auto& range : dirtyRanges) {
             std::size_t remaining = range.size;
             std::size_t offset = range.offset;
@@ -177,13 +206,13 @@ VersionedBufferBuildOutcome Build(const VersionedBufferBuildInput& input, const 
                 offset += size;
                 remaining -= size;
             }
-            if (remaining != 0u) return Fail("versioned buffer paged image does not cover upload range");
+            if (remaining != 0u) return giveUp("versioned buffer paged image does not cover upload range");
             // The backing is a pool lease (no lease and retired on the clock before it was handed out), so no queue touches it
             // during the copy: that is what makes the worker path legal.
-            if (backing.retired.load(std::memory_order_acquire)) return Fail("versioned buffer backing was retired before its upload was queued");
+            if (backing.retired.load(std::memory_order_acquire)) return giveUp("versioned buffer backing was retired before its upload was queued");
             auto ticket = input.uploadService->QueueTrackedStreamingUploadSegments(segments, range.size,
                 WorkerOwnedDestination{resource, WorkerOwnedDestination::Ownership::PooledBackingLease}, range.offset);
-            if (!ticket) return Fail("versioned buffer streaming upload enqueue failed");
+            if (!ticket) return giveUp("versioned buffer streaming upload enqueue failed");
             tickets.push_back(std::move(ticket));
         }
     }
@@ -205,12 +234,12 @@ VersionedBufferBuildOutcome Build(const VersionedBufferBuildInput& input, const 
     version->shrunk = choice.shrunk;
     version->image = input.gpuWritten ? nullptr : std::move(image);
     version->tag = input.tag;
-    version->lease = std::move(lease);
 
     VersionedBufferBuildOutcome outcome;
     outcome.kind = VersionedBufferBuildOutcome::Kind::Ready;
+    outcome.ready = ForgetWhenFailed(TokenForTickets(std::move(tickets)), lease.Get());
+    version->lease = std::move(lease);
     outcome.version = std::move(version);
-    outcome.ready = TokenForTickets(std::move(tickets));
     return outcome;
 }
 
@@ -404,7 +433,6 @@ VersionedBufferBuildOutcome BuildFromPredecessor(const VersionedBufferBuildInput
     version->backingEpoch = backing.generation;
     version->resource = resource;
     version->tag = input.tag;
-    version->lease = std::move(lease);
     for (const auto& upload : uploads) version->uploadedBytes += upload.size;
     for (const auto& copy : copies) version->copiedBytes += copy.size;
     version->copiedWhole = copiedWhole;
@@ -413,12 +441,13 @@ VersionedBufferBuildOutcome BuildFromPredecessor(const VersionedBufferBuildInput
 
     VersionedBufferBuildOutcome outcome;
     outcome.kind = VersionedBufferBuildOutcome::Kind::Ready;
-    outcome.version = std::move(version);
     struct Hold {
         std::shared_ptr<const PublishedBufferVersion> previous;
         std::shared_ptr<const void> keep;
     };
-    outcome.ready = TokenHolding(std::move(tickets), std::make_shared<const Hold>(Hold{previous, input.keep}));
+    outcome.ready = ForgetWhenFailed(TokenHolding(std::move(tickets), std::make_shared<const Hold>(Hold{previous, input.keep})), lease.Get());
+    version->lease = std::move(lease);
+    outcome.version = std::move(version);
     return outcome;
 }
 
