@@ -4,6 +4,7 @@
 #include <chrono>
 #include <ORGModuleServices/Async/VersionedBufferProducer.h>
 #include <ORGModuleServices/BackingPool.h>
+#include <ORGModuleServices/BufferJournal.h>
 #include <ORGModuleServices/VersionedBufferBuild.h>
 
 #include "Render/Runtime/IUploadService.h"
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -31,7 +33,8 @@ void Check(bool condition, const std::source_location location = std::source_loc
     std::abort();
 }
 
-// Records the worker-path uploads into per-resource byte images; tickets complete at once.
+// Records the worker-path uploads into per-resource byte images; tickets complete at once, or with `defer` when Flush submits what was
+// queued (a cancelled ticket's writes never land).
 class RecordingUploads final : public org::runtime::IUploadService {
 public:
     struct Upload {
@@ -41,23 +44,44 @@ public:
     std::map<const org::Resource*, std::vector<std::byte>> memory;
     std::vector<Upload> uploads;
     bool refuse = false;
+    bool defer = false;
+    std::vector<std::pair<std::shared_ptr<org::TrackedUploadTicket>, std::function<void()>>> queued;
+
+    std::shared_ptr<org::TrackedUploadTicket> Land(std::function<void()> write) {
+        auto ticket = std::make_shared<org::TrackedUploadTicket>();
+        if (defer) {
+            queued.emplace_back(ticket, std::move(write));
+            return ticket;
+        }
+        write();
+        ticket->state.store(org::TrackedUploadTicketState::Completed);
+        return ticket;
+    }
+    void Flush() {
+        for (auto& [ticket, write] : queued) {
+            auto expected = org::TrackedUploadTicketState::Queued;
+            if (ticket->state.compare_exchange_strong(expected, org::TrackedUploadTicketState::Completed)) write();
+        }
+        queued.clear();
+    }
 
     std::shared_ptr<org::TrackedUploadTicket> QueueTrackedStreamingUploadSegments(std::span<const org::StreamingUploadSegment> segments,
         size_t totalSize, org::WorkerOwnedDestination destination, size_t dstOffset) override {
         if (refuse) return {};
         Check(destination.ownership == org::WorkerOwnedDestination::Ownership::PooledBackingLease && destination.resource);
-        auto& bytes = memory[destination.resource.get()];
-        if (bytes.size() < dstOffset + totalSize) bytes.resize(dstOffset + totalSize);
-        std::size_t cursor = dstOffset;
+        // Staged when queued, as the service does: the segments are only valid during the call.
+        std::vector<std::byte> staged;
         for (const auto& segment : segments) {
-            std::memcpy(bytes.data() + cursor, segment.data, segment.size);
-            cursor += segment.size;
+            const auto* data = reinterpret_cast<const std::byte*>(segment.data);
+            staged.insert(staged.end(), data, data + segment.size);
         }
-        Check(cursor == dstOffset + totalSize);
+        Check(staged.size() == totalSize);
         uploads.push_back({destination.resource.get(), dstOffset, totalSize});
-        auto ticket = std::make_shared<org::TrackedUploadTicket>();
-        ticket->state.store(org::TrackedUploadTicketState::Completed);
-        return ticket;
+        return Land([this, resource = destination.resource.get(), dstOffset, staged = std::move(staged)] {
+            auto& bytes = memory[resource];
+            if (bytes.size() < dstOffset + staged.size()) bytes.resize(dstOffset + staged.size());
+            std::memcpy(bytes.data() + dstOffset, staged.data(), staged.size());
+        });
     }
     std::size_t UploadedBytes() const {
         std::size_t total = 0;
@@ -81,17 +105,20 @@ public:
         Check(destination.ownership == org::WorkerOwnedDestination::Ownership::PooledBackingLease && destination.resource && source);
         Check(source.get() != destination.resource.get());
         ++copyCalls;
-        const auto& from = memory.at(source.get());
-        auto& to = memory[destination.resource.get()];
         for (const auto& range : ranges) {
-            Check(range.size != 0u && from.size() >= range.srcOffset + range.size);
-            if (to.size() < range.dstOffset + range.size) to.resize(range.dstOffset + range.size);
-            std::memcpy(to.data() + range.dstOffset, from.data() + range.srcOffset, range.size);
+            Check(range.size != 0u);
             copies.push_back({source.get(), destination.resource.get(), range.srcOffset, range.dstOffset, range.size});
         }
-        auto ticket = std::make_shared<org::TrackedUploadTicket>();
-        ticket->state.store(org::TrackedUploadTicketState::Completed);
-        return ticket;
+        return Land([this, source = source.get(), resource = destination.resource.get(),
+                        ranges = std::vector<org::StreamingCopyRange>(ranges.begin(), ranges.end())] {
+            const auto& from = memory.at(source);
+            auto& to = memory[resource];
+            for (const auto& range : ranges) {
+                Check(from.size() >= range.srcOffset + range.size);
+                if (to.size() < range.dstOffset + range.size) to.resize(range.dstOffset + range.size);
+                std::memcpy(to.data() + range.dstOffset, from.data() + range.srcOffset, range.size);
+            }
+        });
     }
     std::size_t CopiedBytes() const {
         std::size_t total = 0;
@@ -305,6 +332,139 @@ void TestPredecessorCopy() {
     Check(outcome.kind == VersionedBufferBuildOutcome::Kind::Failed && uploads->uploads.empty());
 }
 
+// A version whose uploads were cancelled, or were still queued when its backing was leased again, leaves a backing that holds nothing: a
+// later version built into it from the journal has every row.
+void TestCancelledUploads() {
+    auto clock = std::make_shared<RetirementClock>();
+    auto pool = MakePool(clock);
+    auto uploads = std::make_shared<RecordingUploads>();
+    std::vector<std::uint32_t> rows(64);
+    for (std::uint32_t row = 0; row < rows.size(); ++row) rows[row] = row;
+    const auto contents = [&] { return std::as_bytes(std::span(rows)); };
+    BufferJournal journal(sizeof(std::uint32_t));
+    journal.SetBackingPool(pool);
+    journal.Initialize(contents(), rows.size(), rows.size());
+    const auto set = [&](std::size_t row, std::uint32_t value) {
+        rows[row] = value;
+        journal.AppendWrite(row, std::as_bytes(std::span(&rows[row], 1)), rows.size());
+    };
+    std::uint64_t revision = 0;
+    const auto build = [&] {
+        auto capture = journal.CaptureDesired();
+        VersionedBufferBuildInput input;
+        input.uploadOwner = uploads;
+        input.uploadService = uploads.get();
+        input.debugName = "cancelled";
+        input.writeSequence = capture.writeSequence;
+        input.elementStride = sizeof(std::uint32_t);
+        input.elementCount = capture.elementCount;
+        input.capacity = capture.capacity;
+        input.previous = std::move(capture.previous);
+        input.backingPool = pool;
+        input.writes = std::move(capture.writes);
+        input.image = std::move(capture.image);
+        input.journalBaseSequence = capture.journalBaseSequence;
+        uploads->Clear();
+        auto outcome = BuildVersionedBuffer(input, Context(++revision));
+        Check(outcome.kind == VersionedBufferBuildOutcome::Kind::Ready && outcome.version && outcome.ready);
+        return outcome;
+    };
+
+    // Two published versions, then the first one's backing A is free, two rows behind.
+    auto first = build();
+    const auto* backingA = first.version->lease.Get().get();
+    journal.Acknowledge(first.version);
+    set(5, 500);
+    auto second = build();
+    Check(second.version->lease.Get().get() != backingA);
+    journal.Acknowledge(second.version);
+    first = {};
+
+    // A catches up for the next version, whose uploads are cancelled.
+    uploads->defer = true;
+    set(9, 900);
+    auto cancelled = build();
+    Check(cancelled.version->lease.Get().get() == backingA && uploads->UploadedBytes() < contents().size());
+    Check(cancelled.ready->Cancel() && cancelled.ready->Failed());
+    cancelled = {};
+
+    // The next one is dropped with its uploads queued: they are cancelled when A is leased again.
+    set(20, 2000);
+    auto dropped = build();
+    Check(dropped.version->lease.Get().get() == backingA && uploads->UploadedBytes() == contents().size());
+    const auto droppedReady = dropped.ready;
+    dropped = {};
+    set(30, 3000);
+    auto last = build();
+    Check(last.version->lease.Get().get() == backingA && droppedReady->Failed());
+    uploads->Flush();
+    Check(last.ready->Complete());
+    CheckContents(*uploads, last.version->lease, contents());
+
+    // Submitted uploads still count: the next version into A sends only what it lacks.
+    journal.Acknowledge(last.version);
+    second = {};
+    set(40, 4000);
+    auto other = build();
+    uploads->Flush();
+    journal.Acknowledge(other.version);
+    last = {};
+    set(41, 4100);
+    auto caughtUp = build();
+    uploads->Flush();
+    Check(caughtUp.version->lease.Get().get() == backingA && uploads->UploadedBytes() < contents().size());
+    CheckContents(*uploads, caughtUp.version->lease, contents());
+}
+
+// The same with the predecessor copy, and a predecessor whose own uploads were cancelled cannot be copied from.
+void TestCancelledPredecessorCopy() {
+    auto clock = std::make_shared<RetirementClock>();
+    auto pool = MakePool(clock);
+    auto uploads = std::make_shared<RecordingUploads>();
+    std::vector<std::uint32_t> rows(16, 1);
+    std::uint64_t next = 0;
+    const auto build = [&](std::shared_ptr<const PublishedBufferVersion> previous, std::optional<std::size_t> row) {
+        VersionedBufferBuildInput input;
+        input.uploadOwner = uploads;
+        input.uploadService = uploads.get();
+        input.writeSequence = ++next;
+        input.elementStride = sizeof(std::uint32_t);
+        input.elementCount = rows.size();
+        input.capacity = rows.size();
+        input.backingPool = pool;
+        input.previous = std::move(previous);
+        input.changedSince = [](std::uint64_t) { return std::optional<std::vector<BufferByteRange>>(std::in_place); };
+        input.emitDelta = [&, row](const auto& write) {
+            if (row)
+                write(&rows[*row], sizeof(std::uint32_t), *row * sizeof(std::uint32_t));
+            else
+                write(rows.data(), rows.size() * sizeof(std::uint32_t), 0);
+        };
+        uploads->Clear();
+        return BuildVersionedBuffer(input, Context(next));
+    };
+    auto first = build(nullptr, std::nullopt);
+    Check(first.kind == VersionedBufferBuildOutcome::Kind::Ready);
+    uploads->defer = true;
+    rows[3] = 30;
+    auto cancelled = build(first.version, 3);
+    Check(cancelled.kind == VersionedBufferBuildOutcome::Kind::Ready && cancelled.ready->Cancel());
+    const auto* backing = cancelled.version->lease.Get().get();
+    Check(build(cancelled.version, 3).kind == VersionedBufferBuildOutcome::Kind::Failed);
+
+    // A good version while the cancelled one still leases its backing, then one into that backing: changedSince would say it lacks
+    // nothing, but it is copied whole.
+    auto third = build(first.version, 3);
+    Check(third.kind == VersionedBufferBuildOutcome::Kind::Ready);
+    uploads->Flush();
+    cancelled = {};
+    rows[7] = 70;
+    auto last = build(third.version, 7);
+    Check(last.kind == VersionedBufferBuildOutcome::Kind::Ready && last.version->copiedWhole && last.version->lease.Get().get() == backing);
+    uploads->Flush();
+    CheckContents(*uploads, last.version->lease, std::as_bytes(std::span(rows)));
+}
+
 void TestExhaustionSuspends() {
     auto clock = std::make_shared<RetirementClock>();
     auto pool = MakePool(clock, 1);
@@ -416,6 +576,8 @@ void TestPredecessorShrink() {
 int main() {
     TestPredecessorCopy();
     TestPredecessorShrink();
+    TestCancelledUploads();
+    TestCancelledPredecessorCopy();
     TestExhaustionSuspends();
     std::puts("ORGBufferBuildTests: all passed");
     return 0;

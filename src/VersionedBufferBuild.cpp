@@ -75,8 +75,38 @@ VersionedBufferBuildOutcome Cancel() {
 // The leased backing holds nothing a successor may catch up from (a build that failed after writing part of it).
 void Forget(Backing& backing) noexcept {
     backing.image.reset();
+    backing.uploads.reset();
     backing.contentEpoch.store(0, std::memory_order_release);
 }
+
+using UploadTickets = std::vector<std::shared_ptr<TrackedUploadTicket>>;
+
+// The journal position the leased backing holds (0: nothing). An upload of its last version that was cancelled never reached it. One
+// not submitted yet is cancelled here: no lease names that version any more, it could still be cancelled after this build relied on
+// it, and in one batch with this build's uploads it would have no order against them.
+std::uint64_t HeldEpoch(Backing& backing) {
+    if (const auto uploads = backing.uploads) {
+        bool landed = true;
+        for (const auto& ticket : *uploads)
+            if (ticket->Cancel()) landed = false;  // false once submitted: then it can no longer be cancelled
+        if (!landed) Forget(backing);
+    }
+    return backing.contentEpoch.load(std::memory_order_acquire);
+}
+
+bool UploadsCancelled(const Backing& backing) {
+    return backing.uploads && std::ranges::any_of(*backing.uploads, [](const auto& ticket) {
+        return ticket->state.load(std::memory_order_acquire) == TrackedUploadTicketState::Cancelled;
+    });
+}
+
+// The tickets as the backing and the version's token share them. Null without any.
+std::shared_ptr<const UploadTickets> ShareTickets(UploadTickets tickets) {
+    std::erase(tickets, nullptr);
+    return tickets.empty() ? nullptr : std::make_shared<const UploadTickets>(std::move(tickets));
+}
+
+std::shared_ptr<async::GpuSubmissionSet> TokenForShared(std::shared_ptr<const UploadTickets> shared);
 
 VersionedBufferBuildOutcome Build(const VersionedBufferBuildInput& input, const VersionedBufferBuildContext& context) {
     const auto stopped = [&] { return context.stopRequested && context.stopRequested(); };
@@ -131,7 +161,7 @@ VersionedBufferBuildOutcome Build(const VersionedBufferBuildInput& input, const 
             std::size_t offset = 0, size = 0;
         };
         std::vector<DirtyRange> dirtyRanges;
-        const auto held = backing.contentEpoch.load(std::memory_order_acquire);
+        const auto held = HeldEpoch(backing);
         // Catch up from what the backing holds: every journal write since its contentEpoch, when the journal reaches back that far.
         // An append grows the image, so a smaller held image still qualifies; what lies past it is filled below.
         const bool journalCoversBacking = !acquired.allocated && input.image && held != 0 && held >= input.journalBaseSequence &&
@@ -187,7 +217,9 @@ VersionedBufferBuildOutcome Build(const VersionedBufferBuildInput& input, const 
             tickets.push_back(std::move(ticket));
         }
     }
+    const auto uploads = ShareTickets(std::move(tickets));
     backing.image = input.gpuWritten ? nullptr : image;
+    backing.uploads = uploads;
     backing.contentEpoch.store(input.writeSequence, std::memory_order_release);
 
     auto version = std::make_shared<PublishedBufferVersion>();
@@ -210,7 +242,7 @@ VersionedBufferBuildOutcome Build(const VersionedBufferBuildInput& input, const 
     VersionedBufferBuildOutcome outcome;
     outcome.kind = VersionedBufferBuildOutcome::Kind::Ready;
     outcome.version = std::move(version);
-    outcome.ready = TokenForTickets(std::move(tickets));
+    outcome.ready = TokenForShared(uploads);
     return outcome;
 }
 
@@ -255,14 +287,13 @@ private:
     std::map<std::uint64_t, std::uint64_t> m_intervals;
 };
 
-// TokenForTickets' token, also holding `hold` (the predecessor the copy reads, the host's delta source) while it lives.
+// TokenForShared's token, also holding `hold` (the predecessor the copy reads, the host's delta source) while it lives.
 std::shared_ptr<const async::GpuSubmissionSet> TokenHolding(
-    std::vector<std::shared_ptr<TrackedUploadTicket>> tickets, std::shared_ptr<const void> hold) {
-    auto token = TokenForTickets(std::move(tickets));
+    std::shared_ptr<const UploadTickets> tickets, std::shared_ptr<const void> hold) {
+    auto token = TokenForShared(std::move(tickets));
     if (!token) return {};
-    auto holding = std::make_shared<async::GpuSubmissionSet>(*token);
-    holding->isComplete = [complete = token->isComplete, hold = std::move(hold)] { return complete(); };
-    return holding;
+    token->isComplete = [complete = std::move(token->isComplete), hold = std::move(hold)] { return complete(); };
+    return token;
 }
 
 // Predecessor copy (Input::emitDelta): previous's contents GPU-copied into the leased backing where it lacks them, plus the delta uploaded.
@@ -306,6 +337,7 @@ VersionedBufferBuildOutcome BuildFromPredecessor(const VersionedBufferBuildInput
     const auto& resource = backing.buffer;
     if (!resource) return Fail("versioned buffer backing has no buffer");
     if (previous && resource == previous->resource) return Fail("versioned buffer predecessor copy leased its predecessor's backing");
+    if (previous && previous->lease && UploadsCancelled(*previous->lease)) return Fail("versioned buffer predecessor's uploads were cancelled");
     // Everything below writes [0, usedBytes): the delta is checked against it, and the predecessor's copy is clipped to it (copyLimit),
     // so a smaller class than previous's (a shrink) is written only within what it holds.
     if (usedBytes > backing.byteCapacity) return Fail("versioned buffer backing smaller than the version's used bytes");
@@ -341,9 +373,9 @@ VersionedBufferBuildOutcome BuildFromPredecessor(const VersionedBufferBuildInput
     // What the backing lacks of previous: changedSince its contentEpoch, or previous's used bytes whole; less the delta.
     std::vector<StreamingCopyRange> copies;
     bool copiedWhole = false;
+    const auto held = HeldEpoch(backing);
     if (previous) {
         const auto copyLimit = (std::min)(previous->elementCount * previous->elementStride, usedBytes);
-        const auto held = backing.contentEpoch.load(std::memory_order_acquire);
         ByteIntervals missing;
         bool whole = acquired.allocated || held == 0u || held > previous->writeSequence || backing.capacityClass != previous->capacity;
         if (!whole && held != previous->writeSequence) {
@@ -390,6 +422,8 @@ VersionedBufferBuildOutcome BuildFromPredecessor(const VersionedBufferBuildInput
         }
         tickets.push_back(std::move(ticket));
     }
+    const auto shared = ShareTickets(std::move(tickets));
+    backing.uploads = shared;
     backing.contentEpoch.store(input.writeSequence, std::memory_order_release);
 
     auto version = std::make_shared<PublishedBufferVersion>();
@@ -418,7 +452,7 @@ VersionedBufferBuildOutcome BuildFromPredecessor(const VersionedBufferBuildInput
         std::shared_ptr<const PublishedBufferVersion> previous;
         std::shared_ptr<const void> keep;
     };
-    outcome.ready = TokenHolding(std::move(tickets), std::make_shared<const Hold>(Hold{previous, input.keep}));
+    outcome.ready = TokenHolding(shared, std::make_shared<const Hold>(Hold{previous, input.keep}));
     return outcome;
 }
 
@@ -499,10 +533,14 @@ std::shared_ptr<const std::vector<std::byte>> ReplayVersionedBuffer(const Versio
 }
 
 std::shared_ptr<const async::GpuSubmissionSet> TokenForTickets(std::vector<std::shared_ptr<TrackedUploadTicket>> tickets) {
-    std::erase(tickets, nullptr);
-    if (tickets.empty()) return {};
+    return TokenForShared(ShareTickets(std::move(tickets)));
+}
+
+namespace {
+
+std::shared_ptr<async::GpuSubmissionSet> TokenForShared(std::shared_ptr<const UploadTickets> shared) {
+    if (!shared) return {};
     auto token = std::make_shared<async::GpuSubmissionSet>();
-    auto shared = std::make_shared<const std::vector<std::shared_ptr<TrackedUploadTicket>>>(std::move(tickets));
     token->submissions.reserve(shared->size());
     for (const auto& ticket : *shared) {
         async::GpuQueueSubmission submission;
@@ -551,4 +589,7 @@ std::shared_ptr<const async::GpuSubmissionSet> TokenForTickets(std::vector<std::
     token->completionNotificationsAreAuthoritative = true;
     return token;
 }
+
+} // namespace
+
 } // namespace org::services

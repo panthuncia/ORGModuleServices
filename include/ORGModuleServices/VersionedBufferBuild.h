@@ -152,7 +152,8 @@ struct VersionedBufferBuildOutcome {
  * @brief Producer thread: one version (BasicRenderer's BuildVersionedGpuBuffer). Acquires a backing (the predecessor's class for a
  * Patch, a grown class for a Replace), preferring the one whose contentEpoch is nearest the request's sequence; uploads what changed
  * since the backing's contentEpoch (or the whole image), as PooledBackingLease writes through the input's upload service; sets the
- * backing's contentEpoch and image. Suspended when the pool is exhausted (Config::maxPerClass), with the pool's availability
+ * backing's contentEpoch and image. A backing whose last uploads were cancelled is written whole; those not submitted yet are
+ * cancelled first, as no version names them any more. Suspended when the pool is exhausted (Config::maxPerClass), with the pool's availability
  * subscribed to notifySuspension. Never throws (failures are outcomes).
  */
 VersionedBufferBuildOutcome BuildVersionedBuffer(const VersionedBufferBuildInput& input, const VersionedBufferBuildContext& context);

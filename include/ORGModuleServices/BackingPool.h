@@ -8,9 +8,11 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace org {
 class Buffer;
+struct TrackedUploadTicket;
 }
 
 namespace org::services {
@@ -160,6 +162,9 @@ struct Backing {
     std::atomic<std::uint64_t> sealedBytes{0};
     // BasicRenderer: the image its contents are (journal catch-up needs the same byte size). The lease holder's.
     std::shared_ptr<const BufferImage> image;
+    // BuildVersionedBuffer: the uploads and copies that bring the contents to contentEpoch. Until all of them were submitted the
+    // backing may never hold that; the next build that leases it checks (null: nothing to wait for). The lease holder's.
+    std::shared_ptr<const std::vector<std::shared_ptr<TrackedUploadTicket>>> uploads;
     // Reusable once the clock reached it (max of every Bind).
     std::atomic<std::uint64_t> safeAt{0};
     std::atomic<std::uint32_t> leases{0};

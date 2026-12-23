@@ -27,7 +27,8 @@ struct ReadbackResult {
 };
 
 // Runs on the host's render thread after the copy's frame completed on the GPU, and may request again. A request the
-// host could not serve (the frame never ran, the host shut down) may never run its callback.
+// host could not serve (the frame never ran, the host shut down) may never run its callback. One whose copy the host could not
+// make may be answered with no data, so check the size.
 using ReadbackCallback = std::function<void(ReadbackResult&&)>;
 
 class IReadbackService {
