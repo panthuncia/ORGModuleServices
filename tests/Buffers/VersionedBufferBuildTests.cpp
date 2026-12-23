@@ -10,6 +10,8 @@
 #include "Render/Runtime/IUploadService.h"
 #include "Resources/Buffers/Buffer.h"
 
+#include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,6 +21,7 @@
 #include <optional>
 #include <source_location>
 #include <span>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -465,6 +468,126 @@ void TestCancelledPredecessorCopy() {
     CheckContents(*uploads, last.version->lease, std::as_bytes(std::span(rows)));
 }
 
+// BufferJournal::Commit: a small change to a large image uploads its blocks only, however the change is given; every version has
+// exactly the contents its commit left, through growth, shrinking, regrowth, skipped versions and cancelled uploads.
+void TestCommits() {
+    auto clock = std::make_shared<RetirementClock>();
+    auto pool = MakePool(clock);
+    auto uploads = std::make_shared<RecordingUploads>();
+    constexpr std::size_t kStride = 12;
+    BufferJournal journal(kStride);
+    journal.SetHistoryLimit(16);
+    journal.SetBackingPool(pool);
+    std::vector<std::byte> model;
+    std::uint64_t revision = 0;
+    const auto build = [&] {
+        auto capture = journal.CaptureDesired();
+        VersionedBufferBuildInput input;
+        input.uploadOwner = uploads;
+        input.uploadService = uploads.get();
+        input.debugName = "commit";
+        input.writeSequence = capture.writeSequence;
+        input.elementStride = kStride;
+        input.elementCount = capture.elementCount;
+        input.capacity = capture.capacity;
+        input.previous = std::move(capture.previous);
+        input.backingPool = pool;
+        input.writes = std::move(capture.writes);
+        input.image = std::move(capture.image);
+        input.journalBaseSequence = capture.journalBaseSequence;
+        uploads->Clear();
+        auto outcome = BuildVersionedBuffer(input, Context(++revision));
+        Check(outcome.kind == VersionedBufferBuildOutcome::Kind::Ready && outcome.version);
+        return outcome;
+    };
+
+    // 20000 rows: more than three pages.
+    model.assign(20000 * kStride, std::byte{1});
+    const auto whole = [&] { return BufferJournal::ByteWrite{0, model}; };
+    const auto commitWhole = [&](bool skipUnchanged = false) {
+        const std::array writes{whole()};
+        return journal.Commit(writes, 20000, 20000, skipUnchanged);
+    };
+    Check(commitWhole() == 1);
+    Check(commitWhole(true) == 1);
+    Check(commitWhole() == 2);
+    auto first = build();
+    journal.Acknowledge(first.version);
+    Check(commitWhole() == 3);  // a later sequence: the journal lets go of a version only for a newer one
+    auto second = build();
+    Check(second.version->lease.Get() != first.version->lease.Get());
+    journal.Acknowledge(second.version);
+    const auto* freed = first.version->lease.Get().get();
+    first = {};  // its backing is free, and lacks what follows
+    // One word, inside a row and given as a whole image, then a write across a page's end.
+    model[7 * kStride + 4] = std::byte{9};
+    Check(commitWhole(true) == 4);
+    const std::vector<std::byte> across(8, std::byte{5});
+    std::copy(across.begin(), across.end(), model.begin() + 65532);
+    const std::array acrossPages{BufferJournal::ByteWrite{65532, across}};
+    Check(journal.Commit(acrossPages, 20000, 20000, true) == 5);
+    auto third = build();
+    Check(third.version->lease.Get().get() == freed && uploads->UploadedBytes() <= 1024);
+    CheckContents(*uploads, third.version->lease, model);
+    bool threw = false;
+    try {
+        journal.Commit(acrossPages, 1, 1);
+    } catch (const std::out_of_range&) {
+        threw = true;
+    }
+    Check(threw && journal.DesiredSequence() == 5);
+    second = {};
+    third = {};
+
+    // Random commits. Up to three versions are held; some are built and dropped, some have their uploads cancelled.
+    std::uint32_t seed = 1;
+    const auto random = [&](std::uint32_t below) {
+        seed = seed * 1664525u + 1013904223u;
+        return (seed >> 8) % below;
+    };
+    std::vector<VersionedBufferBuildOutcome> held;
+    std::size_t uploaded = 0, total = 0;
+    for (int step = 0; step < 3000; ++step) {
+        std::size_t rows = model.size() / kStride;
+        if (random(64) == 0) rows = 1 + random(12000);
+        model.resize(rows * kStride);
+        std::vector<std::vector<std::byte>> bytes;
+        std::vector<BufferJournal::ByteWrite> writes;
+        for (std::uint32_t count = random(4); count != 0; --count) {
+            const auto offset = random(static_cast<std::uint32_t>(model.size()));
+            const auto size = (std::min<std::size_t>)(1 + random(random(4) == 0 ? 3000 : 40), model.size() - offset);
+            bytes.emplace_back(size, static_cast<std::byte>(random(256)));
+            std::copy(bytes.back().begin(), bytes.back().end(), model.begin() + offset);
+            writes.push_back({offset, bytes.back()});
+        }
+        if (random(2) == 0) writes.assign(1, whole());
+        journal.Commit(writes, rows, rows, random(2) == 0);
+        if (random(4) == 0) continue;  // never built
+        uploads->defer = random(6) == 0;
+        auto outcome = build();
+        if (uploads->defer) {
+            uploads->defer = false;
+            const bool cancelled = random(2) == 0 && outcome.ready && outcome.ready->Cancel();
+            if (!cancelled && random(2) == 0) continue;  // dropped with its uploads queued
+            uploads->Flush();
+            if (cancelled) continue;
+        }
+        CheckContents(*uploads, outcome.version->lease, model);
+        uploaded += uploads->UploadedBytes();
+        total += model.size();
+        if (random(3) == 0) continue;  // built, never published
+        journal.Acknowledge(outcome.version);
+        held.push_back(std::move(outcome));
+        if (held.size() > 3) held.erase(held.begin());
+        // Held versions stay as their commits left them.
+        for (const auto& version : held) {
+            const auto image = version.version->MaterializeCpuImage();
+            CheckContents(*uploads, version.version->lease, *image);
+        }
+    }
+    Check(uploaded < total / 4 * 3);
+}
+
 void TestExhaustionSuspends() {
     auto clock = std::make_shared<RetirementClock>();
     auto pool = MakePool(clock, 1);
@@ -578,6 +701,7 @@ int main() {
     TestPredecessorShrink();
     TestCancelledUploads();
     TestCancelledPredecessorCopy();
+    TestCommits();
     TestExhaustionSuspends();
     std::puts("ORGBufferBuildTests: all passed");
     return 0;

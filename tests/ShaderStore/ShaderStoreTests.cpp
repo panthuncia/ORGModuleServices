@@ -24,6 +24,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -65,6 +66,7 @@ public:
         ++g_preprocesses;
         ShaderPreprocessOutput output;
         if (!root) { output.diagnostics = "no root"; return output; }
+        for (const auto& [name, value] : facts) includes.NoteFact(name, value);
         output.succeeded = Expand(*root, includes, output);
         return output;
     }
@@ -83,6 +85,7 @@ public:
 
     std::string flags;
     bool transient{};
+    std::vector<std::pair<std::string, std::string>> facts;
 
 private:
     bool Expand(const std::string& source, ShaderIncludeTracker& includes, ShaderPreprocessOutput& output) {
@@ -616,6 +619,47 @@ void TestGeneratedRootIsTrackedByItsBytes() {
         CHECK(result.miss == ShaderStoreMiss::RootChanged);
         CHECK(result.outcome == ShaderStoreOutcome::Compiled);
         CHECK(Text(result).find("rewrite two") != std::string::npos);
+    });
+}
+
+void TestFactsAreCheckedAtEachLookup() {
+    Fixture fixture;
+    WriteBasicShaders(fixture);
+    std::string used = "folder one", unused = "a";
+    const auto run = [&](ShaderStore& store, bool answers = true) {
+        FakeBuild build({ fixture.shaders() }, {});
+        build.facts = { { "used", used } };
+        ShaderVariantRequest request;
+        request.compileConfigKey = ConfigKeyOf({});
+        request.variantKey = VariantKeyOf({});
+        request.format = 1;
+        request.rootPath = fixture.shaders() / "Root.hlsl";
+        request.build = &build;
+        if (answers) request.fact = [&](std::string_view name) { return name == "used" ? used : unused; };
+        return store.Resolve(request);
+    };
+    Boot(fixture, [&](ShaderStore& store) {
+        CHECK(run(store).outcome == ShaderStoreOutcome::Compiled);
+        CHECK(run(store).outcome == ShaderStoreOutcome::Hit);
+        CHECK(g_preprocesses == 1);
+    });
+    // A fact the build did not note is nothing to it.
+    unused = "b";
+    Boot(fixture, [&](ShaderStore& store) {
+        CHECK(run(store).outcome == ShaderStoreOutcome::Hit);
+        CHECK(g_preprocesses == 0);
+        // One it noted preprocesses again, and the same text needs no compile. No generation has to pass.
+        used = "folder two";
+        const auto changed = run(store);
+        CHECK(changed.miss == ShaderStoreMiss::DependencyChanged);
+        CHECK(changed.changedFile.find("used") != std::string::npos);
+        CHECK(g_preprocesses == 1 && g_compiles == 0);
+        CHECK(run(store).outcome == ShaderStoreOutcome::Hit);
+        // A request that cannot answer does not trust the record.
+        CHECK(run(store, false).miss == ShaderStoreMiss::DependencyChanged);
+        CHECK(g_compiles == 0);
+        // Facts are no files to watch.
+        store.ForEachDependency(VariantKeyOf({}), [](const fs::path& path) { CHECK(path.string().find("used") == std::string::npos); });
     });
 }
 
@@ -2012,6 +2056,7 @@ int main() {
     TestTransientFailureIsNotRemembered();
     TestDebugBuildsDoNotAbsorbOrShare();
     TestGeneratedRootIsTrackedByItsBytes();
+    TestFactsAreCheckedAtEachLookup();
     TestMovingTheFolderInvalidatesNothing();
     TestHotReloadSeesEditsInTheNextGeneration();
     TestForEachDependencyWorksAfterHits();

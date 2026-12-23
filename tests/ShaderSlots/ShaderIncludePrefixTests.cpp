@@ -52,6 +52,31 @@ void TestResolve() {
     assert(!org::services::RedirectShaderInclude(fs::path("C:/Root/shaders/host/Light.hlsli"), bases, {}));
 }
 
+void TestFacts() {
+    const std::vector<fs::path> bases = { fs::path("C:/Root"), fs::path("C:/Root/shaders") };
+    const auto names = org::services::ShaderIncludePrefixFacts(fs::path("C:/Root/shaders/host/Light.hlsli"), bases);
+    // Below each base, the first folder decides.
+    assert(names.size() == 2 && names[0] == "include prefix shaders/" && names[1] == "include prefix host/");
+    assert(org::services::ShaderIncludePrefixFacts(fs::path("C:/Root/Light.hlsli"), bases).empty());
+    assert(org::services::ShaderIncludePrefixFacts(fs::path("C:/Elsewhere/host/Light.hlsli"), bases).empty());
+
+    using org::services::ShaderIncludePrefixFact;
+    const std::vector<ShaderIncludePrefix> host = { { "host/", fs::path("C:/Host/hlsl") } };
+    const std::vector<ShaderIncludePrefix> both = { { "Hair/", fs::path("C:/Hair") }, { "host/", fs::path("C:/Host/hlsl/") } };
+    const std::vector<ShaderIncludePrefix> moved = { { "host/", fs::path("C:/Other") } };
+    const std::vector<ShaderIncludePrefix> deeper = { { "host/", fs::path("C:/Host/hlsl") }, { "host/lights/", fs::path("C:/Lights") } };
+    const auto value = ShaderIncludePrefixFact(names[1], host);
+    assert(!value.empty() && ShaderIncludePrefixFact(names[0], host).empty());
+    // Another prefix does not matter to it; another folder, or a prefix that starts with it, does.
+    assert(ShaderIncludePrefixFact(names[1], both) == value);
+    assert(ShaderIncludePrefixFact(names[1], moved) != value);
+    assert(ShaderIncludePrefixFact(names[1], deeper) != value);
+    // Below the root, a folder counts by its place there.
+    const std::vector<ShaderIncludePrefix> here = { { "host/", fs::path("C:/A/shaders/host") } };
+    const std::vector<ShaderIncludePrefix> there = { { "host/", fs::path("D:/B/shaders/host") } };
+    assert(ShaderIncludePrefixFact(names[1], here, fs::path("C:/A")) == ShaderIncludePrefixFact(names[1], there, fs::path("D:/B")));
+}
+
 void TestProgramSourcePath() {
     org::services::ProgramEnvironment environment;
     environment.shaderRoot = "Shaders";
@@ -73,6 +98,7 @@ void TestProgramSourcePath() {
 int main() {
     TestRegistry();
     TestResolve();
+    TestFacts();
     TestProgramSourcePath();
     return 0;
 }

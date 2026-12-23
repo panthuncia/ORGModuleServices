@@ -87,6 +87,9 @@ public:
     virtual ~ShaderIncludeTracker() = default;
     // Returns the file's bytes, or null if the file does not exist. The bytes stay valid for the whole build.
     virtual const std::string* Open(const std::filesystem::path& path) = 0;
+    // Something besides files that decided what was read, such as the folder a virtual include prefix names. The store keeps it
+    // with the variant's files, and a later lookup asks ShaderVariantRequest::fact for its value again.
+    virtual void NoteFact(std::string_view name, std::string_view value) { (void)name; (void)value; }
 };
 
 struct ShaderPreprocessOutput {
@@ -128,6 +131,9 @@ struct ShaderVariantRequest {
     std::span<const std::byte> rootBytes;
     bool hasRootBytes{};
     ShaderVariantBuild* build{};
+    // The value now of a fact the variant's last build noted (ShaderIncludeTracker::NoteFact): the record is good only while
+    // each is what it was. Needed when the build notes any. Called under the store's lock: it must not call the store.
+    std::function<std::string(std::string_view name)> fact;
 };
 
 enum class ShaderStoreOutcome : uint8_t {

@@ -128,7 +128,11 @@ public:
         *source = nullptr;
         std::filesystem::path path(fileName);
         // A virtual prefix reads the module's or host's folder instead; the tracker records the file actually read.
-        if (auto redirected = RedirectShaderInclude(path, bases_, prefixes_)) path = std::move(*redirected);
+        // Which folder it names is a fact of the variant's record. Without prefixes the variant's key says so.
+        if (!prefixes_.empty()) {
+            for (const auto& fact : ShaderIncludePrefixFacts(path, bases_)) includes_.NoteFact(fact, ShaderIncludePrefixFact(fact, prefixes_));
+            if (auto redirected = RedirectShaderInclude(path, bases_, prefixes_)) path = std::move(*redirected);
+        }
         const auto* bytes = includes_.Open(path);
         if (!bytes) return E_FAIL;
         ComPtr<IDxcBlobEncoding> blob;
@@ -185,6 +189,14 @@ CompileArguments BuildArguments(const ShaderCompileRequest& request) {
             arguments.includePrefixKey.push_back(std::wstring(entry.prefix.begin(), entry.prefix.end()) + L"=" + entry.directory.generic_wstring());
     }
     return arguments;
+}
+
+// In a variant's key in place of the include prefixes: the record's facts hold the ones its includes start with.
+constexpr std::string_view kIncludePrefixesAreFacts = "include-prefixes-are-facts";
+
+std::function<std::string(std::string_view)> FactsOf(const CompileArguments& arguments) {
+    if (arguments.includePrefixes.empty()) return {};
+    return [&arguments](std::string_view name) { return ShaderIncludePrefixFact(name, arguments.includePrefixes); };
 }
 
 void AddList(ShaderKeyBuilder& key, const std::vector<std::wstring>& list) {
@@ -246,8 +258,8 @@ public:
         AddList(key, arguments.perVariant);
         AddList(key, arguments.extra);
         key.Add(std::wstring_view(arguments.rootName));
-        // Which folder a prefix reads decides the text; without prefixes the key is what it always was.
-        if (!arguments.includePrefixKey.empty()) AddList(key, arguments.includePrefixKey);
+        // Without prefixes the key is what it always was.
+        if (!arguments.includePrefixes.empty()) key.Add(kIncludePrefixesAreFacts);
         return key.Finish();
     }
 
@@ -264,7 +276,10 @@ public:
     uint64_t Key(const ShaderCompileRequest& request) const noexcept {
         BT_ZONE_SCOPE("ORG.ShaderCompiler.BuildKey");
         ShaderKeyBuilder key;
-        key.Add(VariantKey(BuildArguments(request), request.format)).Add(HashShaderBytes(request.source)).Add(store_->Generation());
+        const auto arguments = BuildArguments(request);
+        key.Add(VariantKey(arguments, request.format)).Add(HashShaderBytes(request.source)).Add(store_->Generation());
+        // Nothing checks a result in memory again, so the whole prefix table is in its key.
+        if (!arguments.includePrefixKey.empty()) AddList(key, arguments.includePrefixKey);
         if (request.transform) key.Add(std::string_view("source-transform")).Add(std::string_view(request.transform->identity)).Add(std::string_view(request.transform->prologue));
         return key.Finish().low;
     }
@@ -409,7 +424,7 @@ public:
         variantKey.Add(configKey);
         AddList(variantKey, arguments.perVariant);
         variantKey.Add(std::wstring_view(arguments.rootName));
-        if (!arguments.includePrefixKey.empty()) AddList(variantKey, arguments.includePrefixKey);
+        if (!arguments.includePrefixes.empty()) variantKey.Add(kIncludePrefixesAreFacts);
         TransformBuild build(*this, arguments, transform);
         ShaderVariantRequest variant;
         variant.variantKey = variantKey.Finish();
@@ -417,6 +432,7 @@ public:
         // Debug builds take their line numbers from the text, which the store's shared artifacts do not keep.
         variant.debug = request.debugInfo;
         variant.format = kTransformedSourceFormat;
+        variant.fact = FactsOf(arguments);
         variant.rootPath = request.sourceName;
         variant.rootBytes = std::as_bytes(std::span(root.data(), root.size()));
         variant.hasRootBytes = true;
@@ -453,6 +469,7 @@ public:
         variant.compileConfigKey = CompileConfigKey(arguments, request.format);
         variant.debug = request.debugInfo;
         variant.format = static_cast<uint8_t>(request.format);
+        variant.fact = FactsOf(arguments);
         variant.rootPath = request.sourceName;
         variant.rootBytes = source;
         variant.hasRootBytes = true;

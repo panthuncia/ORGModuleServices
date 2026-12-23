@@ -15,10 +15,9 @@ namespace org::services { class RetirementClock; }
 
 // The publication service over ORGModuleServices' own state graph (async::AsyncStateGraph), for hosts without one of their own
 // and for tests. Same semantics as a full host's: versions are built off the frame thread, and a frame binds the version it
-// accepted. What it does not have:
-// - Writes are applied to a CPU image of the family, and each version uploads the whole image. A host with a journal
-//   (BasicRenderer) uploads only what changed.
-// - No budgets: every posted version is built.
+// accepted. A version is built into a pooled backing and uploads what changed since that backing was filled, whether the intent
+// was writes or a whole image (services::BufferJournal). A new backing, and one of a gpuModified family, is uploaded whole.
+// It has no budgets: every posted version is built.
 //
 // How a host drives it:
 // 1. Any thread: modules post intents (IModulePublicationService).

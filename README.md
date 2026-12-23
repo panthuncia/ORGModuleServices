@@ -175,8 +175,8 @@ versions.
   converts to the payload `RecordingContext::Bind*Pipeline` takes; `AppendPipelineRevision` adds its build to a pass's
   revision.
 
-The module shader ABI v1 is BasicRenderer's standard root layout: b4 holds 48 pass constants, b5 the 64 descriptor
-indices ORG fills from named slots, and b6 the 5 indirect constants, with point-clamp and linear-clamp samplers at s0
+The module shader ABI v1 is BasicRenderer's standard root layout: b4 holds 48 pass constants, b5 the 96 descriptor
+indices ORG fills from named slots (a shader that names more than 64 defines `ORG_DESCRIPTOR_SLOTS_96` before its includes), and b6 the 5 indirect constants, with point-clamp and linear-clamp samplers at s0
 and s1. `Modules/ModuleRootAbi.h` gives the root parameter indices and counts. `shaders/Modules/orgModuleAbi.hlsli`
 declares the HLSL side under BasicRenderer's names, and stands down when BasicRenderer's `cbuffers.hlsli` came first.
 `CreateModulePipelineLayout` (`Modules/ModuleRootLayout.h`) creates the layout on a host that has none.

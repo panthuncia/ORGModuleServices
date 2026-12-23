@@ -6,6 +6,7 @@
 #include <ORGModuleServices/Async/VersionedBufferFamily.h>
 #include <ORGModuleServices/Async/VersionedBufferProducer.h>
 #include <ORGModuleServices/BackingPool.h>
+#include <ORGModuleServices/BufferJournal.h>
 #include <ORGModuleServices/VersionedBufferBuild.h>
 
 #include "Render/Runtime/IUploadService.h"
@@ -30,6 +31,9 @@ using VersionHandle = Binding::ArtifactVersionHandle;
 
 // Every family's versions are one artifact kind, told apart by the family id in the address (primaryID).
 constexpr Binding::ArtifactKind kModuleBufferKind = 0;
+
+// Changed ranges a family's journal keeps for backings that lag behind: one older than that is written whole.
+constexpr size_t kJournalWrites = 1024;
 
 // What VersionedBufferFamily submits through: the graph's latest-intent submission, one intent at a time.
 struct Requests {
@@ -68,7 +72,10 @@ struct DefaultModulePublicationService::State {
 		GroupId group = kNoGroup;
 		std::unique_ptr<Family> family;
 		std::shared_ptr<VersionedBuffer> resolver;
-		std::vector<std::byte> image;  // the CPU image writes apply to (not gpuWritten)
+		// The contents intents apply to, and what each changed. Not for a GPU-written or GPU-modified family, whose backings hold
+		// something else than what was uploaded.
+		std::unique_ptr<services::BufferJournal> journal;
+		std::vector<std::byte> image;  // gpuModified: the CPU image writes apply to
 		uint64_t revision = 0;          // of the last posted version
 		uint64_t capacity = 0;          // of the last posted version
 		std::deque<VersionHandle> pending;  // posted, not accepted yet (a family without a group), oldest first
@@ -97,13 +104,20 @@ struct DefaultModulePublicationService::State {
 	}
 	const FamilyState& FamilyOf(FamilyId id) const { return const_cast<State*>(this)->FamilyOf(id); }
 
+	std::shared_ptr<services::BackingPool> MakePool(std::string name) const {
+		auto hooks = services::GraphHostBackingHooks(config.host);
+		// Builds acquire on the scheduler's strand, and a journal reads the pool's oldest contents when a version is accepted.
+		hooks.exclusive = [mutex = std::make_shared<std::mutex>()](const std::function<void()>& body) {
+			std::scoped_lock lock(*mutex);
+			body();
+		};
+		return services::BackingPool::Create(std::move(hooks), clock,
+			{ .name = std::move(name), .framesInFlight = config.framesInFlight, .spareFree = services::PerFrameSpares(config.framesInFlight) });
+	}
+
 	std::shared_ptr<services::BackingPool> PoolFor(const std::string& hint) {
 		auto& pool = pools[hint];
-		if (!pool) {
-			pool = services::BackingPool::Create(services::GraphHostBackingHooks(config.host), clock,
-				{ .name = hint.empty() ? std::string("Module publications") : hint, .framesInFlight = config.framesInFlight,
-					.spareFree = services::PerFrameSpares(config.framesInFlight) });
-		}
+		if (!pool) pool = MakePool(hint.empty() ? std::string("Module publications") : hint);
 		return pool;
 	}
 
@@ -117,19 +131,26 @@ struct DefaultModulePublicationService::State {
 		if (!intent.image.empty() && !intent.writes.empty()) fail("an intent has an image or writes, not both");
 		if (!intent.image.empty() && intent.image.size() != intent.elementCount * stride)
 			fail("the image has " + std::to_string(intent.image.size()) + " bytes, not elementCount * elementStride");
+		for (const auto& write : intent.writes)
+			if (write.byteOffset > intent.elementCount * stride || write.bytes.size() > intent.elementCount * stride - write.byteOffset)
+				fail("a write ends past the version's elements");
 		const uint64_t capacity = (std::max)(intent.capacity, f.desc.growth.Next(f.capacity, intent.elementCount));
 		Requests requests{ *graph };
 		Binding::ArtifactRequestResult result;
 		if (f.desc.gpuWritten) {
 			result = f.family->RequestGpuWritten(requests, config.uploads, f.revision + 1, intent.elementCount, capacity);
+		} else if (f.journal) {
+			std::vector<services::BufferJournal::ByteWrite> writes;
+			if (!intent.image.empty()) writes.push_back({ 0, intent.image });
+			else for (const auto& write : intent.writes) writes.push_back({ write.byteOffset, write.bytes });
+			const uint64_t revision = f.journal->Commit(writes, intent.elementCount, capacity);
+			result = f.family->RequestCapture(requests, config.uploads, revision, f.journal->CaptureDesired());
 		} else {
 			if (!intent.image.empty()) f.image = std::move(intent.image);
 			else {
 				f.image.resize(intent.elementCount * stride);
-				for (const auto& write : intent.writes) {
-					if (write.byteOffset + write.bytes.size() > f.image.size()) fail("a write ends past the version's elements");
-					std::memcpy(f.image.data() + write.byteOffset, write.bytes.data(), write.bytes.size());
-				}
+				for (const auto& write : intent.writes)
+					if (!write.bytes.empty()) std::memcpy(f.image.data() + write.byteOffset, write.bytes.data(), write.bytes.size());
 			}
 			result = f.family->RequestSnapshot(requests, config.uploads, f.revision + 1, f.image, intent.elementCount, capacity);
 		}
@@ -153,6 +174,7 @@ struct DefaultModulePublicationService::State {
 	// Owner thread: the version becomes the one frames bind.
 	void Adopt(FamilyState& f, const VersionHandle& handle, std::shared_ptr<const services::PublishedBufferVersion> version) {
 		f.family->Acknowledge(version);
+		if (f.journal) f.journal->Acknowledge(version);
 		// The version owns its backing's lease: the backing returns to its pool when the last frame that binds it lets it go.
 		f.resolver->Publish(version->resource, version);
 		graph->MarkPublished(handle.version);
@@ -205,9 +227,17 @@ DefaultModulePublicationService::FamilyId DefaultModulePublicationService::Regis
 	auto allocation = services::AllocateGraphHostBacking(m_state->config.host, first);
 	if (!allocation.buffer) throw std::runtime_error("Publication service: family '" + desc.name + "': " + allocation.error);
 	f.resolver = VersionedBuffer::Create(std::move(allocation.buffer));
+	// A journaled family's pool is its own: a backing's contents are a position in one family's journal.
+	const bool journaled = !desc.gpuWritten && !desc.gpuModified;
+	auto pool = journaled ? m_state->MakePool(desc.name) : m_state->PoolFor(desc.pool);
+	if (journaled) {
+		f.journal = std::make_unique<services::BufferJournal>(desc.elementStride);
+		f.journal->SetHistoryLimit(kJournalWrites);
+		f.journal->SetBackingPool(pool);
+	}
 	f.family = std::make_unique<Family>(Family::Config{ .address = { kModuleBufferKind, id, 0 }, .debugName = desc.name,
 		.elementStride = desc.elementStride, .flags = flags, .gpuWritten = desc.gpuWritten,
-		.framesInFlight = m_state->config.framesInFlight, .pool = m_state->PoolFor(desc.pool) });
+		.framesInFlight = m_state->config.framesInFlight, .pool = std::move(pool) });
 	f.desc = std::move(desc);
 	m_state->families.push_back(std::move(f));
 	if (group != kNoGroup) m_state->groups[group - 1].members.push_back(id);

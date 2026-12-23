@@ -45,6 +45,24 @@ public:
     std::uint64_t AppendWrite(std::uint64_t elementOffset, std::span<const std::byte> bytes, std::uint64_t resultingElementCount);
     /** @brief Replaces the whole image (one write covering it). Returns the new sequence. */
     std::uint64_t ReplaceImage(std::span<const std::byte> bytes, std::uint64_t elementCount, std::uint64_t capacity);
+    /** @brief Bytes to write at a byte offset (Commit's). */
+    struct ByteWrite {
+        std::uint64_t byteOffset = 0;
+        std::span<const std::byte> bytes;
+    };
+    /**
+     * @brief One whole change as one sequence: the extent becomes `elementCount` rows (rows past it are dropped, and rows added read
+     * as zero), then the writes land in order. They may start and end inside a row. Only the parts that differ from the image are
+     * journaled, so a complete image may be passed as one write. The capacity is raised to `capacity` and to the extent. Returns the
+     * new sequence; the current one, with nothing journaled, when nothing changed and `skipUnchanged` is set. Throws for a write past
+     * the extent, before it changes anything.
+     */
+    std::uint64_t Commit(std::span<const ByteWrite> writes, std::uint64_t elementCount, std::uint64_t capacity, bool skipUnchanged = false);
+    /**
+     * @brief At least the newest `writes` writes are kept, and older ones are dropped even when a backing still lacks them (0: no
+     * limit). A backing older than the journal reaches is written whole, so the limit costs uploads, never correctness.
+     */
+    void SetHistoryLimit(std::size_t writes);
     /** @brief Raises the desired capacity (a zero-length checkpoint write closes the sequence). */
     void RequestCapacity(std::uint64_t capacity);
     [[nodiscard]] Capture CaptureDesired() const;
@@ -62,6 +80,8 @@ public:
     [[nodiscard]] bool HasUnpublishedChanges() const;
 
 private:
+    void ResizePages(std::size_t byteSize);  // m_pages hold byteSize bytes: zero-filled where they grew
+    void DropOldWrites();                    // SetHistoryLimit's
     std::uint32_t m_elementStride = 0;
     mutable std::mutex m_mutex;
     std::uint64_t m_writeSequence = 0;
@@ -69,6 +89,7 @@ private:
     std::uint64_t m_capacity = 0;
     std::shared_ptr<const PublishedBufferVersion> m_previous;
     std::vector<BufferWrite> m_writes;
+    std::size_t m_historyLimit = 0;
     std::uint64_t m_journalBaseSequence = 0;  // every write after it is in m_writes
     std::weak_ptr<const BackingPool> m_backingPool;
     std::size_t m_byteSize = 0;

@@ -41,4 +41,14 @@ std::optional<std::filesystem::path> ResolveShaderIncludePrefix(const std::files
 std::optional<std::filesystem::path> RedirectShaderInclude(const std::filesystem::path& requested,
     std::span<const std::filesystem::path> bases, std::span<const ShaderIncludePrefix> prefixes);
 
+// What a persistent shader cache keeps instead of the whole table, so that a prefix no include of a shader starts with never
+// invalidates the shader (ShaderIncludeTracker::NoteFact, ShaderVariantRequest::fact).
+// The names of the facts that decide how RedirectShaderInclude reads `requested`: one per base it lies below, for the first folder
+// of the part below the base.
+std::vector<std::string> ShaderIncludePrefixFacts(const std::filesystem::path& requested, std::span<const std::filesystem::path> bases);
+
+// A fact's value: the prefixes that start with its folder, and their directories. A directory under root counts by its path relative
+// to root, as the store names files, so processes that run from different folders agree. Root may be empty.
+std::string ShaderIncludePrefixFact(std::string_view name, std::span<const ShaderIncludePrefix> prefixes, const std::filesystem::path& root = {});
+
 } // namespace org::services

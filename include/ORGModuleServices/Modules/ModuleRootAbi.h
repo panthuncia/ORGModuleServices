@@ -11,7 +11,8 @@
 //
 // Three root parameters, all root constants visible to every stage, plus two static samplers:
 // - parameter 0, register b4: MiscUintRootConstants, 48 uints a pass sets itself (UintRootConstant0..47);
-// - parameter 1, register b5: ResourceDescriptorIndices, 64 uints that ORG fills from the pipeline's named slots;
+// - parameter 1, register b5: ResourceDescriptorIndices, 96 uints that ORG fills from the pipeline's named slots. A
+//   shader sees the first 64; one that names more defines ORG_DESCRIPTOR_SLOTS_96 before its includes;
 // - parameter 2, register b6: IndirectCommandSignatureRootConstants, 5 uints, which an indirect command's leading
 //   constants write (or a pass, as plain root constants);
 // - s0 point-clamp and s1 linear-clamp.
@@ -34,7 +35,7 @@ inline constexpr uint32_t LinearClampSamplerRegister = 1;                   // s
 
 // Constant counts.
 inline constexpr uint32_t NumMiscUintRootConstants = 48;
-inline constexpr uint32_t NumResourceDescriptorIndicesRootConstants = 64;
+inline constexpr uint32_t NumResourceDescriptorIndicesRootConstants = 96;
 inline constexpr uint32_t NumIndirectCommandSignatureRootConstants = 5;
 
 // The pass constants by slot (register b4), named as shaders read them (orgModuleAbi.hlsli's UintRootConstant0..47), so a

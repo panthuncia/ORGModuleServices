@@ -100,6 +100,16 @@ bool UploadsCancelled(const Backing& backing) {
     });
 }
 
+// Uploads that brought the backing to what it holds, submitted but not known to have finished. A version that adds none of its own is
+// ready only after them (one that does add some is ordered after them on the uploader's timeline).
+UploadTickets Unfinished(const Backing& backing) {
+    UploadTickets tickets;
+    if (backing.uploads)
+        for (const auto& ticket : *backing.uploads)
+            if (!ticket->Complete()) tickets.push_back(ticket);
+    return tickets;
+}
+
 // The tickets as the backing and the version's token share them. Null without any.
 std::shared_ptr<const UploadTickets> ShareTickets(UploadTickets tickets) {
     std::erase(tickets, nullptr);
@@ -171,8 +181,11 @@ VersionedBufferBuildOutcome Build(const VersionedBufferBuildInput& input, const 
                 dirtyRanges.push_back({heldBytes, image->ByteSize() - heldBytes});
             }
             for (const auto& write : input.writes) {
-                if (write.sequence <= held || write.byteSize == 0u) continue;
-                dirtyRanges.push_back({static_cast<std::size_t>(write.byteOffset), static_cast<std::size_t>(write.byteSize)});
+                if (write.sequence <= held) continue;
+                // A write may lie past the end of an image that shrank after it.
+                const auto begin = (std::min<std::uint64_t>)(write.byteOffset, image->ByteSize());
+                const auto size = (std::min<std::uint64_t>)(write.byteSize, image->ByteSize() - begin);
+                if (size != 0u) dirtyRanges.push_back({static_cast<std::size_t>(begin), static_cast<std::size_t>(size)});
             }
             std::ranges::sort(dirtyRanges, {}, &DirtyRange::offset);
             std::vector<DirtyRange> merged;
@@ -190,6 +203,7 @@ VersionedBufferBuildOutcome Build(const VersionedBufferBuildInput& input, const 
         const auto dirtyBytes = std::accumulate(
             dirtyRanges.begin(), dirtyRanges.end(), std::size_t{0}, [](std::size_t total, const DirtyRange& range) { return total + range.size; });
         if (dirtyRanges.size() > 128u || dirtyBytes * 2u > image->ByteSize()) dirtyRanges.assign(1u, DirtyRange{0, image->ByteSize()});
+        if (dirtyRanges.empty()) tickets = Unfinished(backing);
         // From here the backing's contents change: until the new contentEpoch is set it holds nothing a successor may rely on.
         Forget(backing);
         for (const auto& range : dirtyRanges) {
@@ -403,11 +417,12 @@ VersionedBufferBuildOutcome BuildFromPredecessor(const VersionedBufferBuildInput
     }
     if (stopped()) return Cancel();
 
+    std::vector<std::shared_ptr<TrackedUploadTicket>> tickets;
+    if (copies.empty() && uploads.empty()) tickets = Unfinished(backing);
     // From here the backing's contents change: until the new contentEpoch is set it holds nothing a successor may rely on.
     Forget(backing);
     if (backing.retired.load(std::memory_order_acquire)) return Fail("versioned buffer backing was retired before its upload was queued");
     const WorkerOwnedDestination destination{resource, WorkerOwnedDestination::Ownership::PooledBackingLease};
-    std::vector<std::shared_ptr<TrackedUploadTicket>> tickets;
     // The copy first: one batch has no barriers between its entries, and the delta's ranges are disjoint from the copy's.
     if (!copies.empty()) {
         auto ticket = input.uploadService->QueueTrackedStreamingCopyRanges(previous->resource, copies, destination);
@@ -480,9 +495,11 @@ std::shared_ptr<const std::vector<std::byte>> ReplayVersionedBuffer(const Versio
     }
     const auto requiredBytes = static_cast<std::size_t>(input.elementCount * input.elementStride);
     // A journal keeps writes back to its pool's trim floor (journalBaseSequence), which may precede `previous`.
-    std::uint64_t validatedSequence = input.previous ? (std::min)(input.previous->writeSequence, input.journalBaseSequence) : 0u;
+    const std::uint64_t baseSequence = input.previous ? (std::min)(input.previous->writeSequence, input.journalBaseSequence) : 0u;
+    std::uint64_t validatedSequence = baseSequence;
     for (const auto& write : input.writes) {
-        if (write.sequence <= validatedSequence || write.sequence > input.writeSequence || write.byteOffset > requiredBytes ||
+        // One sequence may have several writes.
+        if (write.sequence <= baseSequence || write.sequence < validatedSequence || write.sequence > input.writeSequence || write.byteOffset > requiredBytes ||
             write.byteSize > requiredBytes - write.byteOffset || write.byteOffset % input.elementStride != 0u ||
             write.byteSize % input.elementStride != 0u) {
             error = "versioned buffer write journal sequence/range invalid";

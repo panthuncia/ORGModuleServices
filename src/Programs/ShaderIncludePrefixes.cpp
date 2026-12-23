@@ -93,4 +93,53 @@ std::optional<std::filesystem::path> RedirectShaderInclude(const std::filesystem
     return std::nullopt;
 }
 
+namespace {
+constexpr std::string_view kPrefixFact = "include prefix ";
+}
+
+std::vector<std::string> ShaderIncludePrefixFacts(const std::filesystem::path& requested, std::span<const std::filesystem::path> bases) {
+    std::vector<std::string> names;
+    const std::filesystem::path normal = requested.lexically_normal();
+    for (const auto& base : bases) {
+        if (base.empty())
+            continue;
+        const std::filesystem::path relative = normal.lexically_relative(base.lexically_normal());
+        // A name with no folder starts with no prefix.
+        if (relative.empty() || *relative.begin() == ".." || !relative.has_parent_path())
+            continue;
+        std::string name = std::string(kPrefixFact) + GenericUtf8(*relative.begin()) + "/";
+        if (std::find(names.begin(), names.end(), name) == names.end())
+            names.push_back(std::move(name));
+    }
+    return names;
+}
+
+std::string ShaderIncludePrefixFact(std::string_view name, std::span<const ShaderIncludePrefix> prefixes, const std::filesystem::path& root) {
+    std::string value;
+    if (!name.starts_with(kPrefixFact))
+        return value;
+    const std::string_view folder = name.substr(kPrefixFact.size());
+    std::vector<std::string> lines;
+    for (const auto& entry : prefixes) {
+        if (!std::string_view(entry.prefix).starts_with(folder))
+            continue;
+        // "WindShaders/" and "WindShaders" are one folder.
+        std::filesystem::path directory = entry.directory.lexically_normal();
+        if (!directory.has_filename() && directory.has_parent_path())
+            directory = directory.parent_path();
+        const std::filesystem::path relative = root.empty() ? std::filesystem::path{} : directory.lexically_relative(root);
+        const bool inside = !relative.empty() && *relative.begin() != "..";
+        std::string text = GenericUtf8(inside ? relative : directory);
+#if defined(_WIN32)
+        std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return static_cast<char>(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c); });
+#endif
+        lines.push_back(entry.prefix + "\x1f" + text + "\n");
+    }
+    // In prefix order: processes may register them in different orders.
+    std::sort(lines.begin(), lines.end());
+    for (const auto& line : lines)
+        value += line;
+    return value;
+}
+
 } // namespace org::services

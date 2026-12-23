@@ -61,7 +61,8 @@ struct ShaderCompileRequest {
     std::vector<std::wstring> arguments;
 	std::vector<std::filesystem::path> includeDirectories;
     // Virtual include prefixes (ShaderIncludePrefixes.h): an include whose path below one of includeDirectories starts with a
-    // prefix is read from the prefix's folder. Part of the artifact key when not empty. Empty: includes resolve as before.
+    // prefix is read from the prefix's folder. A kept result depends on the prefixes its includes start with, not on the others.
+    // Empty: includes resolve as before.
     std::vector<ShaderIncludePrefix> includePrefixes;
     ShaderBinaryFormat format{ ShaderBinaryFormat::Dxil };
     // DXC -HV: 2018 keeps the pre-2021 semantics (vector ternaries, ...) that FXC-era sources rely on.

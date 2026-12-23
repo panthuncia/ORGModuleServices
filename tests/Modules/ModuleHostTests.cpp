@@ -37,7 +37,7 @@ using namespace org::modules;
 static_assert(scene::kSceneContractsVersion == 1);
 static_assert(abi::kModuleRootAbiVersion == 1);
 static_assert(abi::NumMiscUintRootConstants == 48);
-static_assert(abi::NumResourceDescriptorIndicesRootConstants == 64);
+static_assert(abi::NumResourceDescriptorIndicesRootConstants == 96);
 static_assert(abi::NumIndirectCommandSignatureRootConstants == 5);
 static_assert(abi::MiscUintRootParameterIndex == 0 && abi::ResourceDescriptorIndicesRootParameterIndex == 1 &&
     abi::IndirectCommandSignatureRootSignatureIndex == 2);

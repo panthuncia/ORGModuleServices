@@ -2,7 +2,8 @@
 // accessors a module's shaders read. Copied from BasicRenderer's shaders/Include/cbuffers.hlsli, with the same names,
 // registers and order, so a shader compiles the same whichever of the two it includes:
 // - b4 MiscUintRootConstants: 48 uints a pass sets (UintRootConstant0..47);
-// - b5 ResourceDescriptorIndices: 64 uints ORG fills from the pipeline's named slots. Shaders name a slot as
+// - b5 ResourceDescriptorIndices: 96 uints ORG fills from the pipeline's named slots (a shader that names more than 64
+//   defines ORG_DESCRIPTOR_SLOTS_96 before its includes). Shaders name a slot as
 //   ResourceDescriptorIndex(<name>) / OptionalResourceDescriptorIndex(<name>), which the program compiler's slot scan
 //   rewrites to one of these;
 // - b6 IndirectCommandSignatureRootConstants: 5 uints an indirect command's leading constants write;
@@ -141,6 +142,41 @@ cbuffer ResourceDescriptorIndices : register(b5) {
     uint ResourceDescriptorIndex61;
     uint ResourceDescriptorIndex62;
     uint ResourceDescriptorIndex63;
+    // The layout holds 96. Only a shader that names more than 64 resources declares the rest, so the others keep their text.
+#if defined(ORG_DESCRIPTOR_SLOTS_96)
+    uint ResourceDescriptorIndex64;
+    uint ResourceDescriptorIndex65;
+    uint ResourceDescriptorIndex66;
+    uint ResourceDescriptorIndex67;
+    uint ResourceDescriptorIndex68;
+    uint ResourceDescriptorIndex69;
+    uint ResourceDescriptorIndex70;
+    uint ResourceDescriptorIndex71;
+    uint ResourceDescriptorIndex72;
+    uint ResourceDescriptorIndex73;
+    uint ResourceDescriptorIndex74;
+    uint ResourceDescriptorIndex75;
+    uint ResourceDescriptorIndex76;
+    uint ResourceDescriptorIndex77;
+    uint ResourceDescriptorIndex78;
+    uint ResourceDescriptorIndex79;
+    uint ResourceDescriptorIndex80;
+    uint ResourceDescriptorIndex81;
+    uint ResourceDescriptorIndex82;
+    uint ResourceDescriptorIndex83;
+    uint ResourceDescriptorIndex84;
+    uint ResourceDescriptorIndex85;
+    uint ResourceDescriptorIndex86;
+    uint ResourceDescriptorIndex87;
+    uint ResourceDescriptorIndex88;
+    uint ResourceDescriptorIndex89;
+    uint ResourceDescriptorIndex90;
+    uint ResourceDescriptorIndex91;
+    uint ResourceDescriptorIndex92;
+    uint ResourceDescriptorIndex93;
+    uint ResourceDescriptorIndex94;
+    uint ResourceDescriptorIndex95;
+#endif
 };
 
 cbuffer IndirectCommandSignatureRootConstants : register(b6)

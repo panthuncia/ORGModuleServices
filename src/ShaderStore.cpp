@@ -415,6 +415,11 @@ std::string LogicalText(const fs::path& path) {
     return text;
 }
 
+// A dependency on a fact (ShaderIncludeTracker::NoteFact) is stored as a file of this mark and the fact's name, whose hash is the
+// value's. No path has the mark, so a build of the store that knows no facts finds the file missing and preprocesses again.
+constexpr char kFactMark = '?';
+bool IsFact(std::string_view logicalPath) noexcept { return logicalPath.starts_with(kFactMark); }
+
 // Holds each source file's contents for one generation. A file is read once, on first use.
 class Snapshot {
 public:
@@ -500,6 +505,7 @@ struct FileRecord {
 
 struct DependencySet {
     std::vector<uint32_t> files;  // Sorted ids into files_.
+    std::vector<uint32_t> facts;  // Those of files that are facts. The request answers them, so they are checked at each lookup.
     // The generation this was last checked in, and the result. Holds (generation << 1) | clean.
     mutable std::atomic<uint64_t> checked{};
 };
@@ -526,6 +532,16 @@ public:
         // Snapshot files live in shared pointers, so a hot reload cannot free them during this build.
         seen_.try_emplace(file->logicalPath, std::move(file));
         return bytes;
+    }
+
+    void NoteFact(std::string_view name, std::string_view value) override {
+        auto path = kFactMark + std::string(name);
+        if (seen_.contains(path)) return;
+        auto fact = std::make_shared<ShaderSourceFile>();
+        fact->logicalPath = path;
+        fact->exists = true;
+        fact->hash = HashShaderText(value);
+        seen_.emplace(std::move(path), std::move(fact));
     }
 
     std::vector<std::shared_ptr<const ShaderSourceFile>> Seen() const {
@@ -679,6 +695,8 @@ struct ShaderStore::Impl {
         if (added) {
             auto& set = sets.emplace_back();
             set.files = std::move(ids);
+            for (const auto id : set.files)
+                if (IsFact(paths[files[id].pathId])) set.facts.push_back(id);
         }
         return found->second;
     }
@@ -701,7 +719,16 @@ struct ShaderStore::Impl {
         dirty = true;
     }
 
-    // True if every file in the set still matches. The result is remembered until the next generation, so each
+    // The first of the set's facts the request answers differently now, or null. Holds tableMutex shared.
+    const std::string* FirstChangedFact(const DependencySet& set, const ShaderVariantRequest& request) const {
+        for (const auto id : set.facts) {
+            const auto& path = paths[files[id].pathId];
+            if (!request.fact || !(HashShaderText(request.fact(std::string_view(path).substr(1))) == files[id].hash)) return &path;
+        }
+        return nullptr;
+    }
+
+    // True if every file in the set, facts aside, still matches. The result is remembered until the next generation, so each
     // set does its comparisons once and every variant using it costs one atomic load. Holds tableMutex shared.
     bool SetIsClean(const DependencySet& set) {
         const uint64_t generation = snapshot.Generation();
@@ -716,6 +743,7 @@ struct ShaderStore::Impl {
     }
 
     bool FileIsCurrent(const FileRecord& record) {
+        if (IsFact(paths[record.pathId])) return true;
         const auto file = snapshot.Open(paths[record.pathId]);
         return file->exists == record.exists && (!file->exists || file->hash == record.hash);
     }
@@ -1364,6 +1392,9 @@ struct ShaderStore::Impl {
                     } else if (const auto& set = sets[variant.dependencySet]; !SetIsClean(set)) {
                         result.miss = ShaderStoreMiss::DependencyChanged;
                         result.changedFile = FirstChangedFile(set);
+                    } else if (const auto* fact = FirstChangedFact(set, request)) {
+                        result.miss = ShaderStoreMiss::DependencyChanged;
+                        result.changedFile = *fact;
                     } else {
                         if (variant.lastUsedStart.exchange(startCount, std::memory_order_relaxed) != startCount) dirty = true;
                         compileKey = variant.compileKey;
@@ -1531,7 +1562,7 @@ bool ShaderStore::ForEachDependency(const ShaderStoreHash& variantKey, const std
     if (found == impl_->variants.end()) return false;
     for (const auto id : impl_->sets[found->second.dependencySet].files) {
         const auto& file = impl_->files[id];
-        if (file.exists) fn(impl_->snapshot.PhysicalPath(impl_->paths[file.pathId]));
+        if (file.exists && !IsFact(impl_->paths[file.pathId])) fn(impl_->snapshot.PhysicalPath(impl_->paths[file.pathId]));
     }
     return true;
 }
