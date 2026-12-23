@@ -82,7 +82,8 @@ public:
         std::function<void(BuildLogLevel, std::string_view)> log;  // optional
         // A build superseded by a newer request this many times in a row is attached anyway, then built again.
         std::uint32_t maxSupersededInARow = 3;
-        // A build rejected at the attach more than this many times in a row fails the epoch until it is asked for again.
+        // A build rejected at its staging or attach more than this many times in a row fails the epoch until it is asked for
+        // again. One built for a host configuration or frame placement that changed meanwhile does not count.
         std::uint32_t maxRejectedInARow = 3;
         // Frames between the build statistics lines. 0: no statistics lines.
         std::uint64_t statsFrames = 3000;
@@ -102,8 +103,9 @@ public:
     void RequestAll(std::string_view reason);
     // Any thread: the graphs that looked id up are built again (GraphHost::RequestRebuildFor).
     void RequestFor(std::string_view id, std::string_view reason);
-    // Any thread. Runs change on the owner thread at the next poll while no build runs, then rebuilds every epoch. For
-    // changes to what a graph captures at its build, which must not race a build in progress.
+    // Any thread. Runs change on the owner thread at the first poll that finds no build running, then rebuilds every epoch.
+    // Until then no new build is handed out, and no poll waits. For changes to what a graph captures at its build, which must
+    // not race a build in progress.
     void Change(std::function<void()> change, std::string_view reason);
 
     // Owner thread, at a frame boundary. Attaches the staged graphs of epochs as one step (GraphHost::AttachStagedEpochGraphs)

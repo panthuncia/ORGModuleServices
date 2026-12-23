@@ -96,6 +96,8 @@ struct StagedBuilds::Impl {
 
     std::mutex pendingMutex;
     std::vector<PendingRequest> pending;
+    // Owner thread. Changes that wait for a poll with no build running. Nothing is handed to the lane meanwhile.
+    std::vector<PendingRequest> changes;
 
     // The build lane: one build at a time, in request order. Last, so it stops first.
     org::async::JobLane<Job> lane;
@@ -153,7 +155,14 @@ struct StagedBuilds::Impl {
     // Owner thread: the input a build made now reads.
     std::shared_ptr<const void> TakeInput() const { return input ? input() : nullptr; }
 
-    void Apply(const PendingRequest& request) {
+    // Whether a refused build was made for a state of the host that changed meanwhile. The next build is made for the new
+    // state, so such refusals don't add up to a failure.
+    static bool Outdated(org::GraphHost::AttachRefusal refusal) {
+        using Refusal = org::GraphHost::AttachRefusal;
+        return refusal == Refusal::HostConfiguration || refusal == Refusal::EpochConfiguration || refusal == Refusal::PlacementStale;
+    }
+
+    void Apply(PendingRequest& request) {
         auto& host = *desc.host;
         switch (request.kind) {
         case PendingRequest::Kind::Epoch:
@@ -166,15 +175,27 @@ struct StagedBuilds::Impl {
             (void)host.RequestRebuildFor(org::ResourceIdentifier(request.id), request.reason);
             break;
         case PendingRequest::Kind::Change:
-            // No build may capture what the change edits while it runs. A build handed out before is dropped at its attach
-            // and built again.
-            if (request.change) {
-                std::scoped_lock lock(buildMutex);
-                request.change();
-            }
-            host.RequestRebuild(request.reason);
+            changes.push_back(std::move(request));
             break;
         }
+    }
+
+    // Runs the kept changes. buildMutex is held: no build may capture what a change edits while it runs. A build handed out
+    // before is dropped at its attach and built again.
+    void RunChanges() {
+        for (const auto& request : std::exchange(changes, {})) {
+            if (request.change)
+                request.change();
+            desc.host->RequestRebuild(request.reason);
+        }
+    }
+
+    // Runs the kept changes unless a build runs now. The owner thread never waits for one.
+    void TryChanges() {
+        if (changes.empty())
+            return;
+        if (std::unique_lock lock(buildMutex, std::try_to_lock); lock.owns_lock())
+            RunChanges();
     }
 
     void Submit(PendingRequest request) {
@@ -193,7 +214,7 @@ struct StagedBuilds::Impl {
             std::scoped_lock lock(pendingMutex);
             requests.swap(pending);
         }
-        for (const auto& request : requests)
+        for (auto& request : requests)
             Apply(request);
     }
 
@@ -268,6 +289,19 @@ struct StagedBuilds::Impl {
         }
     }
 
+    // Asks for a refused build again. One refused too often in a row fails instead, until it is asked for again.
+    void Rejected(Done& done, org::GraphHost::AttachRefusal refusal, std::string_view at, const std::string& reason) {
+        const auto epoch = done.job.epoch;
+        if (Outdated(refusal)) {
+            rejectedInARow.erase(epoch);
+        } else if (++rejectedInARow[epoch] > desc.maxRejectedInARow) {
+            rejectedInARow.erase(epoch);
+            Fail(done, std::format("rejected at the {} {} times in a row: {}", at, desc.maxRejectedInARow + 1, reason), false);
+            return;
+        }
+        desc.host->RequestRebuild(epoch, std::format("its last build was rejected at the {}", at));
+    }
+
     // Attaches one finished build or drops it. Returns whether it was attached or staged.
     bool Finish(Done& done) {
         auto& host = *desc.host;
@@ -312,7 +346,7 @@ struct StagedBuilds::Impl {
                 NoteRefusal(BuildRefusalSite::Staging, stagedResult.refusal);
                 Log(BuildLogLevel::Info, "[ORG] build manager: {}'s build rejected at its staging ({}); built again", Label(epoch),
                     stagedResult.reason);
-                host.RequestRebuild(epoch, "its last build was rejected at its staging");
+                Rejected(done, stagedResult.refusal, "staging", stagedResult.reason);
                 return false;
             }
         }
@@ -325,14 +359,10 @@ struct StagedBuilds::Impl {
             const bool replaced = host.BuildGeneration(epoch) != done.job.generation;
             Log(BuildLogLevel::Info, "[ORG] build manager: {}'s build rejected at the attach ({}){}", Label(epoch), result.reason,
                 replaced ? "; another build replaced the graph meanwhile" : "; built again");
-            if (replaced) {
+            if (replaced)
                 rejectedInARow.erase(epoch);
-            } else if (++rejectedInARow[epoch] > desc.maxRejectedInARow) {
-                rejectedInARow.erase(epoch);
-                Fail(done, "rejected at the attach " + std::to_string(desc.maxRejectedInARow + 1) + " times in a row: " + result.reason, false);
-            } else {
-                host.RequestRebuild(epoch, "its last build was rejected at the attach");
-            }
+            else
+                Rejected(done, result.refusal, "attach", result.reason);
             return false;
         }
         supersededInARow.erase(epoch);
@@ -465,6 +495,7 @@ struct StagedBuilds::Impl {
         finished.clear();
         groups.clear();
         inFlight.clear();
+        changes.clear();
     }
 
     // Poll's body, run through the observer.
@@ -478,10 +509,12 @@ struct StagedBuilds::Impl {
         auto& m = *call.impl;
         m.owner.store(std::this_thread::get_id(), std::memory_order_release);
         m.ApplyPending();
+        m.TryChanges();
         std::vector<std::uint32_t> changedEpochs;
         call.changed = m.AttachFinished(changedEpochs);
         m.RequestStale();
-        m.Dispatch();
+        if (m.changes.empty())
+            m.Dispatch();
         // The listener hears of every poll, since any may stage its epochs.
         if (m.pollListener)
             m.pollListener(changedEpochs);
@@ -578,6 +611,7 @@ bool StagedBuilds::BuildSetupGraphs(std::string_view caller) {
     m.owner.store(std::this_thread::get_id(), std::memory_order_release);
     m.ApplyPending();
     std::scoped_lock lock(m.buildMutex);
+    m.RunChanges();
     (void)m.desc.host->BuildIfRequested();
     return true;
 }

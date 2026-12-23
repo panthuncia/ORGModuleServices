@@ -34,7 +34,7 @@ public:
         // A resource identity no version covers changed, such as a replaced import. Logged as a structural rebuild, and told to
         // Desc::lateChange.
         bool structural = false;
-        // Runs on the owner thread at the poll after the request is made, with no build running, then every epoch is built.
+        // Runs on the owner thread at the first poll after the request that finds no build running, then every epoch is built.
         // For a change to what a graph captures at its build. Runs at once while the graph is inactive.
         std::function<void()> change;
     };
