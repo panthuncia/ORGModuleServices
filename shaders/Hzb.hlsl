@@ -3,7 +3,9 @@
 // The HZB holds the depth as stored. Each level reduces the four texels below it with the build's reduction: the maximum, or
 // the minimum with ORG_HZB_REDUCE_MIN defined to 1. Pick the one that keeps the farthest surface, so a footprint that covers
 // some background never culls. SPD writes every mip in one dispatch, which needs a power-of-two domain, so the host makes
-// mip 0 half the next power of two of the depth. Padding inside the domain loads as FarValue, which suppresses culling.
+// mip 0 half the next power of two of the depth. Padding inside the domain loads as FarValue: the far plane's
+// depth keeps every footprint that reaches the padding, and the reduction's identity leaves the padding out, for tests that stop
+// at the last valid texel (HzbTest.hlsli).
 // Texels outside the domain or a non-square level load as the reduction's identity for depth in [0, 1]. Stores outside a
 // level are dropped. A domain wider than 4096 overflows the last group's 64x64 at mip 5, so the host splits the chain into
 // several dispatches (Passes/HzbPass.cpp).

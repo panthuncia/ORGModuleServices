@@ -121,7 +121,9 @@ struct HzbDesc {
     std::shared_ptr<PixelBuffer> hzb;
     std::shared_ptr<Buffer> counter;
     HzbLayout layout;
-    // What padding inside the domain loads as: the far plane's depth, so padding never occludes.
+    // What padding inside the domain loads as: the far plane's depth, so padding never occludes, or the reduction's identity, so
+    // it leaves the texels it shares with the image alone. The identity needs a test that stops at the last valid texel, as
+    // HzbTest.hlsli's do.
     float farValue = 1.0f;
     // Each execution's depth extent; null for the layout's whole domain. It may run on a worker, so it must read state
     // published for preparation.
