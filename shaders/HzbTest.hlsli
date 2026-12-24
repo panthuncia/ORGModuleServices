@@ -144,8 +144,29 @@ HzbResult HzbCompare(float a_farthest, float a_nearestZ, float2 a_uvMin, float2 
 	return result;
 }
 
-// Occluded when every depth under the extent is nearer than the object's nearest point. Four corner taps at a mip coarse
-// enough to cover the extent, against the nearest point of a box holding the sphere, are conservative twice over.
+// The mip 0 texels under an extent in HZB texture space, and the finest mip where they span at most a_taps a side, 2 or 4.
+void HzbTexels(HzbView a_view, float2 a_uvMin, float2 a_uvMax, uint a_taps, out uint2 texelMin, out uint2 texelMax, out uint mip)
+{
+	const float2 baseSize = float2(a_view.BaseSize);
+	// The last texel that holds a part of the image. The padding past it holds no depth, so a bound cut off by the right or bottom
+	// edge must not read it. The packed UvScale can be a step too large, hence one step less.
+	const int2 last = clamp(int2(ceil(baseSize * a_view.UvScale - baseSize / 65535.0)) - 1, int2(0, 0), int2(a_view.BaseSize) - 1);
+	// A quarter texel wider, for the packed UvScale and a depth drawn with a subpixel offset the view-projection leaves out.
+	texelMin = uint2(clamp(int2(floor(a_uvMin * baseSize - 0.25)), int2(0, 0), last));
+	texelMax = uint2(clamp(int2(floor(a_uvMax * baseSize + 0.25)), int2(0, 0), last));
+
+	const uint2 span = texelMax - texelMin;
+	const uint widest = max(span.x, span.y);
+	mip = widest >= a_taps ? firstbithigh(widest) + 1u - firstbithigh(a_taps) : 0u;
+	// The span can start late in a texel of that mip and reach one more.
+	const uint2 crossed = (texelMax >> mip) - (texelMin >> mip);
+	if (max(crossed.x, crossed.y) >= a_taps)
+		++mip;
+	mip = min(mip, a_view.Mips - 1u);
+}
+
+// Occluded when every depth under the extent is nearer than the object's nearest point. The four corner taps cover the extent,
+// because it spans at most two texels a side at their mip. The box around the sphere has a larger extent and a nearer point.
 HzbResult HzbTest(HzbView a_view, float3 boundCentre, float boundRadius)
 {
 	HzbResult result = (HzbResult)0;
@@ -164,20 +185,17 @@ HzbResult HzbTest(HzbView a_view, float3 boundCentre, float boundRadius)
 	uvMin *= a_view.UvScale;
 	uvMax *= a_view.UvScale;
 
-	const uint2 baseSize = a_view.BaseSize;
-	const float2 extent = (uvMax - uvMin) * float2(baseSize);
-	// A mip whose texels are at least half the extent, so four corner taps cover it.
-	int mip = (int)ceil(log2(max(max(extent.x, extent.y), 1.0)));
-	mip = clamp(mip, 0, (int)a_view.Mips - 1);
-	const int2 mipSize = max(int2(baseSize) >> mip, int2(1, 1));
-	const int2 texelMin = clamp(int2(uvMin * float2(mipSize)), int2(0, 0), mipSize - 1);
-	const int2 texelMax = clamp(int2(uvMax * float2(mipSize)), int2(0, 0), mipSize - 1);
+	uint2 baseMin, baseMax;
+	uint mip;
+	HzbTexels(a_view, uvMin, uvMax, 2u, baseMin, baseMax, mip);
+	const uint2 texelMin = baseMin >> mip;
+	const uint2 texelMax = baseMax >> mip;
 
 	const float farthest = max(
-		max(HzbLoad(a_view.Index, false, 0, int2(texelMin.x, texelMin.y), mip), HzbLoad(a_view.Index, false, 0, int2(texelMax.x, texelMin.y), mip)),
-		max(HzbLoad(a_view.Index, false, 0, int2(texelMin.x, texelMax.y), mip), HzbLoad(a_view.Index, false, 0, int2(texelMax.x, texelMax.y), mip)));
+		max(HzbLoad(a_view.Index, false, 0, int2(texelMin.x, texelMin.y), int(mip)), HzbLoad(a_view.Index, false, 0, int2(texelMax.x, texelMin.y), int(mip))),
+		max(HzbLoad(a_view.Index, false, 0, int2(texelMin.x, texelMax.y), int(mip)), HzbLoad(a_view.Index, false, 0, int2(texelMax.x, texelMax.y), int(mip))));
 
-	return HzbCompare(farthest, nearestZ, uvMin, uvMax, mip);
+	return HzbCompare(farthest, nearestZ, uvMin, uvMax, int(mip));
 }
 
 // The texels of the finest mip where the extent spans at most four a side, against the sphere's nearest point.
@@ -197,21 +215,9 @@ HzbResult HzbTestSphereOf(HzbView a_view, bool a_array, uint a_layer, float3 bou
 
 	uvMin *= a_view.UvScale;
 	uvMax *= a_view.UvScale;
-	const float2 baseSize = float2(a_view.BaseSize);
-	// The last texel that holds a part of the image. The padding past it is far, so a bound cut off by the right or bottom edge
-	// must not reach it. The packed UvScale can be a step too large, hence one step less.
-	const int2 last = clamp(int2(ceil(baseSize * a_view.UvScale - baseSize / 65535.0)) - 1, int2(0, 0), int2(a_view.BaseSize) - 1);
-	// A quarter texel wider, for the packed UvScale and a depth drawn with a subpixel offset the view-projection leaves out.
-	const uint2 texelMin = uint2(clamp(int2(floor(uvMin * baseSize - 0.25)), int2(0, 0), last));
-	const uint2 texelMax = uint2(clamp(int2(floor(uvMax * baseSize + 0.25)), int2(0, 0), last));
-
-	const uint2 span = texelMax - texelMin;
-	const uint widest = max(span.x, span.y);
-	uint mip = widest > 3u ? firstbithigh(widest) - 1u : 0u;
-	const uint2 crossed = (texelMax >> mip) - (texelMin >> mip);
-	if (max(crossed.x, crossed.y) > 3u)
-		++mip;
-	mip = min(mip, a_view.Mips - 1u);
+	uint2 texelMin, texelMax;
+	uint mip;
+	HzbTexels(a_view, uvMin, uvMax, 4u, texelMin, texelMax, mip);
 	const uint2 first = texelMin >> mip;
 	const uint2 end = texelMax >> mip;
 	float farthest = 0.0;
