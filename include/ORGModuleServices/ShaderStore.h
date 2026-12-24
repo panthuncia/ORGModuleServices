@@ -198,7 +198,7 @@ struct ShaderStoreIndexInfo {
     uint64_t packsCompacted{}, compactedBytes{}, reclaimedBytes{};
     // Startup time: reading the index, opening the packs and reading their unsaved tails, and eviction with compaction.
     uint64_t indexLoadMicroseconds{}, packScanMicroseconds{}, compactMicroseconds{};
-    // The variants and artifacts of the shipped store, zero without one.
+    // The variants and artifacts of the shipped stores, zero without any.
     uint64_t shippedVariants{}, shippedArtifacts{};
     // The artifacts now: how many, their stored bytes, and their bytes before compression.
     uint64_t artifacts{}, storedBytes{}, rawBytes{};
@@ -225,8 +225,9 @@ struct ShaderStoreOptions {
     // Include paths are recorded relative to this folder, so moving the folder invalidates nothing.
     std::filesystem::path sourceRoot;
     std::filesystem::path cacheDirectory;
-    // A store made elsewhere and installed with the product. It is only read: a variant this store does not have is looked up
-    // there, under the same rules, before anything is preprocessed or compiled. Empty or missing: none.
+    // Stores made elsewhere and installed with the product, one in each subfolder of this one. They are only read: a variant this
+    // store does not have is looked up there, in the subfolders' name order and under the same rules, before anything is
+    // preprocessed or compiled. Empty or missing: none.
     std::filesystem::path shippedDirectory;
     // Evict down to this size at startup. Anything used in the last keepGenerations starts is kept even over this size:
     // evicting a live shader would rebuild it on every start. The protected set is kept too, and does not count towards this size.

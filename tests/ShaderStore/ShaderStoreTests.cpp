@@ -1287,21 +1287,23 @@ void TestShippedStoreIsReadFirst() {
     Fixture fixture;
     WriteBasicShaders(fixture);
     WriteFile(fixture.shaders() / "Other.hlsl", "other\n");
+    // Two stores: each variant is in one of them.
     auto shippedOptions = fixture.Options();
-    shippedOptions.cacheDirectory = fixture.folder / "Shipped";
+    shippedOptions.cacheDirectory = fixture.folder / "Shipped" / "first";
     std::string text;
-    Boot(shippedOptions, [&](ShaderStore& store) {
-        text = Text(Run(store, fixture));
-        Run(store, fixture, Variant{ "Other.hlsl" });
-    });
+    Boot(shippedOptions, [&](ShaderStore& store) { text = Text(Run(store, fixture)); });
+    auto secondOptions = fixture.Options();
+    secondOptions.cacheDirectory = fixture.folder / "Shipped" / "second";
+    Boot(secondOptions, [&](ShaderStore& store) { Run(store, fixture, Variant{ "Other.hlsl" }); });
     const auto shippedBytes = PackBytes(shippedOptions.cacheDirectory);
     auto options = fixture.Options();
-    options.shippedDirectory = shippedOptions.cacheDirectory;
+    options.shippedDirectory = fixture.folder / "Shipped";
     Boot(options, [&](ShaderStore& store) {
         const auto hit = Run(store, fixture);
         CHECK(hit.outcome == ShaderStoreOutcome::Hit);
         CHECK(Text(hit) == text);
-        CHECK(store.Stats().shippedHits == 1);
+        CHECK(Run(store, fixture, Variant{ "Other.hlsl" }).outcome == ShaderStoreOutcome::Hit);
+        CHECK(store.Stats().shippedHits == 2);
         CHECK(store.Stats().preprocessed == 0);
         CHECK(store.IndexInfo().shippedVariants == 2);
         CHECK(store.IndexInfo().artifacts == 0);
