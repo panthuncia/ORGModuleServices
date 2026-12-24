@@ -1330,6 +1330,54 @@ void TestShippedStoreIsReadFirst() {
     });
 }
 
+// A shipped record is good only while the facts its build noted hold, as this store's own records are.
+void TestShippedStoreChecksFacts() {
+    Fixture fixture;
+    WriteBasicShaders(fixture);
+    std::string value = "one";
+    const auto run = [&](ShaderStore& store) {
+        FakeBuild build({ fixture.shaders() }, "");
+        build.facts = { { "used", value } };
+        ShaderVariantRequest request;
+        request.compileConfigKey = ConfigKeyOf({});
+        request.variantKey = VariantKeyOf({});
+        request.format = 1;
+        request.rootPath = fixture.shaders() / "Root.hlsl";
+        request.build = &build;
+        request.fact = [&](std::string_view) { return value; };
+        return store.Resolve(request);
+    };
+    // One shipped store: a folder in the shipped directory.
+    auto shippedOptions = fixture.Options();
+    shippedOptions.cacheDirectory = fixture.folder / "Shipped" / "a";
+    Boot(shippedOptions, [&](ShaderStore& store) { run(store); });
+    auto options = fixture.Options();
+    options.shippedDirectory = fixture.folder / "Shipped";
+    Boot(options, [&](ShaderStore& store) {
+        CHECK(run(store).outcome == ShaderStoreOutcome::Hit);
+        value = "two";
+        CHECK(run(store).outcome != ShaderStoreOutcome::Hit);
+        CHECK(store.Stats().shippedHits == 1);
+    });
+}
+
+void TestProtectedSetMayUseShippedArtifacts() {
+    Fixture fixture;
+    WriteBasicShaders(fixture);
+    WriteFile(fixture.shaders() / "Other.hlsl", "other\n");
+    auto shippedOptions = fixture.Options();
+    shippedOptions.cacheDirectory = fixture.folder / "Shipped" / "a";
+    Boot(shippedOptions, [&](ShaderStore& store) { Run(store, fixture); });
+    auto options = fixture.Options();
+    options.shippedDirectory = fixture.folder / "Shipped";
+    Boot(options, [&](ShaderStore& store) {
+        CHECK(store.BeginProtectedSet());
+        CHECK(Run(store, fixture).outcome == ShaderStoreOutcome::Hit);
+        CHECK(Run(store, fixture, Variant{ "Other.hlsl" }).outcome == ShaderStoreOutcome::Compiled);
+        CHECK(store.CommitProtectedSet(ShaderStoreProtect::Replace) == ShaderStoreProtectResult::Committed);
+    });
+}
+
 void TestReadOnlyStoreWritesNothing() {
     Fixture fixture;
     WriteBasicShaders(fixture);
@@ -2131,6 +2179,8 @@ int main() {
     TestCompactionReclaimsSpace();
     TestEvictionCompactsThePacks();
     TestShippedStoreIsReadFirst();
+    TestShippedStoreChecksFacts();
+    TestProtectedSetMayUseShippedArtifacts();
     TestReadOnlyStoreWritesNothing();
     TestProtectedSetSurvivesALimitBelowItsSize();
     TestTheLimitCountsUnprotectedBytesOnly();

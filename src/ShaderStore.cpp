@@ -1024,7 +1024,15 @@ struct ShaderStore::Impl {
             std::shared_lock lock(tableMutex);
             if (mode == ShaderStoreProtect::Add) keys = protectedKeys;
             for (const auto& [variant, key] : taken) {
-                if (!artifacts.contains(key)) return ShaderStoreProtectResult::ArtifactMissing;
+                if (!artifacts.contains(key)) {
+                    // A shipped artifact needs no protection: nothing evicts it.
+                    if (std::ranges::any_of(shipped, [&](const auto& store) {
+                            std::shared_lock shippedLock(store->tableMutex);
+                            return store->artifacts.contains(key);
+                        }))
+                        continue;
+                    return ShaderStoreProtectResult::ArtifactMissing;
+                }
                 keys.insert(key);
             }
         }
@@ -1371,7 +1379,7 @@ struct ShaderStore::Impl {
             std::shared_lock lock(tableMutex);
             const auto found = variants.find(request.variantKey);
             if (found == variants.end() || found->second.status != VariantStatus::Ok || !(found->second.rootHash == rootHash) ||
-                !SetIsClean(sets[found->second.dependencySet]))
+                !SetIsClean(sets[found->second.dependencySet]) || FirstChangedFact(sets[found->second.dependencySet], request))
                 return false;
             compileKey = found->second.compileKey;
         }
