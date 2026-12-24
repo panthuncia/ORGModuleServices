@@ -47,6 +47,7 @@ public:
     std::map<const org::Resource*, std::vector<std::byte>> memory;
     std::vector<Upload> uploads;
     bool refuse = false;
+    std::size_t acceptOnly = SIZE_MAX;  // this many more uploads are taken, then they are refused
     bool defer = false;
     std::vector<std::pair<std::shared_ptr<org::TrackedUploadTicket>, std::function<void()>>> queued;
 
@@ -70,7 +71,8 @@ public:
 
     std::shared_ptr<org::TrackedUploadTicket> QueueTrackedStreamingUploadSegments(std::span<const org::StreamingUploadSegment> segments,
         size_t totalSize, org::WorkerOwnedDestination destination, size_t dstOffset) override {
-        if (refuse) return {};
+        if (refuse || acceptOnly == 0u) return {};
+        if (acceptOnly != SIZE_MAX) --acceptOnly;
         Check(destination.ownership == org::WorkerOwnedDestination::Ownership::PooledBackingLease && destination.resource);
         // Staged when queued, as the service does: the segments are only valid during the call.
         std::vector<std::byte> staged;
@@ -419,6 +421,61 @@ void TestCancelledUploads() {
     CheckContents(*uploads, caughtUp.version->lease, contents());
 }
 
+// A build that fails after some of its uploads were queued cancels those: its backing is free for another version, which they must
+// not write into.
+void TestFailedBuildCancelsItsUploads() {
+    auto clock = std::make_shared<RetirementClock>();
+    auto pool = MakePool(clock);
+    auto uploads = std::make_shared<RecordingUploads>();
+    std::vector<std::uint32_t> rows(256);
+    for (std::uint32_t row = 0; row < rows.size(); ++row) rows[row] = row;
+    BufferJournal journal(sizeof(std::uint32_t));
+    journal.SetBackingPool(pool);
+    journal.Initialize(std::as_bytes(std::span(rows)), rows.size(), rows.size());
+    std::uint64_t revision = 0;
+    const auto build = [&] {
+        auto capture = journal.CaptureDesired();
+        VersionedBufferBuildInput input;
+        input.uploadOwner = uploads;
+        input.uploadService = uploads.get();
+        input.debugName = "failed";
+        input.writeSequence = capture.writeSequence;
+        input.elementStride = sizeof(std::uint32_t);
+        input.elementCount = capture.elementCount;
+        input.capacity = capture.capacity;
+        input.previous = std::move(capture.previous);
+        input.backingPool = pool;
+        input.writes = std::move(capture.writes);
+        input.image = std::move(capture.image);
+        input.journalBaseSequence = capture.journalBaseSequence;
+        return BuildVersionedBuffer(input, Context(++revision));
+    };
+    const auto set = [&](std::size_t row, std::uint32_t value) {
+        rows[row] = value;
+        journal.AppendWrite(row, std::as_bytes(std::span(&rows[row], 1)), rows.size());
+    };
+    auto first = build();
+    journal.Acknowledge(first.version);
+    set(1, 100);
+    auto second = build();
+    journal.Acknowledge(second.version);
+    first = {};
+
+    // Rows this far apart are two uploads, of which the second is refused.
+    set(200, 6000);
+    uploads->defer = true;
+    uploads->acceptOnly = 1;
+    Check(build().kind == VersionedBufferBuildOutcome::Kind::Failed);
+    Check(uploads->queued.size() == 1u && uploads->queued.front().first->state.load() == org::TrackedUploadTicketState::Cancelled);
+
+    uploads->acceptOnly = SIZE_MAX;
+    set(1, 101);
+    auto last = build();
+    Check(last.kind == VersionedBufferBuildOutcome::Kind::Ready);
+    uploads->Flush();
+    CheckContents(*uploads, last.version->lease, std::as_bytes(std::span(rows)));
+}
+
 // The same with the predecessor copy, and a predecessor whose own uploads were cancelled cannot be copied from.
 void TestCancelledPredecessorCopy() {
     auto clock = std::make_shared<RetirementClock>();
@@ -700,6 +757,7 @@ int main() {
     TestPredecessorCopy();
     TestPredecessorShrink();
     TestCancelledUploads();
+    TestFailedBuildCancelsItsUploads();
     TestCancelledPredecessorCopy();
     TestCommits();
     TestExhaustionSuspends();
