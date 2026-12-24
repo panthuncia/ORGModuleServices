@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ORGModuleServices/Async/TbbScheduler.h>
+#include <ORGModuleServices/Async/PoolScheduler.h>
 #include <ORGModuleServices/Programs/ComputeProgram.h>
 #include <ORGModuleServices/Programs/RasterProgram.h>
 
@@ -89,13 +89,13 @@ class ProgramService {
 public:
     struct Desc {
         // Must outlive the service.
-        org::async::TbbScheduler* scheduler = nullptr;
+        org::async::PoolScheduler* scheduler = nullptr;
         // Where the builds run.
-        org::async::TaskClass taskClass = org::async::TbbScheduler::Preparation;
+        org::async::TaskClass taskClass = org::async::PoolScheduler::Preparation;
         // The domain the builds' compiles run in, which the pool must leave a thread.
-        std::uint32_t compileDomain = org::async::TbbScheduler::Preparation.domain;
+        std::uint32_t compileDomain = org::async::PoolScheduler::Preparation.domain;
         // Where a single build runs at a time when the compile domain has one worker.
-        org::async::TaskClass fallback = org::async::TbbScheduler::Streaming;
+        org::async::TaskClass fallback = org::async::PoolScheduler::Streaming;
         // The pool's lanes are named "<laneName> <index>".
         std::string laneName = "programs";
         // The host whose device builds the programs, or null while there is none.

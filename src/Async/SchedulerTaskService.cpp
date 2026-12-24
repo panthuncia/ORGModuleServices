@@ -1,4 +1,4 @@
-// SchedulerTaskService: OpenRenderGraph's ITaskService over a TbbScheduler.
+// SchedulerTaskService: OpenRenderGraph's ITaskService over a PoolScheduler.
 #include <ORGModuleServices/Async/SchedulerTaskService.h>
 
 #include <algorithm>
@@ -48,7 +48,7 @@ struct ScopeTicket {
 
 class SchedulerTaskService final : public runtime::ITaskService {
 public:
-    SchedulerTaskService(TbbScheduler& a_scheduler, SchedulerTaskServiceDesc a_desc) :
+    SchedulerTaskService(PoolScheduler& a_scheduler, SchedulerTaskServiceDesc a_desc) :
         scheduler(a_scheduler), desc(std::move(a_desc)), schedulerScope(scheduler.CreateScope("ORG")) {}
 
     void ParallelFor(std::string_view a_name, std::size_t a_count, std::function<void(std::size_t)> a_body) override {
@@ -91,7 +91,7 @@ private:
         ticket->scope = std::move(scope);
         // The service outlives its tasks, so the task may point at its error callback.
         const auto* onTaskError = &desc.onTaskError;
-        TbbScheduler::Task task = [ticket, work = std::move(a_task), name = std::string(a_name), onTaskError](const TaskContext&) mutable {
+        PoolScheduler::Task task = [ticket, work = std::move(a_task), name = std::string(a_name), onTaskError](const TaskContext&) mutable {
             std::exception_ptr unreported;
             if (!ticket->scope || !ticket->scope->Cancelled()) {
                 try {
@@ -120,17 +120,17 @@ private:
         if (critical && a_delay <= std::chrono::steady_clock::duration::zero())
             return scheduler.DispatchFrameCritical(schedulerScope, a_name, std::move(task));
         return scheduler.DispatchAfter(schedulerScope, (std::max)(a_delay, std::chrono::steady_clock::duration::zero()),
-            TbbScheduler::Preparation, a_name, std::move(task));
+            PoolScheduler::Preparation, a_name, std::move(task));
     }
 
-    TbbScheduler& scheduler;
+    PoolScheduler& scheduler;
     SchedulerTaskServiceDesc desc;
     Scope schedulerScope;  // every task's, never waited on
 };
 
 } // namespace
 
-std::shared_ptr<runtime::ITaskService> CreateSchedulerTaskService(TbbScheduler& a_scheduler, SchedulerTaskServiceDesc a_desc) {
+std::shared_ptr<runtime::ITaskService> CreateSchedulerTaskService(PoolScheduler& a_scheduler, SchedulerTaskServiceDesc a_desc) {
     return std::make_shared<SchedulerTaskService>(a_scheduler, std::move(a_desc));
 }
 

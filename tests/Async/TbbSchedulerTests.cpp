@@ -283,6 +283,40 @@ void TestParallelFor()
     }
 }
 
+// A loop with limits runs on no more threads than they allow, and still runs every chunk.
+void TestParallelForLimits()
+{
+    Scheduler scheduler(Workers(6));
+    for (const unsigned workers : { 0u, 1u, 3u }) {
+        std::atomic<unsigned> now{ 0 }, most{ 0 };
+        std::atomic<std::size_t> ran{ 0 };
+        const auto caller = std::this_thread::get_id();
+        scheduler.ParallelFor("limited", 200, 1, [&](std::size_t a_begin, std::size_t a_end) {
+            if (!workers)
+                assert(std::this_thread::get_id() == caller);
+            const unsigned running = ++now;
+            for (unsigned seen = most.load(); running > seen && !most.compare_exchange_weak(seen, running);) {}
+            SpinFor(std::chrono::microseconds(50));
+            ran += a_end - a_begin;
+            --now;
+        }, { .normalPriority = true, .maxWorkers = workers });
+        assert(ran == 200);
+        assert(most <= workers + 1);
+    }
+    std::size_t chunks = 0;
+    bool thrown = false;
+    try {
+        scheduler.ParallelFor("limited throws", 10, 1, [&](std::size_t a_begin, std::size_t) {
+            ++chunks;
+            if (a_begin == 3)
+                throw std::runtime_error("chunk");
+        }, { .maxWorkers = 0 });
+    } catch (const std::runtime_error&) {
+        thrown = true;
+    }
+    assert(thrown && chunks == 10);
+}
+
 // A job waiting inside its ParallelFor takes only that call's chunks, never another queued job.
 void TestParallelForIsolation()
 {
@@ -694,6 +728,7 @@ int main()
     Run("TestStrandsAndFailures", TestStrandsAndFailures);
     Run("TestShutdown", TestShutdown);
     Run("TestParallelFor", TestParallelFor);
+    Run("TestParallelForLimits", TestParallelForLimits);
     Run("TestParallelForIsolation", TestParallelForIsolation);
     Run("TestFrameArenaFirst", TestFrameArenaFirst);
     Run("TestBackground", TestBackground);

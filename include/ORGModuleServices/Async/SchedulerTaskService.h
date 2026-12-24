@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ORGModuleServices/Async/TbbScheduler.h>
+#include <ORGModuleServices/Async/PoolScheduler.h>
 
 #include <Render/Runtime/ITaskService.h>
 
@@ -10,7 +10,7 @@
 
 namespace org::async {
 
-// OpenRenderGraph's task service (org::runtime::ITaskService) over a TbbScheduler, so the graph starts no threads of its own.
+// OpenRenderGraph's task service (org::runtime::ITaskService) over a PoolScheduler, so the graph starts no threads of its own.
 //
 // Frame-critical work without a delay goes to the scheduler's frame arena. Everything else, streaming and background work and
 // delayed frame-critical work, goes to Preparation (the normal arena), never to the blocking lane. ParallelFor runs on the
@@ -26,7 +26,7 @@ struct SchedulerTaskServiceDesc {
 
 // The service and the scheduler must both outlive every task the service took. A host that never shuts its scheduler
 // down keeps the service for the process's life too.
-[[nodiscard]] std::shared_ptr<runtime::ITaskService> CreateSchedulerTaskService(TbbScheduler& a_scheduler,
+[[nodiscard]] std::shared_ptr<runtime::ITaskService> CreateSchedulerTaskService(PoolScheduler& a_scheduler,
     SchedulerTaskServiceDesc a_desc = {});
 
 } // namespace org::async

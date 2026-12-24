@@ -58,7 +58,7 @@ public:
     struct Desc {
         org::GraphHost* host = nullptr;  // required; it outlives the builds
         // Required. Builds run one at a time, in request order, on a lane of this scheduler. It outlives the builds.
-        org::async::TbbScheduler* scheduler = nullptr;
+        org::async::PoolScheduler* scheduler = nullptr;
         org::async::LaneDesc lane{"graph builds"};
         // Epochs whose finished builds are staged, not attached. The host attaches them with AttachStaged.
         std::vector<std::uint32_t> staged;

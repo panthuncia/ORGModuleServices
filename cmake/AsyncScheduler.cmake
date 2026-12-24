@@ -21,6 +21,7 @@ add_library(ORGAsyncScheduler STATIC
     ${CMAKE_CURRENT_LIST_DIR}/../src/Async/TbbScheduler.cpp
     ${CMAKE_CURRENT_LIST_DIR}/../src/Async/Lanes.cpp
     ${CMAKE_CURRENT_LIST_DIR}/../src/Async/BuildPump.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/../include/ORGModuleServices/Async/PoolScheduler.h
     ${CMAKE_CURRENT_LIST_DIR}/../include/ORGModuleServices/Async/TbbScheduler.h
     ${CMAKE_CURRENT_LIST_DIR}/../include/ORGModuleServices/Async/Lanes.h
     ${CMAKE_CURRENT_LIST_DIR}/../include/ORGModuleServices/Async/BuildPump.h)

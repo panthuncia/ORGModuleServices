@@ -1,11 +1,11 @@
-// Lanes: serial passes and job queues on a TbbScheduler.
+// Lanes: serial passes and job queues on a PoolScheduler.
 #include <ORGModuleServices/Async/Lanes.h>
 
 #include <algorithm>
 
 namespace org::async {
 
-Lane::Lane(TbbScheduler& a_scheduler, LaneDesc a_desc, std::function<void()> a_drain) :
+Lane::Lane(PoolScheduler& a_scheduler, LaneDesc a_desc, std::function<void()> a_drain) :
     scheduler(a_scheduler), desc(std::move(a_desc)), scope(scheduler.CreateScope(desc.name)) {
     pump.Configure(
         [this](SerializedTaskPump::Task a_task) {
@@ -32,13 +32,13 @@ void Lane::Stop() {
     scope->CancelAndWait();
 }
 
-SerializedTaskPump& MakeLane(TbbScheduler& a_scheduler, LaneDesc a_desc, std::function<void()> a_drain) {
+SerializedTaskPump& MakeLane(PoolScheduler& a_scheduler, LaneDesc a_desc, std::function<void()> a_drain) {
     // Never destroyed: a completion may still wake it while the process tears down.
     auto* lane = new Lane(a_scheduler, std::move(a_desc), std::move(a_drain));
     return lane->Pump();
 }
 
-WaitingPoolPlan PlanWaitingPool(const TbbScheduler& scheduler, TaskClass runOn, std::uint32_t waitsOnDomain, TaskClass fallback) {
+WaitingPoolPlan PlanWaitingPool(const PoolScheduler& scheduler, TaskClass runOn, std::uint32_t waitsOnDomain, TaskClass fallback) {
     const unsigned workers = scheduler.Workers(runOn.domain);
     if (runOn.domain != waitsOnDomain)
         return {runOn, (std::max)(workers, 1u), false};

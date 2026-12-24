@@ -323,9 +323,10 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
     std::vector<std::unique_ptr<ArenaInfo>> infos;
 
     // The narrowest ParallelFor arena with a worker for each chunk but the caller's, at a_frame's priority.
-    const ArenaInfo& ParallelArena(bool a_frame, std::size_t a_chunks) const {
+    // It has at most a_maxWorkers (at least 1) workers: the first arena has one.
+    const ArenaInfo& ParallelArena(bool a_frame, std::size_t a_chunks, unsigned a_maxWorkers) const {
         std::size_t i = 0;
-        while (i + 1 < parallelWorkers.size() && parallelWorkers[i] + 1 < a_chunks)
+        while (i + 1 < parallelWorkers.size() && parallelWorkers[i] + 1 < a_chunks && parallelWorkers[i + 1] <= a_maxWorkers)
             ++i;
         return parallel[a_frame ? 1 : 0][i];
     }
@@ -911,7 +912,7 @@ bool TbbScheduler::DispatchHostJob(const Scope& a_scope, std::string_view, Task 
 }
 
 void TbbScheduler::ParallelFor(std::string_view a_name, std::size_t a_count, std::size_t a_grain,
-    const std::function<void(std::size_t, std::size_t)>& a_body) {
+    const std::function<void(std::size_t, std::size_t)>& a_body, LoopLimits a_limits) {
     if (!a_count)
         return;
     auto& entry = state->Entry(a_name);
@@ -921,6 +922,20 @@ void TbbScheduler::ParallelFor(std::string_view a_name, std::size_t a_count, std
     entry.chunks.fetch_add(chunks, std::memory_order_relaxed);
     if (chunks == 1) {
         a_body(0, a_count);
+        return;
+    }
+    if (!a_limits.maxWorkers) {
+        std::exception_ptr first;
+        for (std::size_t chunk = 0; chunk < chunks; ++chunk) {
+            try {
+                a_body(chunk * grain, (std::min)(a_count, (chunk + 1) * grain));
+            } catch (...) {
+                if (!first)
+                    first = std::current_exception();
+            }
+        }
+        if (first)
+            std::rethrow_exception(first);
         return;
     }
     const auto caller = std::this_thread::get_id();
@@ -962,8 +977,8 @@ void TbbScheduler::ParallelFor(std::string_view a_name, std::size_t a_count, std
     // The caller enters the narrowest arena with a thread for each chunk, at its own arena's priority: frame work, or a thread
     // outside every arena, at frame priority; preparation (on a host thread too), background and blocking-lane work at normal
     // priority.
-    const bool frame = t_arena ? t_arena->frame : !(t_blockingLane || t_hostPreparation);
-    const auto& arena = state->ParallelArena(frame, chunks);
+    const bool frame = !a_limits.normalPriority && (t_arena ? t_arena->frame : !(t_blockingLane || t_hostPreparation));
+    const auto& arena = state->ParallelArena(frame, chunks, a_limits.maxWorkers);
     const auto* previous = std::exchange(t_arena, &arena);
     arena.arena->execute(run);
     t_arena = previous;
