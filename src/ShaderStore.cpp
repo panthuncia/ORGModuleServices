@@ -568,6 +568,15 @@ struct ShaderStore::Impl {
             dirty = true;
             // Compaction deleted packs, so save where their records went now.
             if (packsCompacted) Save();
+            std::error_code shippedError;
+            if (!this->options.shippedDirectory.empty() && fs::is_directory(this->options.shippedDirectory, shippedError)) {
+                ShaderStoreOptions shippedOptions;
+                shippedOptions.sourceRoot = this->options.sourceRoot;
+                shippedOptions.cacheDirectory = this->options.shippedDirectory;
+                shippedOptions.maxBytes = std::numeric_limits<uint64_t>::max();
+                shippedOptions.readOnly = true;
+                shipped = std::make_unique<Impl>(std::move(shippedOptions));
+            }
         }
     }
 
@@ -1009,8 +1018,13 @@ struct ShaderStore::Impl {
         return !ReadArtifactFault(key, format, binary);
     }
 
-    // Reads one artifact. Nothing on success, else why it could not be read.
+    // Reads one artifact from this store or the shipped one. Nothing on success, else why it could not be read.
     std::optional<ShaderStoreArtifactFault> ReadArtifactFault(const ShaderStoreHash& key, uint8_t format, std::vector<std::byte>& binary) const {
+        const auto fault = ReadOwnArtifact(key, format, binary);
+        return fault && shipped && !shipped->ReadOwnArtifact(key, format, binary) ? std::nullopt : fault;
+    }
+
+    std::optional<ShaderStoreArtifactFault> ReadOwnArtifact(const ShaderStoreHash& key, uint8_t format, std::vector<std::byte>& binary) const {
         if (!options.persistent) return ShaderStoreArtifactFault::NoEntry;
         ArtifactEntry entry;
         std::shared_ptr<const Pack> pack;
@@ -1172,6 +1186,33 @@ struct ShaderStore::Impl {
         if (stats.firstChangedFile.empty()) stats.firstChangedFile = changedFile;
     }
 
+    // Reads a variant whose record is valid. For the shipped store, which never builds. Its failures are ignored: they may
+    // have been its machine's.
+    bool ReadValid(const ShaderVariantRequest& request, const ShaderStoreHash& rootHash, ShaderStoreResult& result) {
+        {
+            std::shared_lock lock(tableMutex);
+            const auto found = variants.find(request.variantKey);
+            if (found == variants.end() || found->second.status != VariantStatus::Ok || !(found->second.rootHash == rootHash) ||
+                !SetIsClean(sets[found->second.dependencySet]))
+                return false;
+            result.compileKey = found->second.compileKey;
+        }
+        return !ReadOwnArtifact(result.compileKey, request.format, result.binary);
+    }
+
+    // An artifact found by its text. One that only the shipped store has is copied here, because this store's record of the
+    // variant would lose its artifact when the shipped store is replaced.
+    void RecordAbsorbed(const ShaderVariantRequest& request, const ShaderStoreHash& rootHash, const Tracker& tracker, ShaderStoreResult& result) {
+        result.outcome = ShaderStoreOutcome::Absorbed;
+        if (shipped) {
+            bool own = false;
+            { std::shared_lock lock(tableMutex); own = artifacts.contains(result.compileKey); }
+            if (!own) WriteArtifact(result.compileKey, request.format, result.binary);
+        }
+        Record(request.variantKey, rootHash, tracker.Seen(), result.compileKey, VariantStatus::Ok, request.format, {});
+        CountFinished(result);
+    }
+
     void CountFinished(const ShaderStoreResult& result) { Count(result.outcome, result.miss, result.changedFile); }
 
     // Only one thread compiles a given text. The others wait, then find its artifact.
@@ -1249,6 +1290,14 @@ struct ShaderStore::Impl {
                 std::scoped_lock lock(statsMutex);
                 ++stats.artifactFaults[static_cast<size_t>(*fault)];
             }
+            if (shipped && shipped->ReadValid(request, rootHash, result)) {
+                result.outcome = ShaderStoreOutcome::Hit;
+                result.miss = ShaderStoreMiss::None;
+                result.changedFile.clear();
+                { std::scoped_lock lock(statsMutex); ++stats.shippedHits; }
+                CountFinished(result);
+                return result;
+            }
         }
 
         // The inputs changed or are unknown. Preprocess to learn what they mean now.
@@ -1278,18 +1327,14 @@ struct ShaderStore::Impl {
         result.compileKey = keyBuilder.Finish();
 
         if (ReadArtifact(result.compileKey, request.format, result.binary)) {
-            result.outcome = ShaderStoreOutcome::Absorbed;
-            Record(request.variantKey, rootHash, tracker.Seen(), result.compileKey, VariantStatus::Ok, request.format, {});
-            CountFinished(result);
+            RecordAbsorbed(request, rootHash, tracker, result);
             return result;
         }
 
         CompileGate gate(*this, result.compileKey);
         // Another thread may have finished this text while this one waited.
         if (ReadArtifact(result.compileKey, request.format, result.binary)) {
-            result.outcome = ShaderStoreOutcome::Absorbed;
-            Record(request.variantKey, rootHash, tracker.Seen(), result.compileKey, VariantStatus::Ok, request.format, {});
-            CountFinished(result);
+            RecordAbsorbed(request, rootHash, tracker, result);
             return result;
         }
 
@@ -1320,6 +1365,7 @@ struct ShaderStore::Impl {
 
     ShaderStoreOptions options;
     Snapshot snapshot;
+    std::unique_ptr<Impl> shipped;  // Read-only, set once by the constructor. Its own snapshot moves with this one's.
 
     mutable std::shared_mutex tableMutex;
     std::vector<std::string> paths;
@@ -1365,7 +1411,10 @@ ShaderStore::ShaderStore(ShaderStoreOptions options) : impl_(std::make_shared<Im
 ShaderStore::~ShaderStore() = default;
 
 ShaderStoreResult ShaderStore::Resolve(const ShaderVariantRequest& request) { return impl_->Resolve(request); }
-void ShaderStore::BeginGeneration() { impl_->snapshot.BeginGeneration(); }
+void ShaderStore::BeginGeneration() {
+    impl_->snapshot.BeginGeneration();
+    if (impl_->shipped) impl_->shipped->snapshot.BeginGeneration();
+}
 uint64_t ShaderStore::Generation() const { return impl_->snapshot.Generation(); }
 void ShaderStore::Flush() { impl_->Save(); }
 bool ShaderStore::OwnsIndex() const noexcept { return impl_->Writable(); }
@@ -1373,14 +1422,17 @@ bool ShaderStore::OwnsIndex() const noexcept { return impl_->Writable(); }
 bool ShaderStore::Persistent() const noexcept { return impl_->options.persistent; }
 
 bool ShaderStore::ForEachDependency(const ShaderStoreHash& variantKey, const std::function<void(const fs::path&)>& fn) const {
-    std::shared_lock lock(impl_->tableMutex);
-    const auto found = impl_->variants.find(variantKey);
-    if (found == impl_->variants.end()) return false;
-    for (const auto id : impl_->sets[found->second.dependencySet].files) {
-        const auto& file = impl_->files[id];
-        if (file.exists) fn(impl_->snapshot.PhysicalPath(impl_->paths[file.pathId]));
-    }
-    return true;
+    const auto visit = [&](const Impl& store) {
+        std::shared_lock lock(store.tableMutex);
+        const auto found = store.variants.find(variantKey);
+        if (found == store.variants.end()) return false;
+        for (const auto id : store.sets[found->second.dependencySet].files) {
+            const auto& file = store.files[id];
+            if (file.exists) fn(store.snapshot.PhysicalPath(store.paths[file.pathId]));
+        }
+        return true;
+    };
+    return visit(*impl_) || (impl_->shipped && visit(*impl_->shipped));
 }
 
 ShaderStoreStats ShaderStore::Stats() const {
@@ -1413,6 +1465,10 @@ ShaderStoreIndexInfo ShaderStore::IndexInfo() const {
     info.indexLoadMicroseconds = impl_->indexLoadMicroseconds;
     info.packScanMicroseconds = impl_->packScanMicroseconds;
     info.compactMicroseconds = impl_->compactMicroseconds;
+    if (impl_->shipped) {
+        info.shippedVariants = impl_->shipped->variants.size();
+        info.shippedArtifacts = impl_->shipped->artifacts.size();
+    }
     info.artifacts = impl_->artifacts.size();
     for (const auto& [key, entry] : impl_->artifacts) {
         info.storedBytes += entry.storedSize;
@@ -1424,7 +1480,7 @@ ShaderStoreIndexInfo ShaderStore::IndexInfo() const {
 std::string ShaderStore::Summary() const {
     const auto stats = Stats();
     const auto miss = [&](ShaderStoreMiss reason) { return std::to_string(stats.misses[static_cast<size_t>(reason)]); };
-    std::string text = std::to_string(stats.requests) + " requests: " + std::to_string(stats.hits) + " hits, " + std::to_string(stats.absorbed) + " absorbed, " +
+    std::string text = std::to_string(stats.requests) + " requests: " + std::to_string(stats.hits) + " hits (" + std::to_string(stats.shippedHits) + " shipped), " + std::to_string(stats.absorbed) + " absorbed, " +
         std::to_string(stats.compiled) + " compiled, " + std::to_string(stats.failed) + " failed (" + std::to_string(stats.failuresFromCache) + " remembered), " +
         std::to_string(stats.notSaved) + " not saved. " + std::to_string(stats.preprocessed) + " preprocessed, " + std::to_string(stats.sourceFilesRead) +
         " source files read. Misses: " + miss(ShaderStoreMiss::NoRecord) + " no record, " + miss(ShaderStoreMiss::RootChanged) + " root changed, " +

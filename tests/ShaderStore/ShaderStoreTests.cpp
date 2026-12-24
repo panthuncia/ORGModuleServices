@@ -1238,6 +1238,52 @@ void TestEvictionCompactsThePacks() {
     });
 }
 
+// A store installed with the product: read before anything is built, under the same rules, and never written.
+void TestShippedStoreIsReadFirst() {
+    Fixture fixture;
+    WriteBasicShaders(fixture);
+    WriteFile(fixture.shaders() / "Other.hlsl", "other\n");
+    auto shippedOptions = fixture.Options();
+    shippedOptions.cacheDirectory = fixture.folder / "Shipped";
+    std::string text;
+    Boot(shippedOptions, [&](ShaderStore& store) {
+        text = Text(Run(store, fixture));
+        Run(store, fixture, Variant{ "Other.hlsl" });
+    });
+    const auto shippedBytes = PackBytes(shippedOptions.cacheDirectory);
+    auto options = fixture.Options();
+    options.shippedDirectory = shippedOptions.cacheDirectory;
+    Boot(options, [&](ShaderStore& store) {
+        const auto hit = Run(store, fixture);
+        CHECK(hit.outcome == ShaderStoreOutcome::Hit);
+        CHECK(Text(hit) == text);
+        CHECK(store.Stats().shippedHits == 1);
+        CHECK(store.Stats().preprocessed == 0);
+        CHECK(store.IndexInfo().shippedVariants == 2);
+        CHECK(store.IndexInfo().artifacts == 0);
+        std::vector<std::byte> binary;
+        CHECK(store.ReadArtifact(hit.compileKey, 1, binary));
+        int files = 0;
+        CHECK(store.ForEachDependency(VariantKeyOf(Variant{}), [&](const fs::path&) { ++files; }));
+        CHECK(files >= 1);
+        // Same text from changed files: found by its text, and kept here so the record outlives the shipped store.
+        WriteFile(fixture.shaders() / "Common.hlsli", "common code// edited\n");
+        store.BeginGeneration();
+        CHECK(Run(store, fixture).outcome == ShaderStoreOutcome::Absorbed);
+        CHECK(store.IndexInfo().artifacts == 1);
+        // New text compiles, and only into the own store.
+        WriteFile(fixture.shaders() / "Common.hlsli", "new code\n");
+        store.BeginGeneration();
+        CHECK(Run(store, fixture).outcome == ShaderStoreOutcome::Compiled);
+    });
+    CHECK(PackBytes(shippedOptions.cacheDirectory) == shippedBytes);
+    // The shipped store is gone: what this store recorded still stands.
+    Boot(fixture, [&](ShaderStore& store) {
+        CHECK(Run(store, fixture).outcome == ShaderStoreOutcome::Hit);
+        CHECK(Run(store, fixture, Variant{ "Other.hlsl" }).outcome == ShaderStoreOutcome::Compiled);
+    });
+}
+
 void TestReadOnlyStoreWritesNothing() {
     Fixture fixture;
     WriteBasicShaders(fixture);
@@ -1351,6 +1397,7 @@ int main() {
     TestConcurrentWritersAppend();
     TestCompactionReclaimsSpace();
     TestEvictionCompactsThePacks();
+    TestShippedStoreIsReadFirst();
     TestReadOnlyStoreWritesNothing();
     TestIndexLoadTimeAtGameSize();
     std::puts("ShaderStore tests passed");
