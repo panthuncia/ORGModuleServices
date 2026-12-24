@@ -53,6 +53,7 @@ struct Binding {
     std::shared_ptr<const void> owner;
     std::shared_ptr<Texture> texture;  // set: one of this backend's textures, read through the passes' declarations
     int mip = -1;                      // with texture: the level, or -1 for the whole chain
+    int input = -1;                    // set: one of the textures the draw pass declares (MakePass), and nothing else is
 };
 
 // Turns an ImTextureID the backend does not own into a binding; kNoIndex skips the draws that use it.
@@ -66,8 +67,8 @@ struct Target {
     std::shared_ptr<const RasterProgram> program;  // the host's build of ProgramDesc for this format
 };
 
-// The texture the draw pass renders onto: a resolver, such as a versioned texture, or else a plain resource. A pass
-// builder declares the resolver when there is one (SelfDeclaringResource).
+// The texture the draw pass renders onto, or one it reads: a resolver, such as a versioned texture, or else a plain
+// resource. A pass builder declares the resolver when there is one (SelfDeclaringResource).
 struct DrawTarget {
     std::shared_ptr<const IResourceResolver> resolver;
     std::shared_ptr<Resource> resource;
@@ -145,9 +146,9 @@ Binding BindingOf(const std::shared_ptr<Texture>& texture, int mip);
 // epoch. False, logged, when the frame cannot be drawn, so the caller falls back.
 bool Commit(ImDrawData* drawData, const Target& target, const Resolver& resolve);
 
-// A new draw pass onto target, reading every atlas page. Records only what Commit stored for its run. Null without atlas
-// pages.
-std::shared_ptr<RenderPass> MakePass(DrawTarget target);
+// A new draw pass onto target, reading every atlas page and the inputs, 2D textures that Binding::input names by position.
+// Passes before it in the graph may write them. Records only what Commit stored for its run. Null without atlas pages.
+std::shared_ptr<RenderPass> MakePass(DrawTarget target, std::vector<DrawTarget> inputs = {});
 
 // A new upload pass, ordered before the draw pass. Records nothing on a run with nothing to upload. Null without atlas
 // pages.

@@ -99,6 +99,7 @@ struct Draw {
     std::uint32_t texture = kNoIndex;  // a descriptor index, when own is null
     const Texture* own = nullptr;      // one of the backend's textures (kept by the frame's owners): exempt, or an atlas page
     int mip = -1;
+    int input = -1;  // set: one of the pass's inputs
     std::uint32_t indexCount = 0;
     std::uint32_t indexOffset = 0;   // bytes
     std::uint32_t vertexOffset = 0;  // bytes
@@ -504,20 +505,24 @@ private:
 struct DrawBindings {
     DeclaredViewToken target;
     std::vector<DeclaredViewToken> pages;  // by page
+    std::vector<DeclaredViewToken> inputs;
 };
 
-// The frame's draws. It reads atlas pages through its declarations and skips a texture its page does not bind this run.
+// The frame's draws. It reads atlas pages and inputs through its declarations and skips a texture its page does not bind this run.
 // Exempt textures are read through their own views once their upload was recorded.
 class OverlayPass final : public TypedRenderGraphPass<OverlayPass, PassFrame, DrawBindings> {
 public:
-    OverlayPass(DrawTarget target, std::shared_ptr<const Shared> shared, std::shared_ptr<const Atlas> atlas, std::string name) :
-        m_target(std::move(target)), m_shared(std::move(shared)), m_atlas(std::move(atlas)), m_name(std::make_shared<const std::string>(std::move(name))) {}
+    OverlayPass(DrawTarget target, std::vector<DrawTarget> inputs, std::shared_ptr<const Shared> shared, std::shared_ptr<const Atlas> atlas,
+        std::string name) :
+        m_target(std::move(target)), m_inputs(std::move(inputs)), m_shared(std::move(shared)), m_atlas(std::move(atlas)), m_name(std::make_shared<const std::string>(std::move(name))) {}
 
     DrawBindings Declare(PassBuilder& builder)
     {
-        DrawBindings bindings{ builder.RenderTarget(m_target).View(), {} };
+        DrawBindings bindings{ builder.RenderTarget(m_target).View(), {}, {} };
         for (const auto& page : m_atlas->pages)
             bindings.pages.push_back(builder.ShaderResource(*page).View());
+        for (const auto& input : m_inputs)
+            bindings.inputs.push_back(builder.ShaderResource(input).View());
         return bindings;
     }
 
@@ -577,6 +582,10 @@ public:
                 if (page >= bindings.pages.size() || !Bound(bound[page], *draw.own))
                     continue;
                 textureIndex = recording.Index(bindings.pages[page]);
+            } else if (draw.input >= 0) {
+                if (std::size_t(draw.input) >= bindings.inputs.size())
+                    continue;
+                textureIndex = recording.Index(bindings.inputs[draw.input]);
             }
             commands.SetScissors({ &draw.scissor, 1 });
             constants.vertexOffset = draw.vertexOffset;
@@ -590,6 +599,7 @@ public:
 
 private:
     DrawTarget m_target;
+    std::vector<DrawTarget> m_inputs;
     std::shared_ptr<const Shared> m_shared;
     std::shared_ptr<const Atlas> m_atlas;
     std::shared_ptr<const std::string> m_name;
@@ -731,6 +741,7 @@ bool Commit(ImDrawData* drawData, const Target& target, const Resolver& resolve)
         std::uint32_t index = kNoIndex;
         const Texture* own = nullptr;
         int mip = -1;
+        int input = -1;
     };
     std::unordered_map<std::uint64_t, Resolved> resolved;
     for (const ImDrawList* list : drawData->CmdLists)
@@ -747,7 +758,7 @@ bool Commit(ImDrawData* drawData, const Target& target, const Resolver& resolve)
             } else if (resolve) {
                 binding = resolve(id);
             }
-            resolved.emplace(id, Resolved{ binding.index, binding.texture.get(), binding.mip });
+            resolved.emplace(id, Resolved{ binding.index, binding.texture.get(), binding.mip, binding.input });
             if (binding.owner)
                 frame->owners.push_back(std::move(binding.owner));
         }
@@ -822,7 +833,7 @@ bool Commit(ImDrawData* drawData, const Target& target, const Resolver& resolve)
             if (maxX <= minX || maxY <= minY || !command.ElemCount)
                 continue;
             const auto found = resolved.find(command.GetTexID());
-            if (found == resolved.end() || (!found->second.own && found->second.index == kNoIndex))
+            if (found == resolved.end() || (!found->second.own && found->second.input < 0 && found->second.index == kNoIndex))
                 continue;
             Draw draw;
             // As D3D11 truncates its scissor rectangle's corners.
@@ -835,6 +846,7 @@ bool Commit(ImDrawData* drawData, const Target& target, const Resolver& resolve)
             draw.texture = found->second.index;
             draw.own = found->second.own;
             draw.mip = found->second.mip;
+            draw.input = found->second.input;
             draw.indexCount = command.ElemCount;
             draw.indexOffset = static_cast<std::uint32_t>(indexBase + std::uint64_t(globalIndex + command.IdxOffset) * sizeof(ImDrawIdx));
             draw.vertexOffset = static_cast<std::uint32_t>(std::uint64_t(globalVertex + command.VtxOffset) * sizeof(ImDrawVert));
@@ -849,13 +861,13 @@ bool Commit(ImDrawData* drawData, const Target& target, const Resolver& resolve)
     return true;
 }
 
-std::shared_ptr<RenderPass> MakePass(DrawTarget target)
+std::shared_ptr<RenderPass> MakePass(DrawTarget target, std::vector<DrawTarget> inputs)
 {
     auto& state = Backend();
-    if (!target || !Host() || !EnsureAtlas(state))
+    if (!target || !Host() || !EnsureAtlas(state) || !std::ranges::all_of(inputs, [](const DrawTarget& input) { return bool(input); }))
         return nullptr;
     // The draw list is the run's, so it records after the commit that stores it.
-    return std::make_shared<OverlayPass>(std::move(target), state.shared, state.shared->atlas, state.host.passName);
+    return std::make_shared<OverlayPass>(std::move(target), std::move(inputs), state.shared, state.shared->atlas, state.host.passName);
 }
 
 std::shared_ptr<RenderPass> MakeUploadPass()
