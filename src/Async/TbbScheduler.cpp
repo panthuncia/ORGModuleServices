@@ -917,8 +917,13 @@ void TbbScheduler::ParallelFor(std::string_view a_name, std::size_t a_count, std
         return;
     auto& entry = state->Entry(a_name);
     entry.calls.fetch_add(1, std::memory_order_relaxed);
-    const std::size_t grain = (std::max)(a_grain, std::size_t(1));
-    const std::size_t chunks = (a_count + grain - 1) / grain;
+    // At most a_count, so that no sum below overflows. A larger grain means one chunk anyway.
+    const std::size_t grain = std::clamp(a_grain, std::size_t(1), a_count);
+    const std::size_t chunks = (a_count - 1) / grain + 1;
+    const auto runChunk = [&](std::size_t a_chunk) {
+        const std::size_t begin = a_chunk * grain;
+        a_body(begin, begin + (std::min)(grain, a_count - begin));
+    };
     entry.chunks.fetch_add(chunks, std::memory_order_relaxed);
     if (chunks == 1) {
         a_body(0, a_count);
@@ -928,7 +933,7 @@ void TbbScheduler::ParallelFor(std::string_view a_name, std::size_t a_count, std
         std::exception_ptr first;
         for (std::size_t chunk = 0; chunk < chunks; ++chunk) {
             try {
-                a_body(chunk * grain, (std::min)(a_count, (chunk + 1) * grain));
+                runChunk(chunk);
             } catch (...) {
                 if (!first)
                     first = std::current_exception();
@@ -957,7 +962,7 @@ void TbbScheduler::ParallelFor(std::string_view a_name, std::size_t a_count, std
                     self.workersBusy.fetch_add(1, std::memory_order_relaxed);
                 for (std::size_t chunk = a_range.begin(); chunk != a_range.end(); ++chunk) {
                     try {
-                        a_body(chunk * grain, (std::min)(a_count, (chunk + 1) * grain));
+                        runChunk(chunk);
                     } catch (...) {
                         std::lock_guard lock(errorMutex);
                         if (!error)

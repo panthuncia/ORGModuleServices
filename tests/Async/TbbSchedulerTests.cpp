@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <future>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <stdexcept>
@@ -275,6 +276,18 @@ void TestParallelFor()
             for (const auto& hit : covered)
                 assert(hit.load() == 1);
         }
+    // Counts and grains whose sums do not fit: "all in one chunk" is often written as the largest grain.
+    constexpr std::size_t kLargest = (std::numeric_limits<std::size_t>::max)();
+    std::size_t whole = 0;
+    scheduler.ParallelFor("largest grain", 10, kLargest, [&](std::size_t a_begin, std::size_t a_end) { whole += a_end - a_begin; });
+    assert(whole == 10);
+    std::atomic_uint halves{ 0 }, wrong{ 0 };
+    scheduler.ParallelFor("largest count", kLargest, kLargest / 2 + 1, [&](std::size_t a_begin, std::size_t a_end) {
+        ++halves;
+        if (!(a_begin == 0 && a_end == kLargest / 2 + 1) && !(a_begin == kLargest / 2 + 1 && a_end == kLargest))
+            ++wrong;
+    });
+    assert(halves == 2 && wrong == 0);
     for (const auto& stats : scheduler.GetParallelForStatistics()) {
         if (stats.name == "coverage")
             assert(stats.calls == 10 * 8);
