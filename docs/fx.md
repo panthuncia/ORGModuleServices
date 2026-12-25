@@ -37,15 +37,20 @@ message rather than a silent miscompile:
   (`SetVertexShader`, `SetPixelShader`, `SetGeometryShader`, `SetHullShader`, `SetDomainShader`, `SetComputeShader`,
   `SetBlendState(name, factor, mask)`, `SetDepthStencilState(name, ref)`, `SetRasterizerState`), and the FX9/10 assignment
   form (`VertexShader = compile vs_3_0 VS();`, render-state keys kept raw).
-- Shader bindings: `CompileShader(profile, Entry(args))`, `NULL`, or the name of a global shader variable. Arguments bind to
-  the entry's `uniform` parameters in order and are kept as text and classified (literal, global resource, expression).
+- Shader bindings: `CompileShader(profile, Entry(args))`, `NULL`, the name of a global shader variable or an element of a
+  shader array. Arguments bind to the entry's `uniform` parameters in order (the rest take their default values) and are kept
+  as text and classified (literal, global resource, expression).
+- Shader arrays (`PixelShader Blurs[2] = { CompileShader(...), NULL };`, also `[]`) and blend, depth-stencil and rasterizer
+  state arrays (`BlendState Blends[2] { {...}, {...} };`). A pass indexes them by FX11's rules: a constant expression inside the
+  array, or a single `uint` uniform. FXC turns any other index (an `int` uniform, arithmetic on a uniform) into an expression,
+  which Effects11 refuses to load, so the parser reports an error.
 - State objects: `SamplerState`, `SamplerComparisonState`, `BlendState`, `DepthStencilState`, `RasterizerState`, with
   indexed keys (`BlendEnable[0]`). Samplers are decoded into `SamplerDesc`; the other three into typed descs for the keys
   D3D11 defines; unknown keys are kept raw and reported.
 - Global variables: storage modifiers, type (scalar, vector, matrix, struct, `string`, resource or sampler with an optional
   template argument), array size, semantic or register, annotations, initializer. A small constant evaluator handles
   literals, `true`/`false`, brace lists, constructors such as `float3(...)`, unary and binary arithmetic and earlier
-  `static const` scalars; an initializer it cannot evaluate keeps its text.
+  `static const` scalars; an initializer it cannot evaluate keeps its text. An array declared `[]` takes its size from it.
 - Functions, structs and classes (data members only), `cbuffer`/`tbuffer`, `typedef`.
 
 Input is the preprocessed text; a leftover `#` line is skipped, so raw source without macros also parses. The parser never
@@ -111,8 +116,19 @@ dedupes them.
    order (arrays take one per element), and each pixel input takes the location of the output whose semantic name and
    index range covers it, because Vulkan links stages by location where FX matched them by semantic. A pixel input no
    output writes reads zero, with a warning. `COLORn` outputs become `SV_Targetn`.
+   Structs in structs are flattened with FXC's semantics: the members' own, or, when a struct (the parameter, return value or
+   member) carries a semantic, that name with an index that counts up over all its members, one per array element or matrix
+   register, whatever semantics they have themselves. The outermost struct with a semantic wins. An array of structs needs
+   one, since its elements would repeat the members' semantics. An interpolation modifier on a struct holds for the members
+   without one.
 4. **DXC flags**: `-HV 2018` (FXC-era rules: `&&`, `||` and `?:` on vectors are allowed and evaluate both sides), warnings
    logged and not fatal, `vs_6_6`/`ps_6_6`.
+
+### Arrays indexed by a uniform
+
+FX11 reads the uniform each time it applies the pass. A lowered pass is one element's source, so the host does the choosing:
+`IndexVariables` names the uniforms, and `SelectPass`, `LayoutPass` and `LowerPass` take their values (`IndexValues`). An index
+past the end takes element 0, as in FX11. When a value changes the host lowers and builds the pass again.
 
 ## DXC rewrites (`RewriteForDxc`)
 
@@ -136,11 +152,12 @@ techniques, chains, passes, entry resolution, globals with their offsets and def
 every diagnostic. It compiles pixel entries with FXC (`ps_5_0`) until one reads `$Globals` and compares each variable's
 offset, size and default bytes with FXC's reflection. With `--dxc <dxc.exe>` it also lowers every pass and compiles both
 wrappers with DXC, keeping the sources in `--out`. The tests run it over `tests/Fx/testdata`: `constructs.fx` (the syntax
-presets do not use), `packing.fx`, `many-resources.fx` and `dxc-rewrites.fx` (both rewrites and the cases left alone). `ORGFxValuesTests`
-checks `Values` against FX11's accessor rules.
+presets do not use), `shader-arrays.fx`, `packing.fx`, `many-resources.fx` and `dxc-rewrites.fx` (both rewrites and the cases left alone). `ORGFxValuesTests`
+checks `Values` against FX11's accessor rules, and `ORGFxLowerTests` the array indices FX11 takes and refuses and the semantics
+of nested structs. `--fx5` also compiles a file with FXC's `fx_5_0`, to show that FX11 accepts it.
 
 ```
-ORGFxParseCheck [-v] [--dxc C:\VulkanSDK\<ver>\Bin\dxc.exe] [--out <folder>] [--expect-rewrites <n>] <preset folder or .fx>...
+ORGFxParseCheck [-v] [--fx5] [--dxc C:\VulkanSDK\<ver>\Bin\dxc.exe] [--out <folder>] [--expect-rewrites <n>] <preset folder or .fx>...
 ```
 
 Over the presets it was developed against (NAT 3.1.1C, Rudy ENB for Obsidian Weathers; Silent Horizons is encrypted and
@@ -152,5 +169,6 @@ pass of the effects those presets run lowers and compiles with DXC.
 - Encrypted (`KIEFX`) presets: only FX11 reads their compiled `fx_5_0` binary.
 - Geometry, hull, domain and compute shaders, stream output, UAVs, `shared` variables and effect pools, `interface`, MSAA
   textures: parsed and reported.
+- Arrays of textures and samplers, and `string` arguments: reported by the lowering or by DXC.
 - DX9-style render states (`ZEnable`, `AlphaBlendEnable`) and `sampler_state` initializers: parsed and reported.
 - A pass that reaches more than `kMaxReachedResources` textures and samplers.

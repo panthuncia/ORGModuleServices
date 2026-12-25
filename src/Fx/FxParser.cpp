@@ -500,6 +500,17 @@ std::string AnnotationNumberText(std::string_view a_type, const Values& a_values
 
 std::uint32_t ScalarBytes(Scalar a_scalar) { return a_scalar == Scalar::Double ? 8u : 4u; }
 
+/** @brief A global shader variable: its shader, or an array's in order. */
+struct ShaderVariable {
+    bool array = false;
+    std::vector<ShaderBinding> elements;
+};
+/** @brief An array index in a pass: a constant, or a uint uniform read as the pass is applied. */
+struct ObjectIndex {
+    std::uint32_t constant = 0;
+    std::string variable;
+};
+
 class Parser {
 public:
     Parser(std::string_view a_source, EffectDesc& a_fx) :
@@ -525,7 +536,8 @@ private:
     std::size_t pos = 0;
     std::size_t limit = 0;  // index of the token that reads as End (the real End, or a sub-range's end)
     std::size_t attributeStart = std::numeric_limits<std::size_t>::max();
-    std::unordered_map<std::string, ShaderBinding> shaderVariables;
+    std::unordered_map<std::string, ShaderVariable> shaderVariables;
+    std::unordered_map<std::string, std::uint32_t> stateArrays;  // element counts of blend, depth and rasterizer arrays
     std::unordered_map<std::string, Type> typedefs;
     std::vector<PackChange> packs;
     mutable Token sentinel{};
@@ -785,11 +797,20 @@ private:
         return any;
     }
 
-    /** @brief "[n]" (several dimensions multiply); 0 when there is none, 1 with a diagnostic when it cannot be evaluated. */
-    std::uint32_t ParseArraySize() {
+    /**
+			 * @brief "[n]" (several dimensions multiply); 0 when there is none, 1 with a diagnostic when it cannot be evaluated.
+			 * "[]" counts as 1 and sets a_unsized: the initializer gives the size.
+			 */
+    std::uint32_t ParseArraySize(bool* a_unsized = nullptr, std::uint32_t* a_dimensions = nullptr) {
         std::uint32_t size = 0;
         while (Is("[")) {
             const auto close = MatchClose(pos);
+            if (a_unsized && close - pos == 2) {
+                *a_unsized = true;
+            }
+            if (a_dimensions) {
+                ++*a_dimensions;
+            }
             Values v;
             std::uint32_t dim = 1;
             if (close - pos > 2 && Evaluate(pos + 1, close - 1, v) && v.size() == 1 && v[0] >= 1) {
@@ -1213,7 +1234,12 @@ private:
             v.line = Peek().line;
             v.cbuffer = a_cbuffer;
             ++pos;
-            v.arraySize = ParseArraySize();
+            bool unsized = false;
+            std::uint32_t dimensions = 0;
+            v.arraySize = ParseArraySize(&unsized, &dimensions);
+            if (dimensions > 1 && (a_type.cls == TypeClass::Shader || a_type.cls == TypeClass::StateObject)) {
+                Diag(Severity::Error, v.line, std::format("'{}' has {} dimensions; FX11 allows object arrays only one", v.name, dimensions));
+            }
             ParseBindings(v.semantic, &v.registerBinding);
             if (Is("<")) {
                 const auto annotationStart = pos;
@@ -1223,11 +1249,11 @@ private:
 
             const bool stateType = a_type.cls == TypeClass::StateObject || a_type.cls == TypeClass::Sampler;
             if (stateType && Is("{")) {
-                ParseStateBlock(v, false);
+                ParseStateBlock(v, false, unsized);
             } else if (Accept("=")) {
                 if (stateType && Is("sampler_state")) {
                     ++pos;
-                    ParseStateBlock(v, true);
+                    ParseStateBlock(v, true, unsized);
                 } else {
                     const auto initStart = pos;
                     while (!AtEnd() && !Is(",") && !Is(";")) {
@@ -1239,9 +1265,7 @@ private:
                     }
                     v.initializerText = Text(initStart, pos);
                     if (a_type.cls == TypeClass::Shader) {
-                        ShaderBinding binding;
-                        ParseShaderExpression(initStart, pos, binding, v.line);
-                        shaderVariables[v.name] = std::move(binding);
+                        ParseShaderInitializer(initStart, pos, v, unsized);
                     } else if (a_type.cls == TypeClass::String) {
                         std::string joined;
                         for (auto i = initStart; i < pos; ++i) {
@@ -1250,15 +1274,28 @@ private:
                             }
                         }
                         v.initializerText = std::move(joined);
+                    } else if (unsized && !a_mods.isStatic && a_type.cls == TypeClass::Struct) {
+                        Diag(Severity::Error, v.line, std::format("array '{}' of struct '{}' needs a size", v.name, a_type.name));
                     } else if (Evaluate(initStart, pos, v.initializer)) {
                         v.initializerEvaluated = true;
+                        if (unsized && a_type.cls == TypeClass::Numeric) {
+                            const auto components = static_cast<std::size_t>(a_type.rows) * a_type.cols;
+                            v.arraySize = static_cast<std::uint32_t>(std::max<std::size_t>(v.initializer.size() / components, 1));
+                        }
                     } else if (a_type.cls == TypeClass::Numeric && !a_mods.isStatic) {
                         // A static's initializer runs in the shader; only a uniform's must be known on the CPU.
-                        Diag(Severity::Warning, v.line, std::format("initializer of '{}' could not be evaluated: '{}'", v.name, v.initializerText));
+                        Diag(unsized ? Severity::Error : Severity::Warning, v.line, std::format("initializer of '{}' could not be evaluated: '{}'", v.name, v.initializerText));
                     }
                     fx.variables.push_back(std::move(v));
                 }
             } else {
+                if (a_type.cls == TypeClass::Shader) {
+                    // Without a value FX11 sets no shader.
+                    ShaderBinding none;
+                    none.set = none.null = true;
+                    none.line = v.line;
+                    shaderVariables[v.name] = { v.arraySize > 0, std::vector<ShaderBinding>(std::max(v.arraySize, 1u), none) };
+                }
                 fx.variables.push_back(std::move(v));
             }
             if (Accept(",")) {
@@ -1525,7 +1562,41 @@ private:
 
     // State objects
 
-    void ParseStateBlock(const Variable& a_var, bool a_legacy) {
+    /**
+			 * @brief The blocks of a state array, `{ {...}, {...} }`, or the one block. A blend, depth or rasterizer array gives one
+			 * state object per element, named "Name[0]" and on, which is how a pass names them.
+			 */
+    void ParseStateBlock(const Variable& a_var, bool a_legacy, bool a_unsized) {
+        const auto blockEnd = MatchClose(pos);
+        if (a_var.type.cls != TypeClass::StateObject || a_var.arraySize == 0) {
+            ParseStateElement(a_var, a_legacy);
+            return;
+        }
+        std::uint32_t count = 0;
+        for (auto [b, e] : SplitArgs(pos + 1, blockEnd - 1)) {
+            if (b == e) {
+                continue;
+            }
+            if (!(toks[b].kind == Tok::Punct && toks[b].text == "{") || MatchClose(b) != e) {
+                Diag(Severity::Error, toks[b].line, std::format("state array '{}': expected a '{{...}}' block for element {}, found '{}'", a_var.name, count, Text(b, e)));
+                break;
+            }
+            Variable element = a_var;
+            element.name = std::format("{}[{}]", a_var.name, count++);
+            element.arraySize = 0;
+            WithRange(b, e, [&] {
+                ParseStateElement(element, a_legacy);
+                return 0;
+            });
+        }
+        if (!a_unsized && count != a_var.arraySize) {
+            Diag(Severity::Error, a_var.line, std::format("state array '{}' has {} element(s) and {} block(s)", a_var.name, a_var.arraySize, count));
+        }
+        stateArrays[a_var.name] = count;
+        pos = blockEnd;
+    }
+
+    void ParseStateElement(const Variable& a_var, bool a_legacy) {
         StateObject s;
         s.name = a_var.name;
         s.arraySize = a_var.arraySize;
@@ -1542,7 +1613,7 @@ private:
         auto first = pos + 1;
         auto last = blockEnd - 1;
         if (At(first).kind == Tok::Punct && At(first).text == "{") {
-            Diag(Severity::Warning, s.line, std::format("state array '{}': only its first element is read", s.name));
+            Diag(Severity::Warning, s.line, std::format("sampler array '{}': only its first element is read", s.name));
             last = MatchClose(first) - 1;
             ++first;
         }
@@ -1983,7 +2054,7 @@ private:
                     }
                 } else if (name == "SetBlendState") {
                     if (!args.empty()) {
-                        p.blendState = Text(args[0].first, args[0].second);
+                        p.blendState = StateReference(args[0].first, args[0].second, p.blendIndex, line);
                     }
                     Values v;
                     if (args.size() > 1 && Evaluate(args[1].first, args[1].second, v) && v.size() == 4) {
@@ -1996,7 +2067,7 @@ private:
                     }
                 } else if (name == "SetDepthStencilState") {
                     if (!args.empty()) {
-                        p.depthStencilState = Text(args[0].first, args[0].second);
+                        p.depthStencilState = StateReference(args[0].first, args[0].second, p.depthStencilIndex, line);
                     }
                     Values v;
                     if (args.size() > 1 && Evaluate(args[1].first, args[1].second, v) && v.size() == 1) {
@@ -2004,7 +2075,7 @@ private:
                     }
                 } else if (name == "SetRasterizerState") {
                     if (!args.empty()) {
-                        p.rasterizerState = Text(args[0].first, args[0].second);
+                        p.rasterizerState = StateReference(args[0].first, args[0].second, p.rasterizerIndex, line);
                     }
                 } else {
                     Diag(Severity::Warning, line, std::format("pass call '{}' is not understood", name));
@@ -2044,9 +2115,16 @@ private:
             }
             a.value = Text(valueStart, valueEnd);
             // The FX10 form of the state calls: the state object by name.
-            if (name == "BlendState" || name == "DepthStencilState" || name == "RasterizerState") {
-                (name == "BlendState" ? p.blendState : name == "DepthStencilState" ? p.depthStencilState :
-                                                                                     p.rasterizerState) = a.value;
+            if (name == "BlendState") {
+                p.blendState = StateReference(valueStart, valueEnd, p.blendIndex, line);
+                continue;
+            }
+            if (name == "DepthStencilState") {
+                p.depthStencilState = StateReference(valueStart, valueEnd, p.depthStencilIndex, line);
+                continue;
+            }
+            if (name == "RasterizerState") {
+                p.rasterizerState = StateReference(valueStart, valueEnd, p.rasterizerIndex, line);
                 continue;
             }
             Diag(Severity::Warning, line, std::format("render state '{} = {}' in pass '{}' is not applied by the ORG runtime", a.key, a.value, p.name));
@@ -2054,7 +2132,96 @@ private:
         }
     }
 
-    /** @brief CompileShader(profile, Entry(args)), compile profile Entry(args), NULL, or a shader variable's name. */
+    /** @brief A global shader variable's initializer: a shader expression, or a brace list with one per array element. */
+    void ParseShaderInitializer(std::size_t a_first, std::size_t a_last, Variable& a_var, bool a_unsized) {
+        ShaderVariable shader;
+        shader.array = a_var.arraySize > 0;
+        std::vector<std::pair<std::size_t, std::size_t>> items;
+        const bool braces = At(a_first).kind == Tok::Punct && At(a_first).text == "{" && MatchClose(a_first) == a_last;
+        if (braces) {
+            items = SplitArgs(a_first + 1, a_last - 1);
+            std::erase_if(items, [](const auto& a_item) { return a_item.first == a_item.second; });  // a trailing comma
+        } else {
+            items.emplace_back(a_first, a_last);
+        }
+        const auto expected = std::max(a_var.arraySize, 1u);
+        if ((shader.array && !braces) || (a_unsized ? items.empty() : items.size() != expected)) {
+            Diag(Severity::Error, a_var.line, std::format("'{}' has {} element(s) and its initializer {}", a_var.name, expected, items.size()));
+        }
+        for (auto [b, e] : items) {
+            ParseShaderExpression(b, e, shader.elements.emplace_back(), a_var.line);
+        }
+        if (a_unsized) {
+            a_var.arraySize = static_cast<std::uint32_t>(items.size());
+        }
+        shaderVariables[a_var.name] = std::move(shader);
+    }
+
+    /**
+			 * @brief The index of an object array in a pass, by FX11's rules: a constant inside the array, or one uint uniform. FXC
+			 * turns any other index (an int uniform, arithmetic on a uniform) into an expression, which Effects11 refuses to load.
+			 */
+    std::optional<ObjectIndex> ParseObjectIndex(std::size_t a_first, std::size_t a_last, const std::string& a_array, std::uint32_t a_count, std::uint32_t a_line) {
+        ObjectIndex index;
+        for (auto i = a_first; i < a_last; ++i) {
+            const auto* v = toks[i].kind == Tok::Ident ? fx.FindVariable(toks[i].text) : nullptr;
+            if (!v || v->modifiers.isStatic) {
+                continue;
+            }
+            if (a_last == a_first + 1 && v->type.cls == TypeClass::Numeric && v->type.scalar == Scalar::Uint && !v->type.matrix && v->type.cols == 1 && v->arraySize == 0) {
+                index.variable = v->name;
+                return index;
+            }
+            Diag(Severity::Error, a_line,
+                std::format("'{}[{}]': FX11 takes a constant or a single uint uniform as the index, and '{}' is a uniform of type '{}'", a_array, Text(a_first, a_last), v->name, v->type.name));
+            return std::nullopt;
+        }
+        Values value;
+        if (!Evaluate(a_first, a_last, value) || value.size() != 1) {
+            Diag(Severity::Error, a_line, std::format("'{}[{}]': the index is not a constant", a_array, Text(a_first, a_last)));
+            return std::nullopt;
+        }
+        if (value[0] < 0 || value[0] >= a_count) {
+            Diag(Severity::Error, a_line, std::format("'{}[{}]': the array has {} element(s)", a_array, Text(a_first, a_last), a_count));
+            return std::nullopt;
+        }
+        index.constant = static_cast<std::uint32_t>(value[0]);
+        return index;
+    }
+
+    /** @brief The state object a pass names: a name or NULL as written, "Name[1]" for an element of a state array. */
+    std::string StateReference(std::size_t a_first, std::size_t a_last, StateIndex& a_index, std::uint32_t a_line) {
+        a_index = {};
+        const std::string text = Text(a_first, a_last);
+        if (a_first >= a_last || toks[a_first].kind != Tok::Ident) {
+            return text;
+        }
+        const std::string name(toks[a_first].text);
+        const auto array = stateArrays.find(name);
+        if (a_last == a_first + 1) {
+            if (array != stateArrays.end()) {
+                Diag(Severity::Error, a_line, std::format("'{}' is a state array; the pass must name an element", name));
+            }
+            return text;
+        }
+        if (toks[a_first + 1].text != "[" || MatchClose(a_first + 1) != a_last) {
+            return text;
+        }
+        if (array == stateArrays.end()) {
+            Diag(Severity::Error, a_line, std::format("'{}' is not a state array", name));
+            return text;
+        }
+        const auto index = ParseObjectIndex(a_first + 2, a_last - 1, name, array->second, a_line);
+        if (!index) {
+            return text;
+        }
+        if (!index->variable.empty()) {
+            a_index = { name, index->variable, array->second };
+        }
+        return std::format("{}[{}]", name, index->constant);
+    }
+
+    /** @brief CompileShader(profile, Entry(args)), compile profile Entry(args), NULL, a shader variable's name, or an array's element. */
     void ParseShaderExpression(std::size_t a_first, std::size_t a_last, ShaderBinding& a_out, std::uint32_t a_line) {
         a_out = {};
         a_out.set = true;
@@ -2091,15 +2258,41 @@ private:
                 }
                 return 0;
             }
-            if (IsIdent() && Peek(1).kind == Tok::End) {
+            const bool indexed = IsIdent() && Is("[", 1) && MatchClose(pos + 1) == limit;
+            if (IsIdent() && (indexed || Peek(1).kind == Tok::End)) {
                 const std::string name(Peek().text);
-                if (auto it = shaderVariables.find(name); it != shaderVariables.end()) {
-                    a_out = it->second;
-                    a_out.variable = name;
-                    a_out.line = a_line;
+                const auto it = shaderVariables.find(name);
+                if (it == shaderVariables.end()) {
+                    Diag(Severity::Error, a_line, std::format("'{}' is not a shader variable", name));
                     return 0;
                 }
-                Diag(Severity::Error, a_line, std::format("'{}' is not a shader variable", name));
+                const auto& elements = it->second.elements;
+                if (indexed != it->second.array) {
+                    Diag(Severity::Error, a_line, indexed ? std::format("'{}' is not a shader array", name) : std::format("'{}' is a shader array; the pass must name an element", name));
+                    return 0;
+                }
+                if (elements.empty()) {
+                    return 0;  // its initializer was reported
+                }
+                ObjectIndex index;
+                if (indexed) {
+                    const auto parsed = ParseObjectIndex(pos + 2, limit - 1, name, static_cast<std::uint32_t>(elements.size()), a_line);
+                    if (!parsed) {
+                        return 0;
+                    }
+                    index = *parsed;
+                }
+                a_out = elements[index.constant];
+                a_out.variable = Text(a_first, a_last);
+                a_out.line = a_line;
+                if (!index.variable.empty()) {
+                    a_out.indexVariable = index.variable;
+                    a_out.elements = elements;
+                    for (std::size_t i = 0; i < elements.size(); ++i) {
+                        a_out.elements[i].variable = std::format("{}[{}]", name, i);
+                        a_out.elements[i].line = a_line;
+                    }
+                }
                 return 0;
             }
             Diag(Severity::Error, a_line, std::format("shader expression '{}' is not understood", Text(a_first, a_last)));
@@ -2154,42 +2347,60 @@ private:
             for (auto& p : t.passes) {
                 for (std::size_t s = 0; s < p.shaders.size(); ++s) {
                     auto& b = p.shaders[s];
-                    if (!b.set || b.null || b.entry.empty()) {
+                    if (b.elements.empty()) {
+                        ResolveEntry(b, static_cast<Stage>(s), t, p);
                         continue;
                     }
-                    std::vector<std::int32_t> candidates;
-                    for (std::size_t f = 0; f < fx.functions.size(); ++f) {
-                        if (fx.functions[f].name == b.entry) {
-                            candidates.push_back(static_cast<std::int32_t>(f));
-                        }
+                    for (auto& element : b.elements) {
+                        ResolveEntry(element, static_cast<Stage>(s), t, p);
                     }
-                    if (candidates.empty()) {
-                        Diag(Severity::Error, b.line, std::format("{} entry '{}' of technique '{}' pass '{}' is not defined", StageName(static_cast<Stage>(s)), b.entry, t.name, p.name));
-                        continue;
-                    }
-                    for (auto f : candidates) {
-                        const auto& fn = fx.functions[f];
-                        std::vector<std::int32_t> uniforms;
-                        for (std::size_t i = 0; i < fn.parameters.size(); ++i) {
-                            if (fn.parameters[i].uniform) {
-                                uniforms.push_back(static_cast<std::int32_t>(i));
-                            }
-                        }
-                        if (uniforms.size() != b.arguments.size()) {
-                            continue;
-                        }
-                        if (b.function >= 0) {
-                            Diag(Severity::Info, b.line, std::format("entry '{}' has several overloads taking {} uniform arguments; the first is used", b.entry, uniforms.size()));
-                            break;
-                        }
-                        b.function = f;
-                        b.argumentParameters = std::move(uniforms);
-                    }
-                    if (b.function < 0) {
-                        Diag(Severity::Error, b.line, std::format("no overload of '{}' takes {} uniform argument(s) ({} pass '{}')", b.entry, b.arguments.size(), t.name, p.name));
-                    }
+                    b.function = b.elements[0].function;
+                    b.argumentParameters = b.elements[0].argumentParameters;
                 }
             }
+        }
+    }
+
+    /** @brief Finds a binding's function: the overload that takes its arguments, else one whose other uniforms have defaults. */
+    void ResolveEntry(ShaderBinding& b, Stage a_stage, const Technique& t, const Pass& p) {
+        if (!b.set || b.null || b.entry.empty()) {
+            return;
+        }
+        bool found = false;
+        for (const bool defaults : { false, true }) {
+            for (std::size_t f = 0; f < fx.functions.size() && !(defaults && b.function >= 0); ++f) {
+                const auto& fn = fx.functions[f];
+                if (fn.name != b.entry) {
+                    continue;
+                }
+                found = true;
+                std::vector<std::int32_t> uniforms;
+                for (std::size_t i = 0; i < fn.parameters.size(); ++i) {
+                    if (fn.parameters[i].uniform) {
+                        uniforms.push_back(static_cast<std::int32_t>(i));
+                    }
+                }
+                if (defaults) {
+                    // HLSL fills the last parameters in.
+                    if (uniforms.size() <= b.arguments.size() || fn.parameters[uniforms[b.arguments.size()]].defaultText.empty()) {
+                        continue;
+                    }
+                    uniforms.resize(b.arguments.size());
+                } else if (uniforms.size() != b.arguments.size()) {
+                    continue;
+                }
+                if (b.function >= 0) {
+                    Diag(Severity::Info, b.line, std::format("entry '{}' has several overloads taking {} uniform arguments; the first is used", b.entry, uniforms.size()));
+                    break;
+                }
+                b.function = static_cast<std::int32_t>(f);
+                b.argumentParameters = std::move(uniforms);
+            }
+        }
+        if (!found) {
+            Diag(Severity::Error, b.line, std::format("{} entry '{}' of technique '{}' pass '{}' is not defined", StageName(a_stage), b.entry, t.name, p.name));
+        } else if (b.function < 0) {
+            Diag(Severity::Error, b.line, std::format("no overload of '{}' takes {} uniform argument(s) ({} pass '{}')", b.entry, b.arguments.size(), t.name, p.name));
         }
     }
 
@@ -2316,24 +2527,32 @@ private:
         }
     }
 
+    void CheckShader(const ShaderBinding& b, Stage stage, const Technique& t, const Pass& p) {
+        if (b.set && !b.null && stage == Stage::Compute) {
+            Diag(Severity::Info, b.line, std::format("technique '{}' pass '{}' sets a compute shader, which its draw does not run (as on FX11)", t.name, p.name));
+        } else if (b.set && !b.null && (stage == Stage::Hull || stage == Stage::Domain)) {
+            Diag(Severity::Warning, b.line, std::format("technique '{}' pass '{}' sets a {} shader: the quad is not a patch list, so the pass draws nothing (as on D3D11)", t.name, p.name, StageName(stage)));
+        } else if (b.set && !b.null && stage != Stage::Vertex && stage != Stage::Pixel) {
+            Diag(Severity::Warning, b.line, std::format("technique '{}' pass '{}' sets a {} shader, which the ORG runtime does not run", t.name, p.name, StageName(stage)));
+        }
+        for (const auto& a : b.arguments) {
+            if (a.kind == ShaderArgument::Kind::Expression) {
+                Diag(Severity::Warning, b.line, std::format("argument '{}' of '{}' is not a constant or a global", a.text, b.entry));
+            }
+        }
+    }
+
     /** @brief Warnings for what parses but the ORG runtime will not run as FX11 does. */
     void CheckRuntimeSupport() {
         for (const auto& t : fx.techniques) {
             for (const auto& p : t.passes) {
                 for (std::size_t s = 0; s < p.shaders.size(); ++s) {
-                    const auto& b = p.shaders[s];
-                    const auto stage = static_cast<Stage>(s);
-                    if (b.set && !b.null && stage == Stage::Compute) {
-                        Diag(Severity::Info, b.line, std::format("technique '{}' pass '{}' sets a compute shader, which its draw does not run (as on FX11)", t.name, p.name));
-                    } else if (b.set && !b.null && (stage == Stage::Hull || stage == Stage::Domain)) {
-                        Diag(Severity::Warning, b.line, std::format("technique '{}' pass '{}' sets a {} shader: the quad is not a patch list, so the pass draws nothing (as on D3D11)", t.name, p.name, StageName(stage)));
-                    } else if (b.set && !b.null && stage != Stage::Vertex && stage != Stage::Pixel) {
-                        Diag(Severity::Warning, b.line, std::format("technique '{}' pass '{}' sets a {} shader, which the ORG runtime does not run", t.name, p.name, StageName(stage)));
+                    const auto& binding = p.shaders[s];
+                    if (binding.elements.empty()) {
+                        CheckShader(binding, static_cast<Stage>(s), t, p);
                     }
-                    for (const auto& a : b.arguments) {
-                        if (a.kind == ShaderArgument::Kind::Expression) {
-                            Diag(Severity::Warning, b.line, std::format("argument '{}' of '{}' is not a constant or a global", a.text, b.entry));
-                        }
+                    for (const auto& element : binding.elements) {
+                        CheckShader(element, static_cast<Stage>(s), t, p);
                     }
                 }
                 if (!p.shaders[static_cast<std::size_t>(Stage::Vertex)].set || !p.shaders[static_cast<std::size_t>(Stage::Pixel)].set) {

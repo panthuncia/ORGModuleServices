@@ -11,7 +11,9 @@
 // With --dxc it also lowers every pass (FxLower.h) and compiles both wrappers with that dxc.exe, with the flags a runtime uses
 // (BasicRHI's SPIR-V ABI, -HV 2018). Sources go to --out (default: a folder in %TEMP%), so a failure can be read.
 //
-// Usage: fx-parse-check [-v] [--dxc <dxc.exe>] [--out <folder>] [--expect-rewrites <n>] <preset folder or .fx file>...
+// With --fx5 it also compiles each file with FXC's fx_5_0 profile, FX11's own parser: a file it refuses counts as an error.
+//
+// Usage: fx-parse-check [-v] [--fx5] [--dxc <dxc.exe>] [--out <folder>] [--expect-rewrites <n>] <preset folder or .fx file>...
 //   A folder is scanned for *.fx (not recursively). -v lists every global, technique and pass.
 //   Exit code 0 when every readable file parsed (and, with --dxc, lowered and compiled) without errors, 1 otherwise.
 //
@@ -252,10 +254,28 @@ struct Totals {
 
 struct Options {
     bool verbose = false;
+    bool fx5 = false;  // --fx5: FXC must accept the file as an effect
     std::filesystem::path dxc;
     std::filesystem::path out;
     int expectRewrites = -1;  // --expect-rewrites: fail unless the DXC rewrites over every file total this
 };
+
+/** @brief Whether FXC compiles the text as an fx_5_0 effect; prints its first error when it doesn't. */
+bool CompilesAsEffect(const std::string& a_text, const std::string& a_name) {
+    ID3DBlob* code = nullptr;
+    ID3DBlob* errors = nullptr;
+    const HRESULT hr = D3DCompile(a_text.data(), a_text.size(), a_name.c_str(), nullptr, nullptr, nullptr, "fx_5_0", 0, 0, &code, &errors);
+    if (FAILED(hr)) {
+        std::printf("   fx_5_0: refused: %s\n", errors ? static_cast<const char*>(errors->GetBufferPointer()) : "(no message)");
+    }
+    if (errors) {
+        errors->Release();
+    }
+    if (code) {
+        code->Release();
+    }
+    return SUCCEEDED(hr);
+}
 
 /** @brief Runs a command line; its exit code, with its output in a_output. */
 int Run(const std::string& a_command, std::string& a_output) {
@@ -516,6 +536,7 @@ void Report(const std::filesystem::path& a_file, const Options& a_options, Total
         }
     }
 
+    const bool effect = !a_options.fx5 || CompilesAsEffect(text, name);
     const bool compiled = a_options.dxc.empty() || errorCount != 0 || LowerAndCompile(fx, text, a_file, a_options, a_totals);
 
     a_totals.techniques += fx.techniques.size();
@@ -525,7 +546,7 @@ void Report(const std::filesystem::path& a_file, const Options& a_options, Total
     a_totals.uiVariables += ui;
     a_totals.errors += errorCount;
     a_totals.warnings += warningCount;
-    if (errorCount == 0 && layoutMismatches == 0 && compiled) {
+    if (errorCount == 0 && layoutMismatches == 0 && compiled && effect) {
         ++a_totals.clean;
     } else {
         ++a_totals.failed;
@@ -540,6 +561,10 @@ int main(int a_argc, char** a_argv) {
         const std::string arg = a_argv[i];
         if (arg == "-v") {
             options.verbose = true;
+            continue;
+        }
+        if (arg == "--fx5") {
+            options.fx5 = true;
             continue;
         }
         if (arg == "--expect-rewrites" && i + 1 < a_argc) {
@@ -566,7 +591,7 @@ int main(int a_argc, char** a_argv) {
         }
     }
     if (files.empty()) {
-        std::printf("usage: fx-parse-check [-v] [--dxc <dxc.exe>] [--out <folder>] [--expect-rewrites <n>] <preset folder or .fx file>...\n");
+        std::printf("usage: fx-parse-check [-v] [--fx5] [--dxc <dxc.exe>] [--out <folder>] [--expect-rewrites <n>] <preset folder or .fx file>...\n");
         return 2;
     }
     if (!options.dxc.empty() && options.out.empty()) {

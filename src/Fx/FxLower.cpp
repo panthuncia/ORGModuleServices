@@ -6,6 +6,8 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <tuple>
+#include <utility>
 
 namespace org::services::fx {
 namespace {
@@ -82,6 +84,16 @@ std::string NormalizeSemantic(std::string_view a_semantic) {
         s += '0';
     }
     return s;
+}
+
+/** @brief "TEXCOORD12" into its name and index. */
+std::pair<std::string, std::uint32_t> SplitSemantic(const std::string& a_semantic) {
+    auto end = a_semantic.size();
+    while (end > 0 && std::isdigit(static_cast<unsigned char>(a_semantic[end - 1]))) {
+        --end;
+    }
+    const auto digits = a_semantic.substr(end);
+    return { a_semantic.substr(0, end), digits.empty() ? 0u : static_cast<std::uint32_t>(std::stoul(digits)) };
 }
 
 class Lowering {
@@ -265,26 +277,51 @@ struct Signal {
     std::string interpolation;
 };
 
-/** @brief The signals of a parameter or return value: a struct's members, or the value itself. */
+/** @brief The semantic a struct gives its members: its name, and the index the next one takes. */
+struct StructSemantic {
+    std::string base;
+    std::uint32_t next = 0;
+};
+
+/**
+	 * @brief The signals of a parameter, return value or struct member: the value itself, or a struct's members, at any depth.
+	 * As FXC does it: a semantic on a struct replaces the members' own, and they take its index and the ones after it in order,
+	 * one per array element or matrix register. The outermost struct with a semantic wins. An interpolation modifier on a struct
+	 * holds for the members without one.
+	 * @param a_outer The semantic of an enclosing struct, else null.
+	 */
 bool CollectSignals(const EffectDesc& a_fx, const std::string& a_path, const Type& a_type, std::uint32_t a_arraySize, const std::string& a_semantic,
-    const std::string& a_interpolation, std::vector<Signal>& a_out, std::string& a_error) {
+    const std::string& a_interpolation, std::vector<Signal>& a_out, std::string& a_error, StructSemantic* a_outer = nullptr, bool a_rowMajor = false) {
     if (a_type.cls == TypeClass::Struct) {
         const auto* s = a_fx.FindStruct(a_type.name);
         if (!s) {
             a_error = std::format("struct '{}' is not declared", a_type.name);
             return false;
         }
-        for (const auto& m : s->members) {
-            if (m.semantic.empty()) {
-                a_error = std::format("member '{}' of '{}' has no semantic", m.name, s->name);
-                return false;
-            }
-            if (m.type.cls == TypeClass::Struct) {
-                a_error = std::format("member '{}' of '{}' is a struct, which the wrappers do not flatten", m.name, s->name);
-                return false;
-            }
-            a_out.push_back({ a_path + "." + m.name, m.type, m.arraySize, NormalizeSemantic(m.semantic), m.interpolation });
+        StructSemantic own;
+        if (!a_outer && !a_semantic.empty()) {
+            std::tie(own.base, own.next) = SplitSemantic(NormalizeSemantic(a_semantic));
+            a_outer = &own;
         }
+        if (!a_outer && a_arraySize > 1) {
+            a_error = std::format("'{}' is an array of struct '{}' without a semantic, so its elements would repeat the members' semantics", a_path, s->name);
+            return false;
+        }
+        for (std::uint32_t e = 0; e < std::max(a_arraySize, 1u); ++e) {
+            const auto element = a_arraySize ? std::format("{}[{}]", a_path, e) : a_path;
+            for (const auto& m : s->members) {
+                if (!CollectSignals(a_fx, element + "." + m.name, m.type, m.arraySize, m.semantic, m.interpolation.empty() ? a_interpolation : m.interpolation, a_out, a_error,
+                        a_outer, m.rowMajor)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    if (a_outer) {
+        const std::uint32_t registers = !a_type.matrix ? 1u : a_rowMajor ? a_type.rows : a_type.cols;
+        a_out.push_back({ a_path, a_type, a_arraySize, std::format("{}{}", a_outer->base, a_outer->next), a_interpolation });
+        a_outer->next += std::max(a_arraySize, 1u) * registers;
         return true;
     }
     if (a_semantic.empty()) {
@@ -458,7 +495,52 @@ LoweredEffect LowerEffect(std::string_view a_text, const EffectDesc& a_fx) {
     return out;
 }
 
-PassLayout LayoutPass(const LoweredEffect& a_effect, const EffectDesc& a_fx, std::uint32_t a_technique, std::uint32_t a_pass) {
+std::vector<std::string> IndexVariables(const EffectDesc& a_fx) {
+    std::set<std::string> found;
+    for (const auto& technique : a_fx.techniques) {
+        for (const auto& pass : technique.passes) {
+            for (const auto& b : pass.shaders) {
+                found.insert(b.indexVariable);
+            }
+            for (const auto* index : { &pass.blendIndex, &pass.depthStencilIndex, &pass.rasterizerIndex }) {
+                found.insert(index->variable);
+            }
+        }
+    }
+    found.erase(std::string{});
+    return { found.begin(), found.end() };
+}
+
+Pass SelectPass(const EffectDesc& a_fx, const Pass& a_pass, const IndexValues& a_indices) {
+    const auto element = [&](const std::string& a_variable, std::size_t a_count) -> std::size_t {
+        std::uint32_t value = 0;
+        if (const auto it = a_indices.find(a_variable); it != a_indices.end()) {
+            value = it->second;
+        } else if (const auto* v = a_fx.FindVariable(a_variable); v && !v->initializer.empty()) {
+            value = static_cast<std::uint32_t>(static_cast<std::int64_t>(v->initializer[0]));
+        }
+        return value < a_count ? value : 0;  // CEffect::ValidateIndex
+    };
+    Pass out = a_pass;
+    for (auto& b : out.shaders) {
+        if (!b.elements.empty()) {
+            auto chosen = b.elements[element(b.indexVariable, b.elements.size())];
+            b = std::move(chosen);
+        }
+    }
+    const auto state = [&](std::string& a_name, StateIndex& a_index) {
+        if (!a_index.variable.empty()) {
+            a_name = std::format("{}[{}]", a_index.array, element(a_index.variable, a_index.count));
+            a_index = {};
+        }
+    };
+    state(out.blendState, out.blendIndex);
+    state(out.depthStencilState, out.depthStencilIndex);
+    state(out.rasterizerState, out.rasterizerIndex);
+    return out;
+}
+
+PassLayout LayoutPass(const LoweredEffect& a_effect, const EffectDesc& a_fx, std::uint32_t a_technique, std::uint32_t a_pass, const IndexValues& a_indices) {
     PassLayout layout;
     const auto count = static_cast<std::uint32_t>(a_effect.resources.size());
     layout.words.resize(count);
@@ -483,7 +565,7 @@ PassLayout LayoutPass(const LoweredEffect& a_effect, const EffectDesc& a_fx, std
             pending.push_back(a_name);
         }
     };
-    const auto& pass = a_fx.techniques[a_technique].passes[a_pass];
+    const auto pass = SelectPass(a_fx, a_fx.techniques[a_technique].passes[a_pass], a_indices);
     for (const auto stage : { Stage::Vertex, Stage::Pixel }) {
         const auto& b = pass.shaders[static_cast<std::size_t>(stage)];
         reach(b.entry);
@@ -524,7 +606,7 @@ PassLayout LayoutPass(const LoweredEffect& a_effect, const EffectDesc& a_fx, std
     return layout;
 }
 
-LoweredPass LowerPass(const LoweredEffect& a_effect, const EffectDesc& a_fx, std::uint32_t a_technique, std::uint32_t a_pass) {
+LoweredPass LowerPass(const LoweredEffect& a_effect, const EffectDesc& a_fx, std::uint32_t a_technique, std::uint32_t a_pass, const IndexValues& a_indices) {
     LoweredPass out;
     auto fail = [&](std::uint32_t a_line, std::string a_message) {
         out.diagnostics.push_back({ Severity::Error, a_line, std::move(a_message) });
@@ -537,7 +619,7 @@ LoweredPass LowerPass(const LoweredEffect& a_effect, const EffectDesc& a_fx, std
         return fail(0, "no such pass");
     }
     const auto& technique = a_fx.techniques[a_technique];
-    const auto& pass = technique.passes[a_pass];
+    const auto pass = SelectPass(a_fx, technique.passes[a_pass], a_indices);
     for (std::size_t s = 0; s < pass.shaders.size(); ++s) {
         const auto stage = static_cast<Stage>(s);
         const auto& b = pass.shaders[s];
@@ -564,7 +646,8 @@ LoweredPass LowerPass(const LoweredEffect& a_effect, const EffectDesc& a_fx, std
         std::size_t uniform = 0;
         for (std::size_t i = 0; i < a_fn.parameters.size(); ++i) {
             const auto& p = a_fn.parameters[i];
-            const std::string arg = p.uniform ? (uniform < a_b.arguments.size() ? a_b.arguments[uniform++].text : std::string("0")) : std::format("OrgFxArg{}", i);
+            const std::string arg = p.uniform ? (uniform < a_b.arguments.size() ? a_b.arguments[uniform].text : p.defaultText) : std::format("OrgFxArg{}", i);
+            uniform += p.uniform ? 1 : 0;
             args += (args.empty() ? "" : ", ") + arg;
         }
         return args;
@@ -631,14 +714,6 @@ LoweredPass LowerPass(const LoweredEffect& a_effect, const EffectDesc& a_fx, std
         std::string interpolation;
         std::string semantic;
     };
-    auto split = [](const std::string& a_semantic) {
-        auto end = a_semantic.size();
-        while (end > 0 && std::isdigit(static_cast<unsigned char>(a_semantic[end - 1]))) {
-            --end;
-        }
-        const auto digits = a_semantic.substr(end);
-        return std::pair{ a_semantic.substr(0, end), digits.empty() ? 0u : static_cast<std::uint32_t>(std::stoul(digits)) };
-    };
     // Both stages declare the same signature: the position first, then every vertex output in location order. Vulkan links the
     // stages by location, but D3D12 links them by register, and DXC gives registers in declaration order. A vertex entry with
     // out parameters before its returned struct, such as enblens.fx's VS_BloomPostPass, would otherwise not link.
@@ -661,7 +736,7 @@ LoweredPass LowerPass(const LoweredEffect& a_effect, const EffectDesc& a_fx, std
         if (o.type.matrix) {
             return fail(vsFn.line, std::format("vertex output '{}' is a matrix", o.path));
         }
-        const auto [base, index] = split(o.semantic);
+        const auto [base, index] = SplitSemantic(o.semantic);
         const std::uint32_t count = std::max(o.arraySize, 1u);
         varyings.push_back({ base, index, count, o.type, nextLocation, o.interpolation, o.semantic });
         vsVaryings += std::format(", [[vk::location({})]] out {}{}{} OrgFxOut{}{} : {}", nextLocation, o.interpolation, o.interpolation.empty() ? "" : " ", TypeText(o.type), i, arraySuffix,
@@ -730,7 +805,7 @@ LoweredPass LowerPass(const LoweredEffect& a_effect, const EffectDesc& a_fx, std
             continue;
         }
         // The vertex output whose semantic indices cover this input's: its location, offset by the index.
-        const auto [base, index] = split(in.semantic);
+        const auto [base, index] = SplitSemantic(in.semantic);
         const std::uint32_t count = std::max(in.arraySize, 1u);
         const auto it = std::find_if(varyings.begin(), varyings.end(), [&](const Varying& v) {
             return v.base == base && index >= v.index && index + count <= v.index + v.count;
@@ -774,7 +849,7 @@ LoweredPass LowerPass(const LoweredEffect& a_effect, const EffectDesc& a_fx, std
     wrappers += psFn.returnType.cls != TypeClass::Void ? std::format("\treturn {};\n", psCall) : std::format("\t{};\n", psCall);
     wrappers += "}\n";
 
-    out.layout = LayoutPass(a_effect, a_fx, a_technique, a_pass);
+    out.layout = LayoutPass(a_effect, a_fx, a_technique, a_pass, a_indices);
     if (!out.layout.ok) {
         return fail(pass.line, std::format("pass '{}' of '{}': {}", pass.name, technique.name, out.layout.error));
     }

@@ -279,8 +279,8 @@ struct RasterizerDesc {
 /** @brief A state object block (`SamplerState Name { Filter = ...; };`). The desc matching kind is filled. */
 struct StateObject {
     StateKind kind = StateKind::Sampler;
-    std::string name;
-    std::uint32_t arraySize = 0;
+    std::string name;             // an element of a blend, depth or rasterizer state array is "Name[1]"
+    std::uint32_t arraySize = 0;  // a sampler array, which holds its first element only
     Annotations annotations;
     std::vector<StateAssignment> assignments;
     SamplerDesc sampler;
@@ -326,7 +326,21 @@ struct ShaderBinding {
     std::string variable;                          // when set through a global shader variable: its name
     std::int32_t function = -1;                    // resolved overload (EffectDesc::functions), -1 when unresolved
     std::vector<std::int32_t> argumentParameters;  // the parameter each argument binds to
+    /**
+	 * @brief Set when a uint uniform indexes a shader array (`SetPixelShader(Blurs[Quality])`): the uniform, and what each
+	 * index sets. The fields above are then element 0's, which FX11 also takes for an index past the end. SelectPass applies
+	 * the uniform's value.
+	 */
+    std::string indexVariable;
+    std::vector<ShaderBinding> elements;
     std::uint32_t line = 0;
+};
+
+/** @brief A state array a uint uniform indexes (`SetBlendState(Blends[Mode], ...)`). variable is empty when there is none. */
+struct StateIndex {
+    std::string array;
+    std::string variable;
+    std::uint32_t count = 0;
 };
 
 struct Pass {
@@ -339,6 +353,10 @@ struct Pass {
     std::string depthStencilState;
     std::uint32_t stencilRef = 0;
     std::string rasterizerState;
+    // Which uniform picks the element; the names above are then element 0's.
+    StateIndex blendIndex;
+    StateIndex depthStencilIndex;
+    StateIndex rasterizerIndex;
     std::vector<StateAssignment> otherStates;  // FX9/10 render-state assignments, kept raw
     std::uint32_t line = 0;
 };

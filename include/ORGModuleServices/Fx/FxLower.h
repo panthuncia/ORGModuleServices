@@ -17,6 +17,7 @@
 #include <ORGModuleServices/Fx/FxModel.h>
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -95,6 +96,18 @@ struct LoweredPass {
 };
 
 /**
+	 * @brief The values of the uint uniforms that index shader and state arrays in passes, by name. One that is missing has its
+	 * declared default. FX11 reads them as it applies a pass; a host lowers the pass again when one changes.
+	 */
+using IndexValues = std::map<std::string, std::uint32_t>;
+
+/** @brief The uniforms whose values IndexValues should hold: every one that a pass of the effect uses as an index. */
+std::vector<std::string> IndexVariables(const EffectDesc& a_fx);
+
+/** @brief The pass with each indexed array replaced by the element its index names; an index past the end takes element 0, as FX11 does. */
+Pass SelectPass(const EffectDesc& a_fx, const Pass& a_pass, const IndexValues& a_indices);
+
+/**
 	 * @brief Replaces the effect's uniform, resource and sampler declarations in place with loads from the values block and the
 	 * descriptor heaps, and blanks techniques, groups, state objects, strings and annotations. Lines are kept, and a #line
 	 * directive maps DXC's messages back to the parsed text.
@@ -107,11 +120,11 @@ LoweredEffect LowerEffect(std::string_view a_text, const EffectDesc& a_fx);
 	 * Otherwise only the entries the pass's entries reach by name (through the functions, classes and static globals they name)
 	 * get words of their own, and the pass fails when they are more than kMaxReachedResources.
 	 */
-PassLayout LayoutPass(const LoweredEffect& a_effect, const EffectDesc& a_fx, std::uint32_t a_technique, std::uint32_t a_pass);
+PassLayout LayoutPass(const LoweredEffect& a_effect, const EffectDesc& a_fx, std::uint32_t a_technique, std::uint32_t a_pass, const IndexValues& a_indices = {});
 
 /**
 	 * @brief The push block's prologue, the effect's body and the two entry wrappers for one pass. A compute shader on the pass is
 	 * left out (its draw never runs it). Fails for a geometry, hull or domain shader.
 	 */
-LoweredPass LowerPass(const LoweredEffect& a_effect, const EffectDesc& a_fx, std::uint32_t a_technique, std::uint32_t a_pass);
+LoweredPass LowerPass(const LoweredEffect& a_effect, const EffectDesc& a_fx, std::uint32_t a_technique, std::uint32_t a_pass, const IndexValues& a_indices = {});
 }
