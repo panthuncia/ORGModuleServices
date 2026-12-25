@@ -185,9 +185,11 @@ void Flattens(const std::string& a_members, const std::vector<std::pair<std::str
         "every pixel input is linked: " + a_members, a_line);
     // The outputs without the position, in order: "out <declaration> : <semantic>" and the copy of the member.
     std::size_t at = 0;
+    // An array covers one location per element.
+    std::size_t location = 0;
     for (std::size_t i = 0; i < a_expected.size(); ++i) {
         const auto& [path, declaration] = a_expected[i];
-        const auto found = pass.source.find("[[vk::location(" + std::to_string(i) + ")]] out ", at);
+        const auto found = pass.source.find("[[vk::location(" + std::to_string(location) + ")]] out ", at);
         const auto end = found == std::string::npos ? found : pass.source.find_first_of(",)", pass.source.find(" : ", found));
         const auto actual = found == std::string::npos ? std::string{} : pass.source.substr(found, end - found);
         const auto name = actual.find("OrgFxOut");
@@ -198,8 +200,10 @@ void Flattens(const std::string& a_members, const std::vector<std::pair<std::str
         Check(pass.source.find(" = OrgFxResult." + path + ";") != std::string::npos, "the vertex wrapper copies " + path, a_line);
         Check(pass.source.find("OrgFxArg0." + path) != std::string::npos, "the pixel wrapper fills " + path, a_line);
         at = end == std::string::npos ? at : end;
+        const auto elements = name == std::string::npos ? name : actual.find('[', name);
+        location += elements != std::string::npos && elements < semantic ? std::stoul(actual.substr(elements + 1)) : 1;
     }
-    Check(pass.source.find("[[vk::location(" + std::to_string(a_expected.size()) + ")]] out ") == std::string::npos, "no more outputs: " + a_members, a_line);
+    Check(pass.source.find("[[vk::location(" + std::to_string(location) + ")]] out ") == std::string::npos, "no more outputs: " + a_members, a_line);
 }
 
 #define FLATTENS(members, ...) Flattens((members), __VA_ARGS__, __LINE__)
