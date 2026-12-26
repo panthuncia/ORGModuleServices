@@ -49,6 +49,7 @@ private:
     PipelineCacheSaveTimer m_timer;  // the ticking thread's
     bool m_reported = false;         // the ticking thread's
     std::atomic<bool> m_saving{ false };
+    std::atomic<bool> m_saveFailed{ false };  // the last save wrote nothing: the next tick counts its pipelines as unsaved again
     std::atomic<bool> m_saveAsked{ false };  // RequestSave: the next tick saves without the quiet wait
     std::atomic<bool> m_ticking{ false };    // a Tick found the cache on: it serves RequestSave
 };

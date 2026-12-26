@@ -50,12 +50,24 @@ public:
 
     /** @brief A save of a_changes started: changes after it count towards the next. */
     void Saved(std::uint64_t a_changes) {
+        m_previousSaved = m_savedChanges;
         m_savedChanges = a_changes;
         m_firstUnsaved = {};
     }
 
+    /**
+     * @brief The save of the last Saved call wrote nothing: its changes are unsaved again. They are tried again after kBurstSave
+     * (a save that keeps failing is not made every tick), or as usual when more pipelines come or a save is asked for.
+     */
+    void Failed(Clock::time_point a_now) {
+        m_savedChanges = m_previousSaved;
+        m_firstUnsaved = a_now;
+        m_lastAdded = a_now + (kBurstSave - kQuiet);
+    }
+
 private:
     std::uint64_t m_savedChanges = 0;  // changes at the last save
+    std::uint64_t m_previousSaved = 0;  // changes at the save before it (Failed)
     std::uint64_t m_lastChanges = 0;   // changes at the last tick
     Clock::time_point m_lastAdded{};
     Clock::time_point m_firstUnsaved{};  // the first change after the last save; zero while nothing is unsaved
