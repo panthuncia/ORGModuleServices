@@ -559,7 +559,7 @@ public:
         begin.debugName = pass.name ? pass.name->c_str() : "ImGui";
         commands.BeginPass(begin);
         commands.SetPrimitiveTopology(rhi::PrimitiveTopology::TriangleList);
-        commands.BindLayout(frame->program->layout->GetHandle());
+        commands.BindLayout(frame->program->Layout(recording));
         commands.BindPipeline(frame->program->Pipeline(recording));
         DrawConstants constants{};
         constants.geometryIndex = frame->staging->srvIndex;

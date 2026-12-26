@@ -146,6 +146,23 @@ std::vector<rhi::LayoutBindingRange> BoundPushTableRanges(std::initializer_list<
     return ranges;
 }
 
+rhi::Result CreateProgramLayout(rhi::Device a_device, uint32_t a_constantWords, std::span<const rhi::LayoutBindingRange> a_tables,
+    rhi::ShaderStage a_visibility, rhi::PipelineLayoutPtr& a_layout) {
+    rhi::PushConstantRangeDesc constants{};
+    constants.visibility = a_visibility;
+    constants.num32BitValues = a_constantWords;
+    return a_device.CreatePipelineLayout(rhi::PipelineLayoutDesc{ .ranges = { a_tables.data(), static_cast<std::uint32_t>(a_tables.size()) },
+                                             .pushConstants = { &constants, a_constantWords ? 1u : 0u }, .flags = rhi::PipelineLayoutFlags::PF_None },
+        a_layout);
+}
+
+bool SameTables(std::span<const rhi::LayoutBindingRange> a_left, std::span<const rhi::LayoutBindingRange> a_right) {
+    // Each list names a binding once.
+    return a_left.size() == a_right.size() && std::ranges::all_of(a_left, [&](const auto& a_table) {
+        return std::ranges::any_of(a_right, [&](const auto& a_other) { return a_other.binding == a_table.binding; });
+    });
+}
+
 std::string Narrow(std::wstring_view text) {
     std::string narrow;
     narrow.reserve(text.size());

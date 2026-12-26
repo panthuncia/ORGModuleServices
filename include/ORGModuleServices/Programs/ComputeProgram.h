@@ -27,7 +27,9 @@ class LivePipelineSlot;
 // a new version, which graphs built after it bind. A program that fails to recompile keeps its pipeline.
 // It is a ComputeKernel, so the module's passes record through it.
 struct ComputeProgram final : ComputeKernel {
+    // The layout the program was loaded with, which its command signatures are made for. A recording binds Layout(recording).
     rhi::PipelineLayoutPtr layout;
+    std::vector<rhi::LayoutBindingRange> tables;  // the bound push tables of that layout (ProgramBuild.h)
     // Bind Pipeline(recording) at record time, never a handle kept across recordings.
     std::shared_ptr<LivePipelineSlot> slot;
     std::uint32_t constantWords = 0;
@@ -37,9 +39,12 @@ struct ComputeProgram final : ComputeKernel {
     // The pipeline a recording binds: the slot's version the environment's versionFor gives (the version at its graph's
     // pin, say). A shader reload never changes it.
     rhi::PipelineHandle Pipeline(const org::RecordingContext& recording) const;
+    // The layout that pipeline was made under. A reload with other defines can bring a new one.
+    rhi::PipelineLayoutHandle Layout(const org::RecordingContext& recording) const;
     // The slot's newest pipeline, for a list recorded outside a graph and submitted at once. The registry keeps a version it
     // drops until every submission made before has completed.
     rhi::PipelineHandle CurrentPipeline() const;
+    rhi::PipelineLayoutHandle CurrentLayout() const;
 
     struct Desc {
         std::string source;  // relative to the environment's shader root

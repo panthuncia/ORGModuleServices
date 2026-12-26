@@ -143,8 +143,8 @@ ShaderCompileRequest StageRequest(const std::filesystem::path& path, std::span<c
     return request;
 }
 
-// Recompiles both stages off the owner thread and makes a new pipeline under the program's own layout. The program is held
-// weakly, so one released meanwhile is skipped.
+// Recompiles both stages off the owner thread and makes a new pipeline, under the program's own layout unless the new build binds
+// other push tables. The program is held weakly, so one released meanwhile is skipped.
 LiveRebuild RebuildRaster(std::weak_ptr<const RasterProgram> weakProgram, rhi::Device device, PipelineState state, Stages stages) {
     return [weakProgram = std::move(weakProgram), device, state, stages = std::move(stages)](const LiveRebuildRequest& request, LiveRebuildDone done) {
         auto* compiler = build::Compiler();
@@ -179,11 +179,16 @@ LiveRebuild RebuildRaster(std::weak_ptr<const RasterProgram> weakProgram, rhi::D
                         const auto program = weakProgram.lock();
                         if (!program)
                             return done({ .fingerprint = request.fingerprint });  // released, nothing binds it
-                        auto pipeline = CreateRasterPipeline(device, program->layout->GetHandle(), state, vertexBinary, build::Narrow(stages.vertexEntry),
-                            pixel.binary, build::Narrow(stages.pixelEntry), stages.label);
-                        if (!pipeline)
+                        auto version = std::make_shared<build::ProgramVersion>();
+                        const auto tables = build::BoundPushTableRanges({ vertexBinary, pixel.binary }, program->constantWords, rhi::ShaderStage::AllGraphics);
+                        if (!build::SameTables(tables, program->tables) &&
+                            build::CreateProgramLayout(device, program->constantWords, tables, rhi::ShaderStage::AllGraphics, version->layout) != rhi::Result::Ok)
+                            return done({ .error = std::format("the pipeline layout ({}) could not be created", stages.label) });
+                        version->pipeline = CreateRasterPipeline(device, (version->layout ? version->layout : program->layout)->GetHandle(), state, vertexBinary,
+                            build::Narrow(stages.vertexEntry), pixel.binary, build::Narrow(stages.pixelEntry), stages.label);
+                        if (!version->pipeline)
                             return done({ .error = std::format("the raster pipeline ({}) could not be created", stages.label) });
-                        done({ .payload = std::make_shared<rhi::PipelinePtr>(std::move(pipeline)), .fingerprint = fingerprint });
+                        done({ .payload = std::move(version), .fingerprint = fingerprint });
                     });
             });
     };
@@ -223,8 +228,8 @@ Stages StagesOf(const RasterProgram::Desc& desc) {
 }
 #endif
 
-const rhi::PipelinePtr& RasterPipelineOf(const PipelineVersion& version) {
-    return *static_cast<const rhi::PipelinePtr*>(version.payload.get());
+const build::ProgramVersion& RasterVersionOf(const PipelineVersion& version) {
+    return *static_cast<const build::ProgramVersion*>(version.payload.get());
 }
 
 } // namespace
@@ -247,7 +252,13 @@ bool RasterProgram::CompileStages(const Desc& desc) {
 rhi::PipelineHandle RasterProgram::Pipeline(const org::RecordingContext& recording) const {
     // Non-owning. The recording's pin keeps the version.
     const auto& versionFor = CurrentProgramEnvironment().versionFor;
-    return RasterPipelineOf(*(versionFor ? versionFor(*slot, recording) : slot->Current()))->GetHandle();
+    return RasterVersionOf(*(versionFor ? versionFor(*slot, recording) : slot->Current())).pipeline->GetHandle();
+}
+
+rhi::PipelineLayoutHandle RasterProgram::Layout(const org::RecordingContext& recording) const {
+    const auto& versionFor = CurrentProgramEnvironment().versionFor;
+    const auto& own = RasterVersionOf(*(versionFor ? versionFor(*slot, recording) : slot->Current())).layout;
+    return (own ? own : layout)->GetHandle();
 }
 
 std::shared_ptr<const RasterProgram> RasterProgram::Load(rhi::Device device, const Desc& desc) {
@@ -282,14 +293,9 @@ std::shared_ptr<const RasterProgram> RasterProgram::Load(rhi::Device device, con
     program->constantWords = desc.constantWords;
     program->targetCount = static_cast<std::uint32_t>(desc.targets.size());
     program->hasDepth = desc.depthFormat != rhi::Format::Unknown;
-    rhi::PushConstantRangeDesc constants{};
-    constants.visibility = rhi::ShaderStage::AllGraphics;
-    constants.num32BitValues = desc.constantWords;
     // The bound push tables either stage declares (ProgramBuild.h).
-    const auto tables = build::BoundPushTableRanges({ vertex, pixel }, desc.constantWords, rhi::ShaderStage::AllGraphics);
-    if (device.CreatePipelineLayout(rhi::PipelineLayoutDesc{ .ranges = { tables.data(), static_cast<std::uint32_t>(tables.size()) },
-            .pushConstants = { &constants, desc.constantWords ? 1u : 0u }, .flags = rhi::PipelineLayoutFlags::PF_None },
-            program->layout) != rhi::Result::Ok) {
+    program->tables = build::BoundPushTableRanges({ vertex, pixel }, desc.constantWords, rhi::ShaderStage::AllGraphics);
+    if (build::CreateProgramLayout(device, desc.constantWords, program->tables, rhi::ShaderStage::AllGraphics, program->layout) != rhi::Result::Ok) {
         build::Log(ProgramLogLevel::Error, std::format("{}: the pipeline layout could not be created", stages.label));
         return {};
     }
@@ -314,7 +320,9 @@ std::shared_ptr<const RasterProgram> RasterProgram::Load(rhi::Device device, con
     if (desc.pixelText.empty())
         live.sources.push_back(desc.pixelSource);
     live.rebuild = RebuildRaster(program, device, state, stages);
-    program->slot = registry->Register(std::move(live), std::make_shared<rhi::PipelinePtr>(std::move(pipeline)), build::HashBinaries(vertex, pixel), builtFor);
+    auto first = std::make_shared<build::ProgramVersion>();
+    first->pipeline = std::move(pipeline);
+    program->slot = registry->Register(std::move(live), std::move(first), build::HashBinaries(vertex, pixel), builtFor);
     return program;
 #else
     (void)device;
@@ -448,7 +456,7 @@ bool RasterProgram::Draw(org::RecordingContext& recording, const DrawDesc& draw)
     // BeginPass sets viewport 0 and the scissor to the render area. A draw's own replace them inside this pass.
     commands.BeginPass(BeginInfo({ colours.data(), targetCount }, draw.depth ? &depth : nullptr, draw.viewport, draw.debugName));
     commands.SetPrimitiveTopology(rhi::PrimitiveTopology::TriangleList);
-    commands.BindLayout(layout->GetHandle());
+    commands.BindLayout(Layout(recording));
     commands.BindPipeline(Pipeline(recording));
     RecordDraw(recording, draw);
     commands.EndPass();
@@ -499,7 +507,7 @@ bool RasterProgram::Draw(PassRun& run, const DrawDesc& draw) const {
         run.m_layout = {};
         run.m_pipeline = {};
     }
-    const auto layoutHandle = layout->GetHandle();
+    const auto layoutHandle = Layout(*run.m_recording);
     if (layoutHandle.index != run.m_layout.index || layoutHandle.generation != run.m_layout.generation) {
         commands.BindLayout(layoutHandle);
         run.m_layout = layoutHandle;

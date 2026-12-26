@@ -23,8 +23,8 @@ namespace {
 
 namespace build = program_build;
 
-const rhi::PipelinePtr& ComputePipelineOf(const PipelineVersion& version) {
-    return *static_cast<const rhi::PipelinePtr*>(version.payload.get());
+const build::ProgramVersion& ComputeVersionOf(const PipelineVersion& version) {
+    return *static_cast<const build::ProgramVersion*>(version.payload.get());
 }
 
 #if defined(ORG_MODULE_SERVICES_HAS_DXC)
@@ -52,8 +52,8 @@ rhi::PipelinePtr CreateComputePipeline(rhi::Device device, rhi::PipelineLayoutHa
     return pipeline;
 }
 
-// Recompiles the source off the owner thread and makes a new pipeline under the program's own layout. The program is held
-// weakly, so one released meanwhile is skipped.
+// Recompiles the source off the owner thread and makes a new pipeline, under the program's own layout unless the new build binds
+// other push tables. The program is held weakly, so one released meanwhile is skipped.
 LiveRebuild RebuildCompute(std::weak_ptr<const ComputeProgram> weakProgram, rhi::Device device, ComputeProgram::Desc desc) {
     return [weakProgram = std::move(weakProgram), device, desc = std::move(desc)](const LiveRebuildRequest& request, LiveRebuildDone done) {
         auto* compiler = build::Compiler();
@@ -79,10 +79,15 @@ LiveRebuild RebuildCompute(std::weak_ptr<const ComputeProgram> weakProgram, rhi:
                 const auto program = weakProgram.lock();
                 if (!program)
                     return done({ .fingerprint = request.fingerprint });  // released, nothing binds it
-                auto pipeline = CreateComputePipeline(device, program->layout->GetHandle(), artifact.binary, entry, sourcePath);
-                if (!pipeline)
+                auto version = std::make_shared<build::ProgramVersion>();
+                const auto tables = build::BoundPushTableRanges({ artifact.binary }, program->constantWords, rhi::ShaderStage::Compute);
+                if (!build::SameTables(tables, program->tables) &&
+                    build::CreateProgramLayout(device, program->constantWords, tables, rhi::ShaderStage::Compute, version->layout) != rhi::Result::Ok)
+                    return done({ .error = std::format("the pipeline layout ({}) could not be created", entry) });
+                version->pipeline = CreateComputePipeline(device, (version->layout ? version->layout : program->layout)->GetHandle(), artifact.binary, entry, sourcePath);
+                if (!version->pipeline)
                     return done({ .error = std::format("the compute pipeline ({}) could not be created", entry) });
-                done({ .payload = std::make_shared<rhi::PipelinePtr>(std::move(pipeline)), .fingerprint = fingerprint });
+                done({ .payload = std::move(version), .fingerprint = fingerprint });
             });
     };
 }
@@ -93,11 +98,22 @@ LiveRebuild RebuildCompute(std::weak_ptr<const ComputeProgram> weakProgram, rhi:
 rhi::PipelineHandle ComputeProgram::Pipeline(const org::RecordingContext& recording) const {
     // Non-owning. The recording's pin keeps the version.
     const auto& versionFor = CurrentProgramEnvironment().versionFor;
-    return ComputePipelineOf(*(versionFor ? versionFor(*slot, recording) : slot->Current()))->GetHandle();
+    return ComputeVersionOf(*(versionFor ? versionFor(*slot, recording) : slot->Current())).pipeline->GetHandle();
+}
+
+rhi::PipelineLayoutHandle ComputeProgram::Layout(const org::RecordingContext& recording) const {
+    const auto& versionFor = CurrentProgramEnvironment().versionFor;
+    const auto& own = ComputeVersionOf(*(versionFor ? versionFor(*slot, recording) : slot->Current())).layout;
+    return (own ? own : layout)->GetHandle();
 }
 
 rhi::PipelineHandle ComputeProgram::CurrentPipeline() const {
-    return ComputePipelineOf(*slot->Current())->GetHandle();
+    return ComputeVersionOf(*slot->Current()).pipeline->GetHandle();
+}
+
+rhi::PipelineLayoutHandle ComputeProgram::CurrentLayout() const {
+    const auto& own = ComputeVersionOf(*slot->Current()).layout;
+    return (own ? own : layout)->GetHandle();
 }
 
 void ComputeProgram::Dispatch(org::RecordingContext& recording, std::span<const std::uint32_t> constants, std::uint32_t x, std::uint32_t y,
@@ -105,7 +121,7 @@ void ComputeProgram::Dispatch(org::RecordingContext& recording, std::span<const 
     if (constants.size() > constantWords || !x || !y || !z || !slot)
         return;
     auto& commands = recording.Commands();
-    commands.BindLayout(layout->GetHandle());
+    commands.BindLayout(Layout(recording));
     commands.BindPipeline(Pipeline(recording));
     if (!constants.empty())
         commands.PushConstants(rhi::ShaderStage::Compute, 0, 0, 0, static_cast<std::uint32_t>(constants.size()), constants.data());
@@ -117,7 +133,7 @@ void ComputeProgram::DispatchIndirect(org::RecordingContext& recording, std::spa
     if (constants.size() > constantWords || !slot || !dispatchSignature)
         return;
     auto& commands = recording.Commands();
-    commands.BindLayout(layout->GetHandle());
+    commands.BindLayout(Layout(recording));
     commands.BindPipeline(Pipeline(recording));
     if (!constants.empty())
         commands.PushConstants(rhi::ShaderStage::Compute, 0, 0, 0, static_cast<std::uint32_t>(constants.size()), constants.data());
@@ -171,12 +187,8 @@ std::shared_ptr<const ComputeProgram> ComputeProgram::Load(rhi::Device device, c
 
     auto program = std::make_shared<ComputeProgram>();
     program->constantWords = desc.constantWords;
-    rhi::PushConstantRangeDesc constants{};
-    constants.visibility = rhi::ShaderStage::Compute;
-    constants.num32BitValues = desc.constantWords;
-    const auto tables = build::BoundPushTableRanges({ artifact.binary }, desc.constantWords, rhi::ShaderStage::Compute);
-    if (device.CreatePipelineLayout(rhi::PipelineLayoutDesc{ .ranges = { tables.data(), static_cast<std::uint32_t>(tables.size()) }, .pushConstants = { &constants, 1 },
-            .flags = rhi::PipelineLayoutFlags::PF_None }, program->layout) != rhi::Result::Ok) {
+    program->tables = build::BoundPushTableRanges({ artifact.binary }, desc.constantWords, rhi::ShaderStage::Compute);
+    if (build::CreateProgramLayout(device, desc.constantWords, program->tables, rhi::ShaderStage::Compute, program->layout) != rhi::Result::Ok) {
         build::Log(ProgramLogLevel::Error, std::format("{}: the pipeline layout could not be created", desc.source));
         return {};
     }
@@ -195,7 +207,9 @@ std::shared_ptr<const ComputeProgram> ComputeProgram::Load(rhi::Device device, c
     live.id = std::format("{} ({})", desc.source, entry);
     live.sources = { desc.source };
     live.rebuild = RebuildCompute(program, device, desc);
-    program->slot = registry->Register(std::move(live), std::make_shared<rhi::PipelinePtr>(std::move(pipeline)), build::HashBinary(artifact.binary), builtFor);
+    auto first = std::make_shared<build::ProgramVersion>();
+    first->pipeline = std::move(pipeline);
+    program->slot = registry->Register(std::move(live), std::move(first), build::HashBinary(artifact.binary), builtFor);
     return program;
 #else
     (void)device;
