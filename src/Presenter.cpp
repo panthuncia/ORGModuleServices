@@ -190,6 +190,8 @@ Presenter::Outcome Presenter::NotMade(rhi::Result result, rhi::SwapchainColorSpa
     // Minimized since the caller looked, or the surface changed between reading its size and making the images.
     case rhi::Result::PresentOccluded:
     case rhi::Result::ModeChanged:
+    case rhi::Result::ModeChangeInProgress:
+    case rhi::Result::ModeChangeBlocked:
         return Outcome::Deferred;
     case rhi::Result::DeviceLost:
     case rhi::Result::DeviceRemoved:
@@ -350,6 +352,7 @@ void Presenter::Finish(const rhi::TimelinePoint& signal, bool vsync) {
     // A presentation layer keeps the vsync it was made with. A change is a replacement, never a recreate inside the present,
     // which would skip the replacement's torn-down step.
     Presented presented{m_presents};
+    const rhi::ResourceHandle firstImage = m_swapchain->Image(0);
     {
         BT_ZONE_SCOPE("OMS.Present.SwapchainPresent");
         const auto start = std::chrono::steady_clock::now();
@@ -358,7 +361,13 @@ void Presenter::Finish(const rhi::TimelinePoint& signal, bool vsync) {
     }
     if (m_desc.hooks.afterPresent) m_desc.hooks.afterPresent(presented);
     if (presented.result == rhi::Result::ModeChanged) {
-        m_recreate = true;
+        // Vulkan makes an out-of-date swap chain again inside the present. Making it once more would only stop the GPU again.
+        if (m_swapchain->Image(0) == firstImage) {
+            m_recreate = true;
+        } else {
+            m_swapchain->Extent(m_width, m_height);
+            ++m_remakes;
+        }
     } else if (presented.result != rhi::Result::Ok && presented.result != rhi::Result::PresentOccluded) {
         static std::atomic_flag logged;
         if (!logged.test_and_set()) Log(LogLevel::Error, std::format("Present failed ({})", static_cast<int>(presented.result)));

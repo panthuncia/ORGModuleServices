@@ -1,7 +1,9 @@
 // What a Presenter does when its swap chain cannot be made or resized: the window has no client area, the output no longer
-// takes the colour space, or the surface is lost. A fake device answers with the result a case names, so no GPU is used. The
+// takes the colour space, the surface is lost, or the window changes size again meanwhile. A fake device answers with the result a case names, so no GPU is used. The
 // window is never shown.
 #include <ORGModuleServices/Presenter.h>
+
+#include "Resources/Resource.h"
 
 #include <Windows.h>
 
@@ -17,12 +19,35 @@ namespace {
 struct Fake {
     rhi::Result create = rhi::Result::Ok;
     rhi::Result resize = rhi::Result::Ok;
-    int creates = 0, resizes = 0, alive = 0;
+    rhi::Result present = rhi::Result::Ok;
+    // A present that answers ModeChanged has made the images again.
+    bool presentRemakes = false;
+    // The first acquires of the next images that are out of date.
+    int outOfDate = 0;
+    rhi::Result imageStatus = rhi::Result::Ok;
+    uint32_t generation = 1;
+    int creates = 0, resizes = 0, presents = 0, alive = 0;
     uint32_t width = 0, height = 0;
     rhi::SwapchainColorSpace colorSpace = rhi::SwapchainColorSpace::SrgbNonlinear;
 } g_fake;
 
 int g_object = 0;
+
+void MakeImages() {
+    ++g_fake.generation;
+    g_fake.imageStatus = g_fake.outOfDate > 0 ? rhi::Result::ModeChanged : rhi::Result::Ok;
+    if (g_fake.outOfDate > 0) --g_fake.outOfDate;
+}
+
+// What a present copies. The test's submit records nothing.
+struct Source final : org::Resource {
+    rhi::Resource GetAPIResource() override { return {}; }
+    rhi::BarrierBatch GetEnhancedBarrierGroup(org::RangeSpec, rhi::ResourceAccessType, rhi::ResourceAccessType, rhi::ResourceLayout, rhi::ResourceLayout,
+        rhi::ResourceSyncState, rhi::ResourceSyncState) override {
+        return {};
+    }
+    org::SymbolicTracker* GetStateTracker() override { return nullptr; }
+};
 
 const rhi::SwapchainVTable& SwapchainTable() {
     static const rhi::SwapchainVTable table = [] {
@@ -30,7 +55,11 @@ const rhi::SwapchainVTable& SwapchainTable() {
         t.abi_version = 7;
         t.resizeBuffers = [](rhi::Swapchain*, uint32_t, uint32_t width, uint32_t height, rhi::Format, uint32_t) noexcept {
             ++g_fake.resizes;
-            if (g_fake.resize == rhi::Result::Ok) g_fake.width = width, g_fake.height = height;
+            if (g_fake.resize == rhi::Result::Ok) {
+                g_fake.width = width;
+                g_fake.height = height;
+                MakeImages();
+            }
             return g_fake.resize;
         };
         t.colorSpace = [](rhi::Swapchain*) noexcept { return g_fake.colorSpace; };
@@ -38,7 +67,16 @@ const rhi::SwapchainVTable& SwapchainTable() {
             *width = g_fake.width;
             *height = g_fake.height;
         };
-        t.imageStatus = [](rhi::Swapchain*) noexcept { return rhi::Result::Ok; };
+        t.imageStatus = [](rhi::Swapchain*) noexcept { return g_fake.imageStatus; };
+        t.currentImageIndex = [](rhi::Swapchain*) noexcept { return 0u; };
+        t.image = [](rhi::Swapchain*, uint32_t image) noexcept { return rhi::ResourceHandle{image, g_fake.generation}; };
+        t.present = [](rhi::Swapchain*, bool, const rhi::PresentSyncDesc*) noexcept {
+            assert(g_fake.imageStatus == rhi::Result::Ok);
+            ++g_fake.presents;
+            const rhi::Result result = std::exchange(g_fake.present, rhi::Result::Ok);
+            if (result == rhi::Result::ModeChanged && g_fake.presentRemakes) MakeImages();
+            return result;
+        };
         return t;
     }();
     return table;
@@ -46,7 +84,12 @@ const rhi::SwapchainVTable& SwapchainTable() {
 
 const rhi::DeviceVTable& DeviceTable() {
     static const rhi::DeviceVTable table = [] {
-        static const rhi::TimelineVTable timeline{};
+        static const rhi::TimelineVTable timeline = [] {
+            rhi::TimelineVTable v{};
+            v.getCompletedValue = [](rhi::Timeline*) noexcept { return UINT64_MAX; };
+            v.hostWait = [](rhi::Timeline*, const uint64_t, uint32_t) noexcept { return rhi::Result::Ok; };
+            return v;
+        }();
         rhi::DeviceVTable t{};
         t.abi_version = 17;
         t.createTimeline = [](rhi::Device* device, uint64_t, const char*, bool, rhi::TimelinePtr& out) noexcept {
@@ -64,6 +107,7 @@ const rhi::DeviceVTable& DeviceTable() {
             g_fake.width = desc.width;
             g_fake.height = desc.height;
             g_fake.colorSpace = desc.colorSpace;
+            MakeImages();
             ++g_fake.alive;
             rhi::Swapchain made{};
             made.impl = &g_object;
@@ -80,6 +124,7 @@ struct Rig {
     HWND window = nullptr;
     std::unique_ptr<Presenter> presenter;
     int tornDown = 0;
+    Source source;
 
     Rig() {
         g_fake = {};
@@ -97,6 +142,7 @@ struct Rig {
         const rhi::Result made = desc.device.CreateSwapchain(first, desc.swapchain);
         assert(made == rhi::Result::Ok);
         (void)made;
+        desc.submit = [](auto&&...) { return true; };
         presenter = Presenter::Create(std::move(desc));
         assert(presenter);
     }
@@ -113,6 +159,7 @@ struct Rig {
         return presenter->Replace(desc, std::nullopt, [this] { ++tornDown; }, created);
     }
     Outcome Present() { return presenter->Present(nullptr, {}, 64, 32, false); }
+    Outcome Show() { return presenter->Present(&source, {}, 64, 32, false); }
 };
 
 // A window without a client area keeps its swap chain, and the replacement works once it has one, at the new size.
@@ -177,6 +224,45 @@ void SurfaceLost() {
     assert(rig.Present() == Outcome::Skipped);
 }
 
+// The window changes size again while the images are made: they exist, but the first acquire is out of date. The next present
+// makes them again and shows.
+void ChangedAtFirstAcquire() {
+    Rig rig;
+    g_fake.outOfDate = 1;
+    assert(rig.presenter->Resize(2, 64, 32) == Outcome::Done);
+    assert(rig.Show() == Outcome::Done && g_fake.resizes == 2 && g_fake.presents == 1);
+    g_fake.outOfDate = 1;
+    assert(rig.Replace() == Outcome::Done);
+    assert(rig.Show() == Outcome::Done && g_fake.resizes == 3 && g_fake.presents == 2);
+    // It keeps changing: one remake a present, nothing shown, until it holds still.
+    g_fake.outOfDate = 3;
+    assert(rig.presenter->Resize(2, 64, 32) == Outcome::Done);
+    assert(rig.Show() == Outcome::Skipped && g_fake.resizes == 5);
+    assert(rig.Show() == Outcome::Done && g_fake.presents == 3);
+    assert(rig.Show() == Outcome::Done && g_fake.presents == 4);
+    // A backend that reports the change as the resize's own result.
+    g_fake.resize = rhi::Result::ModeChanged;
+    assert(rig.presenter->Resize(2, 64, 32) == Outcome::Deferred);
+    assert(rig.Show() == Outcome::Skipped);
+    g_fake.resize = rhi::Result::Ok;
+    assert(rig.Show() == Outcome::Done);
+}
+
+// An out-of-date present made the images again itself, so the next one does not. A present that only reports the change does.
+void RemadeInPresent() {
+    Rig rig;
+    g_fake.present = rhi::Result::ModeChanged;
+    g_fake.presentRemakes = true;
+    const uint64_t remakes = rig.presenter->Remakes();
+    assert(rig.Show() == Outcome::Done && rig.presenter->Remakes() == remakes + 1);
+    assert(rig.Show() == Outcome::Done && g_fake.resizes == 0);
+    g_fake.present = rhi::Result::ModeChanged;
+    g_fake.presentRemakes = false;
+    assert(rig.Show() == Outcome::Done && g_fake.resizes == 0);
+    assert(rig.Show() == Outcome::Done && g_fake.resizes == 1);
+    assert(rig.Show() == Outcome::Done && g_fake.resizes == 1);
+}
+
 // SDR that a drawable window refuses is a real failure.
 void RealFailure() {
     Rig rig;
@@ -195,6 +281,8 @@ int main() {
     ChangedDuring(rhi::Result::PresentationLost);
     HdrLost();
     SurfaceLost();
+    ChangedAtFirstAcquire();
+    RemadeInPresent();
     RealFailure();
     std::puts("PresenterReplaceTests passed");
     return 0;

@@ -28,7 +28,8 @@ namespace org::services {
  * - the swap chain and its size, which a present remakes at the window's client size after a mode change or failure;
  * - a present timeline with one value per present slot: a slot is reused once its last copy finished on the GPU;
  * - on D3D12, the wait on the swap chain's frame latency object (Vulkan's Present blocks by itself);
- * - result handling: ModeChanged and other failures remake the swap chain at the next present, a lost, removed or hung device
+ * - result handling: ModeChanged and other failures remake the swap chain at the next present (unless BasicRHI's Present has
+ *   made it again already), a lost, removed or hung device
  *   stops presenting for good (Lost), and a swap chain that cannot be remade as it is waits for the host to replace it
  *   (ColorSpaceLost, SurfaceLost);
  * - an optional GPU timer around each copy.
