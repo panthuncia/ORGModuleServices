@@ -116,7 +116,17 @@ public:
     std::size_t AliveCount() const { return aliveCount; }
     std::size_t ReferencedCount() const { return referencedCount; }
     std::uint32_t References(std::size_t a_slot) const { return a_slot < refs.size() ? refs[a_slot] : 0; }
-    void Clear() { *this = {}; }
+    /** @brief Drops every slot. Generations move on and stay, so a Recycle or a count from before lapses. */
+    void Clear() {
+        for (auto& value : generation)
+            ++value;
+        alive.clear();
+        refs.clear();
+        freeList.clear();
+        retiring.clear();
+        idle.clear();
+        aliveCount = referencedCount = 0;
+    }
 
 private:
     void BecomeIdle(std::uint32_t a_slot) { idle.push_back({a_slot, generation[a_slot]}); }
@@ -125,7 +135,7 @@ private:
         std::uint32_t slot = 0, generation = 0;
     };
     std::vector<std::uint8_t> alive;
-    std::vector<std::uint32_t> refs, generation;  // generation is at least alive's size and survives TrimTop
+    std::vector<std::uint32_t> refs, generation;  // generation is at least alive's size and survives TrimTop and Clear
     std::set<std::uint32_t> freeList;  // lowest first
     std::vector<Idle> retiring;  // freed, not yet on the free list
     std::deque<Idle> idle;  // last-reference events, in order

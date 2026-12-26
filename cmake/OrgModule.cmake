@@ -199,7 +199,7 @@ function(org_module_device_executable target)
     if(EXISTS "${_runtime}/D3D/D3D12Core.dll")
         set(_agility TRUE)
         add_custom_command(TARGET ${target} POST_BUILD
-            COMMAND "${CMAKE_COMMAND}" -E copy_directory "${_runtime}/D3D" "$<TARGET_FILE_DIR:${target}>/D3D"
+            COMMAND "${CMAKE_COMMAND}" "-DFROM=${_runtime}/D3D" "-DTO=$<TARGET_FILE_DIR:${target}>/D3D" -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/StageFolder.cmake"
             VERBATIM)
     endif()
     set(ORG_MODULE_AGILITY_SDK_${target} ${_agility} PARENT_SCOPE)

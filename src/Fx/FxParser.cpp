@@ -320,10 +320,10 @@ std::string NormalizeStateValue(std::string_view a_value, std::string_view a_pre
             break;
         }
     }
+    std::erase(v, '_');
     if (!a_prefix.empty() && v.starts_with(a_prefix)) {
         v.erase(0, a_prefix.size());
     }
-    std::erase(v, '_');
     return v;
 }
 
@@ -477,10 +477,38 @@ bool ParseFilter(std::string_view a_value, SamplerDesc& a_sampler) {
 
 // Values
 
-using Values = std::vector<double>;
+/** @brief A constant's components. integer: the expression's HLSL type is an integer or a bool, so its division truncates. */
+struct Values : std::vector<double> {
+    using std::vector<double>::vector;
+    bool integer = false;
+};
+
+bool IsIntegerScalar(Scalar a_scalar) {
+    switch (a_scalar) {
+    case Scalar::Bool:
+    case Scalar::Int:
+    case Scalar::Uint:
+    case Scalar::Min16Int:
+    case Scalar::Min12Int:
+    case Scalar::Min16Uint:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/** @brief a_values converted to a_scalar, as a cast, a constructor or a declaration of that type does. */
+void ConvertValues(Values& a_values, Scalar a_scalar) {
+    a_values.integer = IsIntegerScalar(a_scalar);
+    if (a_values.integer) {
+        for (auto& v : a_values) {
+            v = a_scalar == Scalar::Bool ? (v != 0.0 ? 1.0 : 0.0) : std::trunc(v);
+        }
+    }
+}
 
 /** @brief FX11's string for a numeric annotation (Effect.cpp, ReadAnnotationValue). */
-std::string AnnotationNumberText(std::string_view a_type, const Values& a_values) {
+std::string AnnotationNumberText(std::string_view a_type, const std::vector<double>& a_values) {
     std::string out;
     for (std::size_t i = 0; i < a_values.size(); ++i) {
         if (i) {
@@ -850,6 +878,18 @@ private:
 
     // Constant expressions
 
+    static constexpr std::uint32_t kMaxExpressionDepth = 128;  // nested operators, parentheses and lists; deeper is not evaluated
+    std::uint32_t expressionDepth = 0;
+
+    bool Evaluate(std::size_t a_first, std::size_t a_last, std::vector<double>& a_out) {
+        Values v;
+        if (!Evaluate(a_first, a_last, v)) {
+            return false;
+        }
+        a_out = std::move(v);
+        return true;
+    }
+
     /** @brief Evaluates [a_first, a_last) as a constant; false when it is not one this evaluator understands. */
     bool Evaluate(std::size_t a_first, std::size_t a_last, Values& a_out) {
         if (a_first >= a_last) {
@@ -871,9 +911,13 @@ private:
         }
         const std::size_t n = (a_lhs.size() == 1 || a_rhs.size() == 1) ? std::max(a_lhs.size(), a_rhs.size()) : std::min(a_lhs.size(), a_rhs.size());
         Values out(n);
+        out.integer = a_lhs.integer && a_rhs.integer;
         for (std::size_t i = 0; i < n; ++i) {
             const double l = a_lhs[a_lhs.size() == 1 ? 0 : i];
             const double r = a_rhs[a_rhs.size() == 1 ? 0 : i];
+            if (out.integer && r == 0.0 && (a_op == '/' || a_op == '%')) {
+                return false;
+            }
             switch (a_op) {
             case '+':
                 out[i] = l + r;
@@ -885,7 +929,7 @@ private:
                 out[i] = l * r;
                 break;
             case '/':
-                out[i] = l / r;
+                out[i] = out.integer ? std::trunc(l / r) : l / r;
                 break;
             case '%':
                 out[i] = std::fmod(l, r);
@@ -928,7 +972,18 @@ private:
         return true;
     }
 
+    /** @brief Every nested expression goes through here, so the depth is counted here. */
     bool EvalUnary(Values& a_out) {
+        if (expressionDepth >= kMaxExpressionDepth) {
+            return false;
+        }
+        ++expressionDepth;
+        const bool evaluated = EvalOperand(a_out);
+        --expressionDepth;
+        return evaluated;
+    }
+
+    bool EvalOperand(Values& a_out) {
         if (Accept("-")) {
             if (!EvalUnary(a_out)) {
                 return false;
@@ -948,6 +1003,7 @@ private:
             for (auto& v : a_out) {
                 v = v == 0.0 ? 1.0 : 0.0;
             }
+            a_out.integer = true;
             return true;
         }
         return EvalPostfix(a_out);
@@ -962,6 +1018,7 @@ private:
             if (!Evaluate(b, e, v)) {
                 return false;
             }
+            a_out.integer = v.integer && (a_out.empty() || a_out.integer);
             a_out.insert(a_out.end(), v.begin(), v.end());
         }
         return true;
@@ -982,11 +1039,12 @@ private:
                 if (i >= a_out.size()) {
                     return false;
                 }
-                a_out = { a_out[i] };
+                a_out.assign(1, double(a_out[i]));
                 pos = close;
             } else if (Is(".") && IsIdent(1)) {
                 const auto swizzle = Peek(1).text;
                 Values out;
+                out.integer = a_out.integer;
                 for (char c : swizzle) {
                     const auto at = std::string_view("xyzw").find(c) != std::string_view::npos ? std::string_view("xyzw").find(c) : std::string_view("rgba").find(c);
                     if (at == std::string_view::npos || at >= a_out.size()) {
@@ -1019,20 +1077,27 @@ private:
                 return false;
             }
             a_out = { v };
+            // A number is an int literal without a point, an exponent or a float suffix.
+            a_out.integer = hex || t.text.find_first_of(".eEfFhH") == std::string_view::npos;
             ++pos;
             return true;
         }
         if (t.kind == Tok::Ident && (t.text == "true" || t.text == "false")) {
             a_out = { t.text == "true" ? 1.0 : 0.0 };
+            a_out.integer = true;
             ++pos;
             return true;
         }
         if (Is("(")) {
             const auto close = MatchClose(pos);
             // A cast: (float) x
-            if (close == pos + 3 && IsIdent(1) && NumericType(std::string(Peek(1).text))) {
+            if (const auto cast = close == pos + 3 && IsIdent(1) ? NumericType(Peek(1).text) : std::nullopt) {
                 pos = close;
-                return EvalUnary(a_out);
+                if (!EvalUnary(a_out)) {
+                    return false;
+                }
+                ConvertValues(a_out, cast->scalar);
+                return true;
             }
             if (!Evaluate(pos + 1, close - 1, a_out)) {
                 return false;
@@ -1059,6 +1124,7 @@ private:
                 if (!EvalList(pos + 2, close - 1, a_out)) {
                     return false;
                 }
+                ConvertValues(a_out, numeric ? numeric->scalar : Scalar::Float);
                 if (numeric && a_out.size() == 1 && numeric->rows * numeric->cols > 1) {
                     a_out.assign(static_cast<std::size_t>(numeric->rows) * numeric->cols, a_out[0]);
                 }
@@ -1066,7 +1132,8 @@ private:
                 return true;
             }
             if (const auto* v = fx.FindVariable(name); v && v->initializerEvaluated) {
-                a_out = v->initializer;
+                a_out.assign(v->initializer.begin(), v->initializer.end());
+                ConvertValues(a_out, v->type.scalar);
                 ++pos;
                 return true;
             }
@@ -1818,7 +1885,9 @@ private:
                 } else if (key == "DEPTHWRITEMASK") {
                     const auto v = NormalizeStateValue(a.value, "DEPTHWRITEMASK");
                     ok = v == "ZERO" || v == "ALL" || v == "0" || v == "1";
-                    d.depthWrite = v == "ALL" || v == "1";
+                    if (ok) {
+                        d.depthWrite = v == "ALL" || v == "1";
+                    }
                 } else if (key == "DEPTHFUNC") {
                     auto f = LookupEnum(a.value, "COMPARISON", kCompareFuncs);
                     ok = f.has_value();

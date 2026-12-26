@@ -188,9 +188,25 @@ std::string CanonicalizePreprocessedShaderSourceForHash(
 namespace {
 
 // A call's function as the catalogues key it: a namespace-qualified call (ns::F, a generated program's functions) by the
-// function's own name, which is how its definition inside the namespace block is recorded.
+// function's own name, which is how its definition inside the namespace block is recorded. Explicit template arguments
+// (F<float>) are not part of the name either.
 std::string UnqualifiedCallName(std::string name)
 {
+    if (name.ends_with('>')) {
+        size_t depth = 0;
+        for (size_t i = name.size(); i-- > 0;) {
+            if (name[i] == '>') {
+                ++depth;
+            }
+            else if (name[i] == '<' && --depth == 0) {
+                name.resize(i);
+                break;
+            }
+        }
+        while (!name.empty() && std::isspace(static_cast<unsigned char>(name.back()))) {
+            name.pop_back();
+        }
+    }
     const size_t scope = name.rfind("::");
     return scope == std::string::npos ? name : name.substr(scope + 2);
 }
@@ -1516,8 +1532,15 @@ std::string pruneUnusedCodeMultiRoots(
 
         for (TSNode defNode : kv.second)
         {
-            uint32_t origStart = ts_node_start_byte(defNode);
-            uint32_t origEnd = ts_node_end_byte(defNode);
+            // A function template goes with its template <...> line, which would apply to the next declaration.
+            TSNode removed = defNode;
+            for (TSNode parent = ts_node_parent(removed);
+                !ts_node_is_null(parent) && strcmp(ts_node_type(parent), "template_declaration") == 0;
+                parent = ts_node_parent(parent)) {
+                removed = parent;
+            }
+            uint32_t origStart = ts_node_start_byte(removed);
+            uint32_t origEnd = ts_node_end_byte(removed);
 
 			uint32_t adjStart = shrinkToIncludeDecorators(preprocessedSource, origStart); // TODO: Probably not needed with new grammar
             removeRanges.push_back({ adjStart, origEnd });

@@ -152,7 +152,14 @@ Presenter::Outcome Presenter::Resize(uint32_t bufferCount, uint32_t width, uint3
         return Outcome::Deferred;
     }
     if (!WaitPresents()) return Outcome::Lost;
-    if (m_swapchain->ResizeBuffers(bufferCount, width, height, m_format, 0) != rhi::Result::Ok)
+    const rhi::Result resized = m_swapchain->ResizeBuffers(bufferCount, width, height, m_format, 0);
+    // Minimized since the check above: the images are as they were.
+    if (resized == rhi::Result::PresentOccluded) {
+        m_bufferCount = bufferCount;
+        m_recreate = true;
+        return Outcome::Deferred;
+    }
+    if (resized != rhi::Result::Ok)
         Fatal(std::format("the swap chain could not be resized to {}x{} with {} images", width, height, bufferCount));
     m_bufferCount = bufferCount;
     m_width = width;
@@ -216,6 +223,14 @@ Presenter::Outcome Presenter::Present(Resource* source, std::shared_ptr<const vo
             static std::atomic_flag logged;
             if (!logged.test_and_set())
                 Log(LogLevel::Warning, std::format("the swap chain's frame latency wait returned {} (logged once)", static_cast<int>(paced)));
+        }
+    }
+    // Out of date at the acquire: there is no image to copy into, and copying into the last one would touch what the display holds.
+    if (m_swapchain->ImageStatus() == rhi::Result::ModeChanged) {
+        Recreate();
+        if (m_swapchain->ImageStatus() == rhi::Result::ModeChanged) {
+            m_recreate = true;
+            return Outcome::Skipped;
         }
     }
     const uint32_t index = m_swapchain->CurrentImageIndex();
@@ -294,7 +309,7 @@ void Presenter::Finish(const rhi::TimelinePoint& signal, bool vsync) {
     if (m_desc.hooks.afterPresent) m_desc.hooks.afterPresent(presented);
     if (presented.result == rhi::Result::ModeChanged) {
         m_recreate = true;
-    } else if (presented.result != rhi::Result::Ok) {
+    } else if (presented.result != rhi::Result::Ok && presented.result != rhi::Result::PresentOccluded) {
         static std::atomic_flag logged;
         if (!logged.test_and_set()) Log(LogLevel::Error, std::format("Present failed ({})", static_cast<int>(presented.result)));
         if (presented.result == rhi::Result::DeviceLost || presented.result == rhi::Result::DeviceRemoved || presented.result == rhi::Result::DeviceHung)

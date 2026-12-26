@@ -1,4 +1,5 @@
 #include <ORGModuleServices/ShaderStore.h>
+#include <ORGModuleServices/PathText.h>
 
 #define XXH_INLINE_ALL
 #include "xxhash.h"
@@ -395,7 +396,7 @@ fs::path PackPath(const fs::path& cacheDirectory, uint32_t id) {
 // The id in a pack file's name, or nothing for any other file.
 std::optional<uint32_t> PackIdOf(const fs::path& path) {
     if (path.extension() != ".pack") return std::nullopt;
-    const auto stem = path.stem().generic_string();
+    const auto stem = PathText(path.stem());
     if (stem.size() != 8 || !std::all_of(stem.begin(), stem.end(), [](unsigned char c) { return std::isxdigit(c) != 0; })) return std::nullopt;
     return static_cast<uint32_t>(std::strtoul(stem.c_str(), nullptr, 16));
 }
@@ -527,11 +528,15 @@ public:
     explicit Tracker(Snapshot& snapshot) : snapshot_(snapshot) {}
 
     const std::string* Open(const fs::path& path) override {
-        auto file = snapshot_.Open(snapshot_.LogicalPath(path));
-        const auto* bytes = file->bytes.get();
-        // Snapshot files live in shared pointers, so a hot reload cannot free them during this build.
-        seen_.try_emplace(file->logicalPath, std::move(file));
-        return bytes;
+        auto logical = snapshot_.LogicalPath(path);
+        // A build reads one version of each file, the one it is recorded with: a hot reload during the build moves the snapshot on.
+        // The file is held here, so the reload cannot free it either.
+        auto found = seen_.find(logical);
+        if (found == seen_.end()) {
+            auto file = snapshot_.Open(logical);
+            found = seen_.emplace(std::move(logical), std::move(file)).first;
+        }
+        return found->second->bytes.get();
     }
 
     void NoteFact(std::string_view name, std::string_view value) override {
@@ -678,8 +683,11 @@ struct ShaderStore::Impl {
 #if defined(_WIN32)
         // The name comes from the folder, so two game instances sharing a cache find each other. Windows
         // releases the mutex if a process dies, so a crash cannot leave the cache locked.
+        // It is the folder itself, not how it was spelled: a link, a mapped drive or a trailing separator names the same one.
         std::error_code ec;
-        const auto folder = LogicalText(fs::absolute(options.cacheDirectory, ec));
+        auto resolved = fs::canonical(options.cacheDirectory, ec);
+        if (ec) resolved = fs::absolute(options.cacheDirectory, ec);
+        const auto folder = LogicalText(resolved);
         const auto hex = HashShaderText(folder).ToHex();
         const std::wstring name = L"ORGShaderStore-" + std::wstring(hex.begin(), hex.end());
         indexMutex = CreateMutexW(nullptr, TRUE, name.c_str());

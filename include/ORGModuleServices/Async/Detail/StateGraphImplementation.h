@@ -1403,6 +1403,23 @@ struct StateGraph<Binding>::Impl : std::enable_shared_from_this<typename StateGr
 		reclaimQueue.push(key);
     }
 
+    // A version that ended without a payload lives in its address's cursor alone. When a
+    // successor takes the cursor, it goes to the archive in its terminal state, as a refused
+    // version does: its exact dependents and awaiters still have to see how it ended.
+    void StoreTerminalVersion(const Node& node) {
+        if (node.producedRevision != 0 || node.desiredRevision == 0 ||
+            (node.state != ArtifactReadiness::Failed && node.state != ArtifactReadiness::Cancelled &&
+             node.state != ArtifactReadiness::Superseded)) return;
+        const StoredVersionKey key{ node.key, node.desiredRevision, node.versionGeneration };
+        const auto [_, inserted] = versions.insert_or_assign(key, ArtifactSnapshot{
+            key.address, key.revision, key.generation, node.state });
+        const auto kindIndex = static_cast<std::size_t>(node.key.kind);
+        if (inserted && kindIndex < archivedVersionsByKind.size()) ++archivedVersionsByKind[kindIndex];
+        versionsByAddress[node.key].insert_or_assign(std::pair{ key.revision, key.generation }, key);
+        reclaimQueue.push(key);
+        MarkViewDirty(node.key);
+    }
+
     bool RecipeReferences(const StoredVersionKey& version,
         const std::vector<ArtifactRequirement>& requirements) const {
         return std::ranges::any_of(requirements, [&](const ArtifactRequirement& requirement) {
@@ -1778,6 +1795,15 @@ struct StateGraph<Binding>::Impl : std::enable_shared_from_this<typename StateGr
 		node.completedWaiterEdgesPruned = true;
 	}
 
+    // An exact version in the archive has ended: it waits for nothing, whatever its address's
+    // cursor does now. Only the addresses of such a recipe can form a loop, not the versions.
+    bool WaitsForNothing(const ArtifactRequirement& requirement) const {
+        return requirement.invalidation == DependencyInvalidationPolicy::ExactSnapshot &&
+            requirement.requiredGeneration != 0 &&
+            versions.contains(Canonical(StoredVersionKey{ requirement.key, requirement.minimumRevision,
+                requirement.requiredGeneration }));
+    }
+
     std::vector<ArtifactKey> DetectCycle(const Node& node) {
 		// Search the forward dependency closure once from all new requirements.
 		// The old implementation repeated a full DFS for every requirement; the
@@ -1804,6 +1830,7 @@ struct StateGraph<Binding>::Impl : std::enable_shared_from_this<typename StateGr
 				if (archivedPredecessor) continue;
 				return { node.key, node.key };
 			}
+			if (WaitsForNothing(requirement)) continue;
 			auto root = nodes.find(requirement.key);
 			if (root == nodes.end() || root->second.cycleVisitEpoch == epoch) continue;
 			root->second.cycleVisitEpoch = epoch;
@@ -1818,7 +1845,8 @@ struct StateGraph<Binding>::Impl : std::enable_shared_from_this<typename StateGr
 			if (current == nodes.end()) continue;
 			for (const auto& requirement : current->second.requirements) {
 				if (requirement.policy == DependencyPolicy::Optional ||
-					requirement.invalidation == DependencyInvalidationPolicy::LifetimeHold) continue;
+					requirement.invalidation == DependencyInvalidationPolicy::LifetimeHold ||
+					WaitsForNothing(requirement)) continue;
 				if (requirement.key == node.key) {
 					std::vector<ArtifactKey> reversePath;
 					auto cursor = currentKey;
@@ -2106,6 +2134,7 @@ struct StateGraph<Binding>::Impl : std::enable_shared_from_this<typename StateGr
 				StoreVersion(node);
 				propagatedReady.push_back(MakeSnapshot(node));
 				WakeWaiters(node.key);
+				PromoteSuccessor(node);
 				return;
 			}
             const bool newlyBlocked = node.state != ArtifactReadiness::Blocked;
@@ -2135,6 +2164,7 @@ struct StateGraph<Binding>::Impl : std::enable_shared_from_this<typename StateGr
         const StoredVersionKey previousVersion{
             node.key, node.producedRevision, node.versionGeneration };
         StoreVersion(node);
+        StoreTerminalVersion(node);
         // Submission is a publication/scheduling milestone, not an ownership
         // lock on the logical address.  Once a version carries its immutable
         // submission set, a successor may build without waiting for that GPU
@@ -2310,6 +2340,10 @@ struct StateGraph<Binding>::Impl : std::enable_shared_from_this<typename StateGr
             // Advancing a Latest address requests a successor; it must not make
             // the already-running immutable version stale.  Only disappearance
             // or regression of the captured version invalidates its completion.
+            // The archive answers too when the address's cursor does not: a cancel or a
+            // dependency cycle ends the cursor and leaves the archived version ready.
+            // Dependency selection reads the archive first, so a completion refused for
+            // the cursor alone would be built again, and refused again, for ever.
             bool foundCaptured = false;
             ArtifactReadiness capturedReadiness = ArtifactReadiness::Missing;
             const auto active = nodes.find(dependency.key);
@@ -2319,7 +2353,7 @@ struct StateGraph<Binding>::Impl : std::enable_shared_from_this<typename StateGr
                 foundCaptured = true;
                 capturedReadiness = active->second.state;
             }
-            if (!foundCaptured) {
+            if (!foundCaptured || !Satisfies(capturedReadiness, dependency.readiness)) {
                 const auto archived = versions.find(StoredVersionKey{
                     dependency.key, dependency.revision, dependency.generation });
                 if (archived != versions.end()) {
@@ -4058,9 +4092,10 @@ auto StateGraph<Binding>::RequestInternal(ArtifactKey key, std::uint64_t desired
             // The archive is keyed by (address, revision, generation), so this is
             // a direct lookup. Scanning every archived version here made each
             // repeated request O(all versions) while holding the graph mutex.
-            const bool archived = m_impl->versions.contains(
+            // A version archived without a payload ended in failure: the new request is another attempt.
+            const auto archived = m_impl->versions.find(
                 typename Impl::StoredVersionKey{ key, desiredRevision, versionGeneration->second });
-            if (!archived) {
+            if (archived == m_impl->versions.end() || !archived->second.payload.Valid()) {
                 versionGeneration->second =
                     m_impl->nextVersionGeneration.fetch_add(1, std::memory_order_relaxed) + 1;
                 m_impl->SetReservedGeneration(requestedVersion, versionGeneration->second);

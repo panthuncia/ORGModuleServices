@@ -178,6 +178,7 @@ struct SamplerDesc {
     float maxLod = FLT_MAX;
 };
 
+// D3D11_BLEND less one, which has no 12 and 13.
 enum class BlendFactor : std::uint8_t {
     Zero,
     One,
@@ -190,7 +191,7 @@ enum class BlendFactor : std::uint8_t {
     DestColor,
     InvDestColor,
     SrcAlphaSat,
-    Factor,
+    Factor = 13,
     InvFactor,
     Src1Color,
     InvSrc1Color,

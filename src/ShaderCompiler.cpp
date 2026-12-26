@@ -1,4 +1,5 @@
 #include <ORGModuleServices/ShaderCompiler.h>
+#include <ORGModuleServices/PathText.h>
 #include <ORGModuleServices/ShaderReflection.h>
 #include "CompletionFlight.h"
 #include <rhi_shader_abi.h> // not rhi.h: on Linux its Win32 adapter clashes with DXC's
@@ -181,7 +182,7 @@ CompileArguments BuildArguments(const ShaderCompileRequest& request) {
     for (const auto& directory : request.includeDirectories) { arguments.perVariant.emplace_back(L"-I"); arguments.perVariant.push_back(directory.wstring()); }
     arguments.extra = request.arguments;
     // The positional argument names the main file for diagnostics, debug info and relative includes.
-    arguments.rootName.assign(request.sourceName.begin(), request.sourceName.end());
+    arguments.rootName = PathFromText(request.sourceName).wstring();
     if (!request.includePrefixes.empty()) {
         arguments.includeBases = request.includeDirectories;
         arguments.includePrefixes = request.includePrefixes;
@@ -433,7 +434,7 @@ public:
         variant.debug = request.debugInfo;
         variant.format = kTransformedSourceFormat;
         variant.fact = FactsOf(arguments);
-        variant.rootPath = request.sourceName;
+        variant.rootPath = PathFromText(request.sourceName);
         variant.rootBytes = std::as_bytes(std::span(root.data(), root.size()));
         variant.hasRootBytes = true;
         variant.build = &build;
@@ -470,7 +471,7 @@ public:
         variant.debug = request.debugInfo;
         variant.format = static_cast<uint8_t>(request.format);
         variant.fact = FactsOf(arguments);
-        variant.rootPath = request.sourceName;
+        variant.rootPath = PathFromText(request.sourceName);
         variant.rootBytes = source;
         variant.hasRootBytes = true;
         variant.build = &build;
@@ -552,7 +553,7 @@ namespace {
 class DiskIncludeTracker final : public ShaderIncludeTracker {
 public:
     const std::string* Open(const std::filesystem::path& path) override {
-        auto& file = files_[path.lexically_normal().generic_string()];
+        auto& file = files_[GenericPathText(path.lexically_normal())];
         if (!file) {
             std::ifstream stream(path, std::ios::binary);
             if (!stream) return nullptr;

@@ -1,5 +1,7 @@
 #include <ORGModuleServices/Programs/ShaderIncludePrefixes.h>
 
+#include <ORGModuleServices/PathText.h>
+
 #include <algorithm>
 #include <mutex>
 #include <utility>
@@ -25,15 +27,8 @@ std::string NormalizePrefix(std::string prefix) {
     return prefix;
 }
 
-// The path as UTF-8 with forward slashes, so it compares against a prefix whatever the platform's separator.
-std::string GenericUtf8(const std::filesystem::path& path) {
-    const std::u8string text = path.lexically_normal().generic_u8string();
-    return std::string(reinterpret_cast<const char*>(text.data()), text.size());
-}
-
-std::filesystem::path FromUtf8(std::string_view text) {
-    return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(text.data()), text.size()));
-}
+// Forward slashes, so it compares against a prefix whatever the platform's separator.
+std::string NormalText(const std::filesystem::path& path) { return GenericPathText(path.lexically_normal()); }
 
 } // namespace
 
@@ -66,12 +61,12 @@ std::optional<std::filesystem::path> ResolveShaderIncludePrefix(const std::files
     std::span<const ShaderIncludePrefix> prefixes) {
     if (prefixes.empty() || relativeName.empty() || relativeName.has_root_path())
         return std::nullopt;
-    const std::string name = GenericUtf8(relativeName);
+    const std::string name = NormalText(relativeName);
     for (const auto& entry : prefixes) {
         const std::string_view prefix = entry.prefix;
         if (prefix.empty() || name.size() <= prefix.size() || std::string_view(name).substr(0, prefix.size()) != prefix)
             continue;
-        return (entry.directory / FromUtf8(std::string_view(name).substr(prefix.size()))).lexically_normal();
+        return (entry.directory / PathFromText(std::string_view(name).substr(prefix.size()))).lexically_normal();
     }
     return std::nullopt;
 }
@@ -107,7 +102,7 @@ std::vector<std::string> ShaderIncludePrefixFacts(const std::filesystem::path& r
         // A name with no folder starts with no prefix.
         if (relative.empty() || *relative.begin() == ".." || !relative.has_parent_path())
             continue;
-        std::string name = std::string(kPrefixFact) + GenericUtf8(*relative.begin()) + "/";
+        std::string name = std::string(kPrefixFact) + NormalText(*relative.begin()) + "/";
         if (std::find(names.begin(), names.end(), name) == names.end())
             names.push_back(std::move(name));
     }
@@ -129,7 +124,7 @@ std::string ShaderIncludePrefixFact(std::string_view name, std::span<const Shade
             directory = directory.parent_path();
         const std::filesystem::path relative = root.empty() ? std::filesystem::path{} : directory.lexically_relative(root);
         const bool inside = !relative.empty() && *relative.begin() != "..";
-        std::string text = GenericUtf8(inside ? relative : directory);
+        std::string text = NormalText(inside ? relative : directory);
 #if defined(_WIN32)
         std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return static_cast<char>(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c); });
 #endif

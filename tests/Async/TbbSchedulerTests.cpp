@@ -403,7 +403,7 @@ void TestBackground()
     assert(Eventually([&] { return running.load() == 2; }));
     std::this_thread::sleep_for(20ms);
     assert(running.load() == 2 && scheduler.GetStatistics().queued[Scheduler::Background.domain] == 6);
-    // Widened, later jobs take the other workers too.
+    // Widened, the queued jobs and later ones take the other workers too.
     scheduler.SetBackgroundWide(true);
     assert(scheduler.BackgroundLimit() == 8);
     for (unsigned i = 0; i != 6; ++i)

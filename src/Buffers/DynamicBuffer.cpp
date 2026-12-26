@@ -382,27 +382,35 @@ bool org::DynamicBuffer::PublishReadyAsyncResizeLocked(bool wait) {
     }
     TracyPlot("DynamicBuffer.Resize.FutureReady", int64_t{ 1 });
     if (resizeResult->exception) {
-        try {
-            std::rethrow_exception(resizeResult->exception);
-        }
-        catch (const std::exception& e) {
-            spdlog::error(
-                "DynamicBuffer '{}' id={} async resize failed: {}",
-                m_name,
-                GetGlobalResourceID(),
-                e.what());
-        }
-        catch (...) {
-            spdlog::error(
-                "DynamicBuffer '{}' id={} async resize failed with unknown exception",
-                m_name,
-                GetGlobalResourceID());
+        // One line for a run of failures: the retry below may fail every frame while memory is short.
+        if (!m_resizeFailureReported) {
+            m_resizeFailureReported = true;
+            try {
+                std::rethrow_exception(resizeResult->exception);
+            }
+            catch (const std::exception& e) {
+                spdlog::error(
+                    "DynamicBuffer '{}' id={} async resize failed: {}",
+                    m_name,
+                    GetGlobalResourceID(),
+                    e.what());
+            }
+            catch (...) {
+                spdlog::error(
+                    "DynamicBuffer '{}' id={} async resize failed with unknown exception",
+                    m_name,
+                    GetGlobalResourceID());
+            }
         }
         m_pendingResizeCapacity = 0;
         m_requestedResizeCapacity = 0;
         m_pendingResizeValid = false;
+        // Views may already lie past the backing, and their writes only reach the GPU when a larger one publishes. This asks
+        // again for the logical capacity, and does nothing when the backing holds it.
+        RequestAsyncReserveBytesLocked(0);
         return false;
     }
+    m_resizeFailureReported = false;
 
     std::unique_ptr<org::GpuBufferBacking> newBacking = std::move(resizeResult->backing);
     const size_t previousBackingCapacity = static_cast<size_t>(GetBufferSize());

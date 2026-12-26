@@ -1,6 +1,7 @@
 #include <ORGModuleServices/Programs/ComputeProgram.h>
 
 #include <ORGModuleServices/Passes/GenerateMipsPass.h>
+#include <ORGModuleServices/PathText.h>
 #include <ORGModuleServices/PipelineRegistry.h>
 #include <ORGModuleServices/Programs/ProgramBuild.h>
 #include <ORGModuleServices/Programs/ShaderTarget.h>
@@ -40,7 +41,7 @@ rhi::PipelinePtr CreateComputePipeline(rhi::Device device, rhi::PipelineLayoutHa
     // DXC keeps the HLSL entry point's name in the SPIR-V.
     const rhi::SubobjShader shader{ rhi::ShaderStage::Compute, { binary.data(), static_cast<std::uint32_t>(binary.size()) }, entry.c_str() };
     const rhi::PipelineStreamItem items[] = { rhi::Make(layout), rhi::Make(shader) };
-    const std::string label = source.stem().string();
+    const std::string label = PathText(source.stem());
     const auto& labelPipelines = CurrentProgramEnvironment().labelPipelines;
     if (labelPipelines)
         labelPipelines(label.c_str());
@@ -60,7 +61,7 @@ LiveRebuild RebuildCompute(std::weak_ptr<const ComputeProgram> weakProgram, rhi:
         const std::filesystem::path path = build::SourcePath(desc.source);
         const auto source = build::ReadSource(path);
         if (!compiler || source.empty())
-            return done({ .error = compiler ? std::format("missing shader source {}", path.string()) : std::string("no runtime shader compiler") });
+            return done({ .error = compiler ? std::format("missing shader source {}", PathText(path)) : std::string("no runtime shader compiler") });
         auto compile = MakeComputeRequest(desc, path, source);
         compile.abandoned = request.superseded;
         // A memory-cache hit completes here on this thread.
@@ -171,7 +172,7 @@ std::shared_ptr<const ComputeProgram> ComputeProgram::Load(rhi::Device device, c
     const std::filesystem::path path = build::SourcePath(desc.source);
     const auto bytes = build::ReadSource(path);
     if (bytes.empty()) {
-        build::Log(ProgramLogLevel::Error, std::format("Missing shader source {}", path.string()));
+        build::Log(ProgramLogLevel::Error, std::format("Missing shader source {}", PathText(path)));
         return {};
     }
     const std::string entry = build::Narrow(desc.entry);

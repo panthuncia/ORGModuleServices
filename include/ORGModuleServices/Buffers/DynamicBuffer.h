@@ -298,6 +298,7 @@ private:
     size_t m_pendingResizeCapacity = 0;
     size_t m_requestedResizeCapacity = 0;
     bool m_pendingResizeValid = false;
+    bool m_resizeFailureReported = false;  // the last resize failed, and that was logged
     std::unique_ptr<org::services::BufferJournal> m_versionedGraphJournal;
 	std::function<void()> m_versionedGraphMutationCallback;
 	std::atomic_bool m_versionedGraphExclusive{ false };

@@ -37,7 +37,7 @@ enum class ProgramLogLevel : uint8_t { Info, Warning, Error };
 struct ProgramEnvironment {
     // The folder program sources are relative to. Also the compiler's include directory. A source or include starting with a
     // registered virtual prefix (ShaderIncludePrefixes.h, e.g. a module's "Hair/") is read from that prefix's folder instead.
-    std::string shaderRoot;
+    std::filesystem::path shaderRoot;
     // The device's backend, which picks the binary format (ShaderFormatFor). Empty: Vulkan.
     std::function<rhi::Backend()> backend;
     // The compiler, or null while there is none.

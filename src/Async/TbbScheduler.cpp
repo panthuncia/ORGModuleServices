@@ -671,6 +671,7 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
     }
 
     void Execute(Job& a_job);
+    void LeaveInflight();
     bool Accept(const Scope& a_scope, std::uint32_t a_class, std::chrono::steady_clock::duration a_delay, Task a_task, bool a_first = false);
 };
 
@@ -823,13 +824,18 @@ void TbbScheduler::State::Execute(Job& a_job) {
     }
     if (scope->pending.fetch_sub(1, std::memory_order_acq_rel) == 1)
         scope->pending.notify_all();
-    if (inflight.fetch_sub(1) == 1) {
-        inflight.notify_all();
-        if (stopping.load()) {
-            // The lanes' threads leave once nothing is in flight.
-            WakeAll(blocking);
-            WakeAll(hosts);
-        }
+    LeaveInflight();
+}
+
+void TbbScheduler::State::LeaveInflight() {
+    if (inflight.fetch_sub(1) != 1)
+        return;
+    inflight.notify_all();
+    if (stopping.load()) {
+        // The lanes' threads leave once nothing is in flight. A refused dispatch counts for a moment too, and a thread that
+        // looked in that moment went back to sleep.
+        WakeAll(blocking);
+        WakeAll(hosts);
     }
 }
 
@@ -844,8 +850,7 @@ bool TbbScheduler::State::Accept(const Scope& a_scope, std::uint32_t a_class, st
     // Counted before the stop check, so Shutdown's wait for zero also covers a dispatch that races it.
     inflight.fetch_add(1);
     if (stopping.load()) {
-        if (inflight.fetch_sub(1) == 1)
-            inflight.notify_all();
+        LeaveInflight();
         rejected.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
@@ -855,12 +860,21 @@ bool TbbScheduler::State::Accept(const Scope& a_scope, std::uint32_t a_class, st
     auto& row = rows[a_class];
     RaiseTo(row.highWater, row.queued.fetch_add(1, std::memory_order_relaxed) + 1);
     if (a_delay > std::chrono::steady_clock::duration::zero()) {
+        Job job{std::move(own), std::move(a_task), a_class};
+        bool dropped = false;
         {
             std::lock_guard lock(timerMutex);
-            timers.push_back({now + a_delay, timerSequence++, {std::move(own), std::move(a_task), a_class}});
-            std::push_heap(timers.begin(), timers.end(), Later);
+            // Again, under the timer's lock: a stop or a cancel since the first check may have purged the timers already.
+            dropped = job.scope->StopRequested();
+            if (!dropped) {
+                timers.push_back({now + a_delay, timerSequence++, std::move(job)});
+                std::push_heap(timers.begin(), timers.end(), Later);
+            }
         }
-        timerWake.notify_one();
+        if (dropped)
+            Execute(job);  // as cancelled: only its captures go
+        else
+            timerWake.notify_one();
         return true;
     }
     Route(new Job{std::move(own), std::move(a_task), a_class, a_first});
@@ -999,7 +1013,22 @@ void TbbScheduler::ParallelFor(std::string_view a_name, std::size_t a_count, std
         std::rethrow_exception(error);
 }
 
-void TbbScheduler::SetBackgroundWide(bool a_wide) { state->backgroundWide.store(a_wide, std::memory_order_relaxed); }
+void TbbScheduler::SetBackgroundWide(bool a_wide) {
+    state->backgroundWide.store(a_wide, std::memory_order_relaxed);
+    if (!a_wide)
+        return;
+    // Runners for the jobs already queued, up to the new limit. CoverJobs starts a few at a time.
+    for (;;) {
+        State::Cover cover;
+        {
+            std::lock_guard lock(*state->backgroundPool.mutex);
+            cover = state->CoverJobs(state->backgroundPool);
+        }
+        if (cover.count == 0)
+            return;
+        state->Start(state->backgroundPool, cover);
+    }
+}
 
 unsigned TbbScheduler::BackgroundLimit() const noexcept {
     return state->backgroundWide.load(std::memory_order_relaxed) ? state->workers : state->backgroundNarrow;

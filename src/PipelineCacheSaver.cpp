@@ -66,6 +66,9 @@ void PipelineCacheSaver::Tick(const std::shared_ptr<rhi::DevicePtr>& a_device) {
                 stats.skippedBytes >> 20);
         }
     }
+    if (m_saveFailed.exchange(false)) {
+        m_timer.Failed(PipelineCacheSaveTimer::Clock::now());
+    }
     const bool asked = m_saveAsked.load();
     const std::uint64_t changes = Changes(stats);
     const auto due = m_timer.Check(PipelineCacheSaveTimer::Clock::now(), changes, asked);
@@ -95,11 +98,15 @@ void PipelineCacheSaver::Tick(const std::shared_ptr<rhi::DevicePtr>& a_device) {
             spdlog::info("[ORG] pipeline binaries: {} KB, {} entries ({} added this session, {} left out as unused), {} pipelines made from them and {} built",
                 after.binarySavedBytes >> 10, after.binaryEntries, after.binaryStored, after.binaryPruned, after.binaryHits, after.binaryMisses);
         }
+        if (result != rhi::Result::Ok) {
+            m_saveFailed.store(true);
+        }
         m_saving.store(false);
         m_saving.notify_all();
     });
     if (!posted) {
         spdlog::warn("[ORG] the scheduler refused the pipeline cache save");
+        m_saveFailed.store(true);
         m_saving.store(false);
         m_saving.notify_all();
     }

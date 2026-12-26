@@ -1,5 +1,6 @@
 #include <ORGModuleServices/Programs/ProgramBuild.h>
 
+#include <ORGModuleServices/PathText.h>
 #include <ORGModuleServices/Programs/ShaderIncludePrefixes.h>
 #include <ORGModuleServices/Programs/ShaderTarget.h>
 #include <ORGModuleServices/ShaderReflection.h>
@@ -49,7 +50,7 @@ std::filesystem::path SourcePath(std::string_view source) {
     const auto prefixes = ShaderIncludePrefixes();
     if (auto resolved = ResolveShaderIncludePrefix(std::filesystem::path(source), prefixes))
         return *resolved;
-    return std::filesystem::path(CurrentProgramEnvironment().shaderRoot) / source;
+    return CurrentProgramEnvironment().shaderRoot / source;
 }
 
 std::vector<std::byte> ReadSource(const std::filesystem::path& path) {
@@ -78,7 +79,7 @@ ShaderCompileRequest MakeRequest(const std::filesystem::path& path, std::span<co
     const wchar_t* target, const ProgramDefines& defines) {
     const auto& environment = CurrentProgramEnvironment();
     ShaderCompileRequest request{};
-    request.sourceName = path.generic_string();
+    request.sourceName = GenericPathText(path);
     request.source = source;
     request.entryPoint = entry;
     request.target = target;

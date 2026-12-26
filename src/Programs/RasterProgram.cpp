@@ -1,5 +1,6 @@
 #include <ORGModuleServices/Programs/RasterProgram.h>
 
+#include <ORGModuleServices/PathText.h>
 #include <ORGModuleServices/PipelineRegistry.h>
 #include <ORGModuleServices/Programs/ProgramBuild.h>
 #include <ORGModuleServices/Programs/ShaderTarget.h>
@@ -200,7 +201,7 @@ std::vector<std::byte> CompileStage(ShaderCompiler& compiler, const std::string&
     const auto path = build::SourcePath(source);
     const auto bytes = StageBytes(path, text);
     if (bytes.empty()) {
-        build::Log(ProgramLogLevel::Error, std::format("Missing shader source {}", path.string()));
+        build::Log(ProgramLogLevel::Error, std::format("Missing shader source {}", PathText(path)));
         return {};
     }
     // The compile runs on this thread. A host may route the compiler's submitter to a queue of its own bulk work,
@@ -223,7 +224,7 @@ Stages StagesOf(const RasterProgram::Desc& desc) {
         !desc.pixelStageDefines.empty() ? desc.pixelStageDefines :
         desc.commonDefines              ? build::WithCommonDefines(desc.defines, L"ps_6_6") :
                                           desc.defines,
-        std::format("{} ({})", std::filesystem::path(desc.pixelSource).stem().string(), build::Narrow(desc.pixelEntry)), desc.vertexText, desc.pixelText,
+        std::format("{} ({})", PathText(std::filesystem::path(desc.pixelSource).stem()), build::Narrow(desc.pixelEntry)), desc.vertexText, desc.pixelText,
         desc.languageVersion };
 }
 #endif

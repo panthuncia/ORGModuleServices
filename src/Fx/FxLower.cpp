@@ -2,10 +2,13 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <format>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
+#include <system_error>
 #include <tuple>
 #include <utility>
 
@@ -86,14 +89,19 @@ std::string NormalizeSemantic(std::string_view a_semantic) {
     return s;
 }
 
-/** @brief "TEXCOORD12" into its name and index. */
+constexpr std::uint32_t kMaxSemanticIndex = 0xFFFF;
+
+/** @brief "TEXCOORD12" into its name and index. An index past 32 bits reads as the largest. */
 std::pair<std::string, std::uint32_t> SplitSemantic(const std::string& a_semantic) {
     auto end = a_semantic.size();
     while (end > 0 && std::isdigit(static_cast<unsigned char>(a_semantic[end - 1]))) {
         --end;
     }
-    const auto digits = a_semantic.substr(end);
-    return { a_semantic.substr(0, end), digits.empty() ? 0u : static_cast<std::uint32_t>(std::stoul(digits)) };
+    std::uint32_t index = 0;
+    if (std::from_chars(a_semantic.data() + end, a_semantic.data() + a_semantic.size(), index).ec == std::errc::result_out_of_range) {
+        index = std::numeric_limits<std::uint32_t>::max();
+    }
+    return { a_semantic.substr(0, end), index };
 }
 
 class Lowering {
@@ -292,6 +300,10 @@ struct StructSemantic {
 	 */
 bool CollectSignals(const EffectDesc& a_fx, const std::string& a_path, const Type& a_type, std::uint32_t a_arraySize, const std::string& a_semantic,
     const std::string& a_interpolation, std::vector<Signal>& a_out, std::string& a_error, StructSemantic* a_outer = nullptr, bool a_rowMajor = false) {
+    if (!a_outer && !a_semantic.empty() && SplitSemantic(NormalizeSemantic(a_semantic)).second > kMaxSemanticIndex) {
+        a_error = std::format("'{}' has the semantic '{}', whose index is more than {}", a_path, a_semantic, kMaxSemanticIndex);
+        return false;
+    }
     if (a_type.cls == TypeClass::Struct) {
         const auto* s = a_fx.FindStruct(a_type.name);
         if (!s) {
@@ -720,12 +732,14 @@ LoweredPass LowerPass(const LoweredEffect& a_effect, const EffectDesc& a_fx, std
     std::vector<Varying> varyings;
     std::uint32_t nextLocation = 0;
     std::string vsParams = "uint OrgFxVertexId : SV_VertexID";
+    // SV_Position is the position when both are written; POSITION is then an output like any other.
+    const bool systemPosition = std::ranges::any_of(vsOutputs, [](const Signal& o) { return o.semantic == "SV_POSITION0" && !o.arraySize; });
     std::string vsPosition, vsVaryings;
     std::string vsCopy;
     for (std::size_t i = 0; i < vsOutputs.size(); ++i) {
         const auto& o = vsOutputs[i];
         const auto arraySuffix = o.arraySize ? std::format("[{}]", o.arraySize) : std::string{};
-        if ((o.semantic == "SV_POSITION0" || o.semantic == "POSITION0") && !o.arraySize) {
+        if ((o.semantic == "SV_POSITION0" || (o.semantic == "POSITION0" && !systemPosition)) && !o.arraySize) {
             vsPosition = std::format(", out float4 OrgFxOut{} : SV_Position", i);
             vsCopy += std::format("\tOrgFxOut{} = {};\n", i, o.path);
             continue;
@@ -756,7 +770,8 @@ LoweredPass LowerPass(const LoweredEffect& a_effect, const EffectDesc& a_fx, std
     wrappers += vsReturns ? std::format("\t{} OrgFxResult = {};\n", TypeText(vsFn.returnType), vsCall) : std::format("\t{};\n", vsCall);
     wrappers += vsCopy + "}\n\n";
 
-    // Pixel wrapper
+    // Pixel wrapper. POSITION reads the fragment's position unless the vertex entry writes it beside SV_Position.
+    const bool positionVarying = std::ranges::any_of(varyings, [](const Varying& v) { return v.base == "POSITION" && v.index == 0; });
     std::vector<Signal> psInputs;
     std::string psLocals, psAssign, psParams = "float4 OrgFxFragCoord : SV_Position";
     for (std::size_t v = 0; v < varyings.size(); ++v) {
@@ -789,7 +804,7 @@ LoweredPass LowerPass(const LoweredEffect& a_effect, const EffectDesc& a_fx, std
     }
     for (std::size_t i = 0; i < psInputs.size(); ++i) {
         const auto& in = psInputs[i];
-        if ((in.semantic == "SV_POSITION0" || in.semantic == "POSITION0" || in.semantic == "VPOS0") && !in.arraySize) {
+        if ((in.semantic == "SV_POSITION0" || (in.semantic == "POSITION0" && !positionVarying) || in.semantic == "VPOS0") && !in.arraySize) {
             Type from;
             from.cls = TypeClass::Numeric;
             from.scalar = Scalar::Float;
