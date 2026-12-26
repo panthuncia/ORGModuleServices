@@ -106,4 +106,17 @@ inline void ClearUavFloat(org::RecordingContext& context, const org::DeclaredVie
     context.Commands().ClearUavFloat(info, clear);
 }
 
+// Between ClearUavUint / ClearUavFloat and the dispatches that use what they cleared. RecordingContext::UavBarrier does not wait
+// for a clear: a clear has its own stage, and on Vulkan it is a transfer write.
+inline void UavClearBarrier(org::RecordingContext& context) {
+    rhi::GlobalBarrier barrier{};
+    barrier.beforeSync = rhi::ResourceSyncState::ClearUnorderedAccessView;
+    barrier.afterSync = rhi::ResourceSyncState::ComputeShading;
+    barrier.beforeAccess = rhi::ResourceAccessType::UnorderedAccessClear;
+    barrier.afterAccess = rhi::ResourceAccessType::UnorderedAccess;
+    rhi::BarrierBatch batch{};
+    batch.globals = {&barrier, 1};
+    context.Commands().Barriers(batch);
+}
+
 } // namespace org::modules::record
