@@ -121,8 +121,8 @@ struct DefaultModulePublicationService::State {
 		return pool;
 	}
 
-	// Checks the intent against the family, applies it to the family's image and submits the next version. Mutex held.
-	VersionHandle Submit(FamilyState& f, BufferIntent intent) {
+	// Throws when the intent does not fit the family.
+	static void Check(const FamilyState& f, const BufferIntent& intent) {
 		const uint64_t stride = f.desc.elementStride;
 		const auto fail = [&](const std::string& why) {
 			throw std::invalid_argument("Publication service: family '" + f.desc.name + "': " + why);
@@ -134,6 +134,11 @@ struct DefaultModulePublicationService::State {
 		for (const auto& write : intent.writes)
 			if (write.byteOffset > intent.elementCount * stride || write.bytes.size() > intent.elementCount * stride - write.byteOffset)
 				fail("a write ends past the version's elements");
+	}
+
+	// Applies a checked intent to the family's image and submits the next version. Mutex held.
+	VersionHandle Submit(FamilyState& f, BufferIntent intent) {
+		const uint64_t stride = f.desc.elementStride;
 		const uint64_t capacity = (std::max)(intent.capacity, f.desc.growth.Next(f.capacity, intent.elementCount));
 		Requests requests{ *graph };
 		Binding::ArtifactRequestResult result;
@@ -248,6 +253,7 @@ void DefaultModulePublicationService::Post(FamilyId family, BufferIntent intent)
 	std::scoped_lock lock(m_state->mutex);
 	auto& f = m_state->FamilyOf(family);
 	if (f.group != kNoGroup) throw std::invalid_argument("Publication service: family '" + f.desc.name + "' is in a group: post with PostGroup");
+	State::Check(f, intent);
 	f.pending.push_back(m_state->Submit(f, std::move(intent)));
 }
 
@@ -261,6 +267,8 @@ void DefaultModulePublicationService::PostGroup(GroupId group, std::vector<std::
 			throw std::invalid_argument("Publication service: group '" + g.name + "': family " + std::to_string(family) + " is not a member, or is named twice");
 	}
 	if (named.size() != g.members.size()) throw std::invalid_argument("Publication service: group '" + g.name + "': every family needs an intent");
+	// All of them before the first is applied, so a refused post leaves every family as it was.
+	for (const auto& [family, intent] : intents) State::Check(m_state->FamilyOf(family), intent);
 	std::vector<std::pair<FamilyId, VersionHandle>> batch;
 	for (auto& [family, intent] : intents) batch.emplace_back(family, m_state->Submit(m_state->FamilyOf(family), std::move(intent)));
 	g.batches.push_back(std::move(batch));

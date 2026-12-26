@@ -50,7 +50,8 @@ message rather than a silent miscompile:
 - Global variables: storage modifiers, type (scalar, vector, matrix, struct, `string`, resource or sampler with an optional
   template argument), array size, semantic or register, annotations, initializer. A small constant evaluator handles
   literals, `true`/`false`, brace lists, constructors such as `float3(...)`, unary and binary arithmetic and earlier
-  `static const` scalars; an initializer it cannot evaluate keeps its text. An array declared `[]` takes its size from it.
+  `static const` scalars; integers divide as HLSL's do. An initializer it cannot evaluate, or one nested more than 128 deep,
+  keeps its text. An array declared `[]` takes its size from it.
 - Functions, structs and classes (data members only), `cbuffer`/`tbuffer`, `typedef`.
 
 Input is the preprocessed text; a leftover `#` line is skipped, so raw source without macros also parses. The parser never
@@ -115,7 +116,9 @@ dedupes them.
    uniform arguments. Outputs and inputs are flattened with `[[vk::location(n)]]`: locations go to the vertex outputs in
    order (arrays take one per element), and each pixel input takes the location of the output whose semantic name and
    index range covers it, because Vulkan links stages by location where FX matched them by semantic. A pixel input no
-   output writes reads zero, with a warning. `COLORn` outputs become `SV_Targetn`.
+   output writes reads zero, with a warning. A vertex `POSITION` output is the position, and a pixel `POSITION` input the
+   fragment's, unless the vertex entry writes `SV_Position` too: then `POSITION` is an ordinary output. `COLORn` outputs become
+   `SV_Targetn`.
    Structs in structs are flattened with FXC's semantics: the members' own, or, when a struct (the parameter, return value or
    member) carries a semantic, that name with an index that counts up over all its members, one per array element or matrix
    register, whatever semantics they have themselves. The outermost struct with a semantic wins. An array of structs needs

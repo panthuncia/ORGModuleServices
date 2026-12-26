@@ -33,6 +33,8 @@ void RunSlot(ProgramSlot& slot) {
             slot.error = "its build returned nothing (the error logged above has the compiler's messages)";
     } catch (const std::exception& e) {
         slot.error = e.what();
+    } catch (...) {
+        slot.error = "its build threw something other than a std::exception";
     }
     slot.build = {};
     slot.done.store(true, std::memory_order_release);
@@ -80,14 +82,14 @@ void ReportProgramNotBuilt(const ProgramSlot& slot) {
 // the pool from the compile domain and that compile keeps a thread.
 class ProgramService::Pool {
 public:
-    explicit Pool(const ProgramService& service) {
+    explicit Pool(const ProgramService& owner) : service(owner) {
         auto& scheduler = *service.desc.scheduler;
         const auto plan = org::async::PlanWaitingPool(scheduler, service.desc.taskClass, service.desc.compileDomain, service.desc.fallback);
         active.assign(plan.lanes, 0);
         for (unsigned i = 0; i < plan.lanes; ++i) {
             auto name = std::format("{} {}", service.desc.laneName, i);
             org::async::LaneDesc lane{ name, plan.taskClass, org::async::TaskDispatch::Cpu,
-                [&service, name] { service.ReportError(std::format("the {} lane stopped: its task was refused or its work threw", name)); } };
+                [this, name] { service.ReportError(std::format("the {} lane stopped: its task was refused or its work threw", name)); } };
             lanes.push_back(std::make_unique<org::async::Lane>(scheduler, std::move(lane), [this, i] { Drain(i); }));
         }
         build::Log(ProgramLogLevel::Info, std::format("programs: {} builds run at once, on the {} threads", plan.lanes, plan.shared ? "compile domain's" : "fallback"));
@@ -135,10 +137,18 @@ private:
                 job = std::move(queue.front());
                 queue.pop_front();
             }
-            job();
+            // A job that throws must not stop the lane: the queued ones would wait for ever.
+            try {
+                job();
+            } catch (const std::exception& e) {
+                service.ReportError(std::format("a job on the programs pool threw: {}", e.what()));
+            } catch (...) {
+                service.ReportError("a job on the programs pool threw something other than a std::exception");
+            }
         }
     }
 
+    const ProgramService& service;
     std::mutex mutex;
     std::deque<std::function<void()>> queue;
     std::vector<char> active;  // a lane was woken and has not found the queue empty since
@@ -186,6 +196,16 @@ void ProgramService::Stop() {
     // A pool never made has nothing to stop.
     if (auto* made = pool.load(std::memory_order_acquire))
         made->Stop();
+    // The dropped builds end here, so nothing waits for them. No lane runs any more.
+    for (const auto& slot : inFlight) {
+        if (slot->done.load(std::memory_order_acquire))
+            continue;
+        slot->error = "the programs pool stopped before it was built";
+        slot->reported = true;
+        slot->build = {};
+        slot->done.store(true, std::memory_order_release);
+        slot->done.notify_all();
+    }
 }
 
 void ProgramService::ReportError(std::string_view message) const {

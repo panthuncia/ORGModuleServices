@@ -11,11 +11,15 @@ namespace org::async {
 
 namespace {
 
-// One of the graph's scopes. It counts its tasks, queued or running. Cancel drops those not yet started, and Wait returns
-// once every one has left. A task leaves when the scheduler drops it, run or not.
+// One of the graph's scopes. It counts its tasks, queued or running. Cancel drops those not yet started, delayed ones at once,
+// and Wait returns once every one has left. A task leaves when the scheduler drops it, run or not.
 class CountingScope final : public runtime::ITaskScope {
 public:
-    void Cancel() noexcept override { cancelled.store(true, std::memory_order_release); }
+    explicit CountingScope(Scope a_tasks) : tasks(std::move(a_tasks)) {}
+    void Cancel() noexcept override {
+        cancelled.store(true, std::memory_order_release);
+        tasks->Cancel();
+    }
     void Wait() override {
         for (auto value = pending.load(std::memory_order_acquire); value != 0; value = pending.load(std::memory_order_acquire))
             pending.wait(value);
@@ -32,15 +36,20 @@ public:
             pending.notify_all();
     }
 
+    const Scope tasks;  // the scheduler's scope its tasks run in, never waited on: Wait counts here
+
 private:
     std::atomic_bool cancelled{false};
     std::atomic<std::size_t> pending{0};
 };
 
-// A task's hold on its scope, released when the last copy of the task goes.
+// A task's work and its hold on its scope, released when the last copy of the task goes, run or not.
 struct ScopeTicket {
     std::shared_ptr<CountingScope> scope;
+    std::function<void()> work;
     ~ScopeTicket() {
+        // The work's captures go before its scope is left.
+        work = nullptr;
         if (scope)
             scope->Leave();
     }
@@ -67,7 +76,9 @@ public:
         });
     }
 
-    std::shared_ptr<runtime::ITaskScope> CreateScope(std::string_view) override { return std::make_shared<CountingScope>(); }
+    std::shared_ptr<runtime::ITaskScope> CreateScope(std::string_view a_name) override {
+        return std::make_shared<CountingScope>(scheduler.CreateScope(a_name));
+    }
 
     bool Submit(const std::shared_ptr<runtime::ITaskScope>& a_scope, runtime::TaskPriority a_priority, std::string_view a_name,
         std::function<void()>&& a_task) override {
@@ -87,15 +98,17 @@ private:
             return false;
         if (scope)
             scope->Enter();
+        const Scope tasks = scope ? scope->tasks : schedulerScope;
         auto ticket = std::make_shared<ScopeTicket>();
         ticket->scope = std::move(scope);
+        ticket->work = std::move(a_task);
         // The service outlives its tasks, so the task may point at its error callback.
         const auto* onTaskError = &desc.onTaskError;
-        PoolScheduler::Task task = [ticket, work = std::move(a_task), name = std::string(a_name), onTaskError](const TaskContext&) mutable {
+        PoolScheduler::Task task = [ticket = std::move(ticket), name = std::string(a_name), onTaskError](const TaskContext&) mutable {
             std::exception_ptr unreported;
             if (!ticket->scope || !ticket->scope->Cancelled()) {
                 try {
-                    work();
+                    ticket->work();
                 } catch (const std::exception& e) {
                     if (*onTaskError)
                         (*onTaskError)(name + " threw: " + e.what());
@@ -109,7 +122,7 @@ private:
                 }
             }
             // The work's captures go before its scope is left.
-            work = nullptr;
+            ticket->work = nullptr;
             ticket.reset();
             if (unreported)
                 std::rethrow_exception(unreported);
@@ -118,14 +131,14 @@ private:
         // Every other priority goes to Preparation, never to the blocking lane: blocking jobs may wait on locks the graph
         // holds, and a graph task queued behind them could deadlock a thread that waits for that task.
         if (critical && a_delay <= std::chrono::steady_clock::duration::zero())
-            return scheduler.DispatchFrameCritical(schedulerScope, a_name, std::move(task));
-        return scheduler.DispatchAfter(schedulerScope, (std::max)(a_delay, std::chrono::steady_clock::duration::zero()),
+            return scheduler.DispatchFrameCritical(tasks, a_name, std::move(task));
+        return scheduler.DispatchAfter(tasks, (std::max)(a_delay, std::chrono::steady_clock::duration::zero()),
             PoolScheduler::Preparation, a_name, std::move(task));
     }
 
     PoolScheduler& scheduler;
     SchedulerTaskServiceDesc desc;
-    Scope schedulerScope;  // every task's, never waited on
+    Scope schedulerScope;  // of the tasks without a scope, never waited on
 };
 
 } // namespace

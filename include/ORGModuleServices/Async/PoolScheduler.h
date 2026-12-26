@@ -97,7 +97,8 @@ public:
     virtual void ParallelFor(std::string_view a_name, std::size_t a_count, std::size_t a_grain,
         const std::function<void(std::size_t, std::size_t)>& a_body, LoopLimits a_limits) = 0;
 
-    // Any thread. Background jobs may use every worker while a_wide, else a quarter of them (at least one). For a host
+    // Any thread. Background jobs, those already queued included, may use every worker while a_wide, else a quarter of them (at
+    // least one; running jobs finish). For a host
     // whose frame work stops, such as a loading screen (cpu-scheduling.md, Q-2).
     virtual void SetBackgroundWide(bool a_wide) = 0;
     [[nodiscard]] virtual unsigned BackgroundLimit() const noexcept = 0;

@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstring>
 #include <string_view>
+#include <system_error>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -310,7 +312,9 @@ namespace
         std::size_t digits = semantic.size();
         while (digits > 0 && std::isdigit(static_cast<unsigned char>(semantic[digits - 1])))
             --digits;
-        const std::uint32_t index = digits < semantic.size() ? static_cast<std::uint32_t>(std::stoul(semantic.substr(digits))) : 0;
+        std::uint32_t index = 0;
+        if (std::from_chars(semantic.data() + digits, semantic.data() + semantic.size(), index).ec == std::errc::result_out_of_range)
+            return; // No input layout can name it.
         semantic.resize(digits);
         a_inputs.push_back({ std::move(semantic), index, a_variable.location });
     }

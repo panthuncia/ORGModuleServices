@@ -84,7 +84,7 @@ private:
 // another thread owns. When the compiles run in the pool's own domain, the pool takes at most half of that domain's workers
 // (org::async::PlanWaitingPool), so such a compile always has a thread.
 //
-// Owner thread: Queue, Collect, Pending, JoinSetup. Post and the slots' reads are for any thread.
+// Owner thread: Queue, Collect, Pending, JoinSetup, Stop. Post and the slots' reads are for any thread.
 class ProgramService {
 public:
     struct Desc {
@@ -124,7 +124,8 @@ public:
     // Whether programs can be built now.
     bool Available() const;
 
-    // Drops queued builds and waits for running ones. Teardown only, before the device goes.
+    // Owner thread. Drops queued builds, whose slots end as failed without a report, and waits for running ones. Teardown only,
+    // before the device goes.
     void Stop();
 
     // Owner thread. Posts build as a slot the next Collect checks. A refusal is reported. gates: Collect answers false while
