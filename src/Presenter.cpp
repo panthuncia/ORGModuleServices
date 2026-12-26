@@ -144,42 +144,72 @@ bool Presenter::Hdr10Usable(bool tenBitSource) {
 Presenter::Outcome Presenter::Resize(uint32_t bufferCount, uint32_t width, uint32_t height) {
     BT_ZONE_SCOPE("OMS.Present.Resize");
     if (Lost()) return Outcome::Lost;
+    m_bufferCount = bufferCount;
+    // Cleared once the images are made. The next present, or a Replace, then takes the window's size of that moment.
+    m_recreate = true;
     // A minimized window's surface has no size: the resize waits for the restore, whose present remakes the swap chain.
     if (!WindowDrawable()) {
-        m_bufferCount = bufferCount;
-        m_recreate = true;
         Log(LogLevel::Info, std::format("the swap chain resize to {}x{} waits for the window to have a client area", width, height));
         return Outcome::Deferred;
     }
+    // Replace has yet to make one.
+    if (!m_swapchain) return Outcome::Deferred;
     if (!WaitPresents()) return Outcome::Lost;
     const rhi::Result resized = m_swapchain->ResizeBuffers(bufferCount, width, height, m_format, 0);
-    // Minimized since the check above: the images are as they were.
-    if (resized == rhi::Result::PresentOccluded) {
-        m_bufferCount = bufferCount;
-        m_recreate = true;
-        return Outcome::Deferred;
+    if (resized != rhi::Result::Ok) {
+        const Outcome outcome = NotMade(resized, m_swapchain->ColorSpace());
+        if (outcome == Outcome::Failed)
+            Fatal(std::format("the swap chain could not be resized to {}x{} with {} images (BasicRHI result {})", width, height, bufferCount, static_cast<int>(resized)));
+        return outcome;
     }
-    if (resized != rhi::Result::Ok)
-        Fatal(std::format("the swap chain could not be resized to {}x{} with {} images", width, height, bufferCount));
-    m_bufferCount = bufferCount;
     m_width = width;
     m_height = height;
     // Vulkan makes the images at the surface's size, which can differ from the size asked for.
     m_swapchain->Extent(m_width, m_height);
     // The resize remade the images, so a mode change reported before it is served.
     m_recreate = false;
+    ++m_remakes;
     Log(LogLevel::Info, std::format("swap chain resized to {}x{}", m_width, m_height));
     return Outcome::Done;
 }
 
-void Presenter::Recreate() {
+Presenter::Outcome Presenter::Recreate() {
     uint32_t width = m_width, height = m_height;
     (void)ClientSize(m_desc.window, width, height);
-    (void)Resize(m_bufferCount, width, height);
+    return Resize(m_bufferCount, width, height);
+}
+
+// What a create or a resize that failed with `result` means for the host.
+Presenter::Outcome Presenter::NotMade(rhi::Result result, rhi::SwapchainColorSpace colorSpace) const {
+    switch (result) {
+    case rhi::Result::Unsupported:
+        // Every output takes SDR, so there it has another cause.
+        return colorSpace == rhi::SwapchainColorSpace::SrgbNonlinear ? Outcome::Failed : Outcome::ColorSpaceLost;
+    case rhi::Result::PresentationLost:
+        return Outcome::SurfaceLost;
+    // Minimized since the caller looked, or the surface changed between reading its size and making the images.
+    case rhi::Result::PresentOccluded:
+    case rhi::Result::ModeChanged:
+        return Outcome::Deferred;
+    case rhi::Result::DeviceLost:
+    case rhi::Result::DeviceRemoved:
+    case rhi::Result::DeviceHung:
+        return Outcome::Failed;
+    default:
+        // Drivers answer a create that names a size the window no longer has with errors of their own.
+        return WindowDrawable() ? Outcome::Failed : Outcome::Deferred;
+    }
 }
 
 Presenter::Outcome Presenter::Replace(const rhi::SwapchainDesc& desc, std::optional<bool> layerVsync, const std::function<void()>& tornDown, rhi::Result* created) {
     if (Lost()) return Outcome::Lost;
+    // Asked before the old swap chain goes: a minimized Vulkan window can have no new one.
+    if (!WindowDrawable()) {
+        Log(LogLevel::Info, "the swap chain's replacement waits for the window to have a client area");
+        return Outcome::Deferred;
+    }
+    // A resize that waited for the window is served by this swap chain.
+    if (m_recreate) (void)ClientSize(m_desc.window, m_width, m_height);
     m_swapchain.Reset();
     if (tornDown) tornDown();
     rhi::SwapchainDesc made = desc;
@@ -190,9 +220,22 @@ Presenter::Outcome Presenter::Replace(const rhi::SwapchainDesc& desc, std::optio
     made.bufferCount = m_bufferCount;
     const rhi::Result result = m_desc.device.CreateSwapchain(made, m_swapchain);
     if (created) *created = result;
-    if (result != rhi::Result::Ok || !m_swapchain) return Outcome::Failed;
+    if (result != rhi::Result::Ok || !m_swapchain) {
+        m_swapchain.Reset();
+        const Outcome outcome = NotMade(result, desc.colorSpace);
+        if (outcome == Outcome::SurfaceLost || outcome == Outcome::Deferred) {
+            Log(LogLevel::Warning, std::format("the window changed while its swap chain was made (BasicRHI result {}); it is made again at the next present",
+                static_cast<int>(result)));
+            // Each try makes a surface of its own.
+            return Outcome::Deferred;
+        }
+        return outcome;
+    }
+    // Vulkan makes the images at the surface's size.
+    m_swapchain->Extent(m_width, m_height);
     // A fresh swap chain has no mode change pending.
     m_recreate = false;
+    ++m_remakes;
     m_layerVsync = layerVsync;
     return Outcome::Done;
 }
@@ -201,7 +244,15 @@ Presenter::Outcome Presenter::Present(Resource* source, std::shared_ptr<const vo
     if (Lost()) return Outcome::Lost;
     // A minimized window shows nothing. A pending recreate stays pending until the window has a client area again.
     if (!WindowDrawable()) return Outcome::Skipped;
-    if (std::exchange(m_recreate, false)) Recreate();
+    // No swap chain: Replace has yet to make one.
+    if (!m_swapchain) return Outcome::Skipped;
+    const auto remade = [&]() -> std::optional<Outcome> {
+        const Outcome outcome = Recreate();
+        if (outcome == Outcome::Done) return std::nullopt;
+        return outcome == Outcome::Deferred ? Outcome::Skipped : outcome;
+    };
+    if (m_recreate)
+        if (const auto stop = remade()) return *stop;
     if (!source) return Outcome::Skipped;
     const uint32_t slot = static_cast<uint32_t>(m_presents % kSlots);
     bool slotLost = false;
@@ -226,12 +277,11 @@ Presenter::Outcome Presenter::Present(Resource* source, std::shared_ptr<const vo
         }
     }
     // Out of date at the acquire: there is no image to copy into, and copying into the last one would touch what the display holds.
-    if (m_swapchain->ImageStatus() == rhi::Result::ModeChanged) {
-        Recreate();
-        if (m_swapchain->ImageStatus() == rhi::Result::ModeChanged) {
-            m_recreate = true;
-            return Outcome::Skipped;
-        }
+    if (m_swapchain->ImageStatus() == rhi::Result::ModeChanged)
+        if (const auto stop = remade()) return *stop;
+    if (const rhi::Result status = m_swapchain->ImageStatus(); status == rhi::Result::ModeChanged || status == rhi::Result::PresentationLost) {
+        m_recreate = true;
+        return status == rhi::Result::ModeChanged ? Outcome::Skipped : Outcome::SurfaceLost;
     }
     const uint32_t index = m_swapchain->CurrentImageIndex();
     const rhi::ResourceHandle target = m_swapchain->Image(index);
