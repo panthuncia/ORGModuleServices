@@ -825,7 +825,7 @@ struct StateGraph<Binding>::Impl : std::enable_shared_from_this<typename StateGr
     std::priority_queue<RetryEntry, std::vector<RetryEntry>, std::greater<>> retries;
 	tbb::concurrent_queue<GpuSignal> gpuSignals;
     std::deque<ArtifactKey> gpuRecovery;
-	// GPU work of versions that left their address's cursor at UploadSubmitted.
+	// GPU work of versions that left their address's cursor before it ended.
 	struct ArchivedGpuWait {
 		StoredVersionKey version;
 		std::shared_ptr<const GpuSubmissionSet> token;
@@ -1486,7 +1486,8 @@ struct StateGraph<Binding>::Impl : std::enable_shared_from_this<typename StateGr
         const auto archived = versions.find(version);
         // Reclaimed, built again, or published before its work was done.
         if (archived == versions.end() || archived->second.gpuSubmissions != token ||
-            archived->second.readiness != ArtifactReadiness::UploadSubmitted) return;
+            (archived->second.readiness != ArtifactReadiness::UploadSubmitted &&
+             archived->second.readiness != ArtifactReadiness::CpuReady)) return;
         archived->second.readiness = reached;
         if (reached == ArtifactReadiness::Failed) ++stats.failed;
         MarkViewDirty(version.address);
@@ -1958,6 +1959,18 @@ struct StateGraph<Binding>::Impl : std::enable_shared_from_this<typename StateGr
         return message;
     }
 
+    // The cursor fails, the version it produced does not: the archive keeps that as it is and follows its GPU work. Without the
+    // payload, no later StoreVersion of the cursor writes the failure over the archived version.
+    void LeaveProducedVersion(Node& node) {
+        if (node.waitingGpuSubmissions) {
+            AwaitArchivedGpu({ node.key, node.producedRevision, node.versionGeneration }, node.waitingGpuSubmissions);
+            node.waitingGpuSubmissions.reset();
+            if (stats.gpuWaiting) --stats.gpuWaiting;
+        }
+        node.gpuSubmissions.reset();
+        node.payload = {};
+    }
+
     void FailCycle(const std::vector<ArtifactKey>& cycle) {
         const auto error = "dependency cycle: " + CycleString(cycle);
         std::unordered_set<ArtifactKey, typename ArtifactKey::Hasher> unique;
@@ -1970,11 +1983,12 @@ struct StateGraph<Binding>::Impl : std::enable_shared_from_this<typename StateGr
             found->second.terminalFailure = true;
             ++found->second.generation;
             found->second.retryAt.reset();
+            const bool produced = found->second.producedRevision != 0;
+            if (produced) LeaveProducedVersion(found->second);
             SetState(found->second, ArtifactReadiness::Failed);
             ++stats.failed;
             failed.push_back(key);
-            // The archive keeps a version that was produced, as it is: only one that never was ends here.
-            if (found->second.producedRevision == 0) propagatedReady.push_back(MakeSnapshot(found->second));
+            if (!produced) propagatedReady.push_back(MakeSnapshot(found->second));
             WakeWaiters(key);
         }
         ++stats.cycles;
@@ -2339,78 +2353,66 @@ struct StateGraph<Binding>::Impl : std::enable_shared_from_this<typename StateGr
         return PromoteSuccessor(node);
     }
 
-    void WakeWaiter(const ArtifactKey& key, const ArtifactKey& waiter, bool waitingOnly) {
-            const auto nodeFound = nodes.find(waiter);
-            if (nodeFound == nodes.end()) return;
-            auto& node = nodeFound->second;
-            if (waitingOnly) {
-                QueueNode(node);
-                return;
-            }
+    // Whether this Latest edge selects a newer version than the one `node` was built from. The only place that decides it, for
+    // wakes and completions alike: a consumer that was built, or is being built, sees a dependency advance through this alone.
+    // While it is being built it has captured nothing yet, so every version its edge selects counts.
+    bool LatestEdgeAdvanced(const Node& node, const ArtifactRequirement& requirement) const {
+        if (requirement.invalidation != DependencyInvalidationPolicy::Latest) return false;
+        if (requirement.policy == DependencyPolicy::AnyOf ||
+            requirement.policy == DependencyPolicy::FallbackAllowed) {
+            const auto chosen = std::ranges::find_if(node.requestedRequirements,
+                [&](const ArtifactRequirement& candidate) {
+                    return candidate.policy == requirement.policy &&
+                        candidate.alternativeGroup == requirement.alternativeGroup &&
+                        RequirementSatisfied(candidate);
+                });
+            if (chosen == node.requestedRequirements.end() || chosen->key != requirement.key) return false;
+        }
+        ArtifactSnapshot currentSnapshot;
+        const auto* selected = SelectSnapshot(requirement, currentSnapshot);
+        if (!selected || !Satisfies(selected->readiness, requirement.requiredReadiness)) return false;
+        // Not newer: the captured version itself, or an older one that is selected because the captured one failed since.
+        const auto advancedPast = [&](std::uint64_t revision, std::uint64_t generation) {
+            return selected->revision > revision || selected->generation > generation;
+        };
+        if (!node.resolvedDependencyIndex.empty()) {
+            const auto captured = node.resolvedDependencyIndex.find(requirement.key);
+            return captured == node.resolvedDependencyIndex.end() ||
+                advancedPast(captured->second.first, captured->second.second);
+        }
+        const auto captured = std::ranges::find(node.resolvedDependencies, requirement.key, &ArtifactSnapshot::key);
+        return captured == node.resolvedDependencies.end() || advancedPast(captured->revision, captured->generation);
+    }
 
-            bool keyIsSelected = false;
-            DependencyInvalidationPolicy invalidation = DependencyInvalidationPolicy::Latest;
-			const ArtifactRequirement* selectedRequirement = nullptr;
-			if (!node.requestedRequirementIndex.empty()) {
-				if (const auto indexed = node.requestedRequirementIndex.find(key);
-					indexed != node.requestedRequirementIndex.end())
-					selectedRequirement = std::addressof(
-						node.requestedRequirements[indexed->second]);
-			} else {
-				const auto found = std::ranges::find(node.requestedRequirements, key,
-					&ArtifactRequirement::key);
-				if (found != node.requestedRequirements.end())
-					selectedRequirement = std::addressof(*found);
-			}
-			if (selectedRequirement) {
-				const auto& requirement = *selectedRequirement;
-                invalidation = requirement.invalidation;
-                if (requirement.policy == DependencyPolicy::AnyOf ||
-                    requirement.policy == DependencyPolicy::FallbackAllowed) {
-                    for (const auto& candidate : node.requestedRequirements) {
-                        if (candidate.policy == requirement.policy &&
-                            candidate.alternativeGroup == requirement.alternativeGroup &&
-                            RequirementSatisfied(candidate)) {
-                            keyIsSelected = candidate.key == key;
-                            break;
-                        }
-                    }
-                } else {
-                    keyIsSelected = RequirementSatisfied(requirement);
+    // `evaluate` is false when this pass has evaluated the consumer's whole closure already. That covers a consumer that waits to
+    // be built. One that was built, or is being built, looks at the edge that wakes it, so it does so for every wake.
+    void WakeWaiter(const ArtifactKey& key, const ArtifactKey& waiter, bool waitingOnly, bool evaluate) {
+        const auto nodeFound = nodes.find(waiter);
+        if (nodeFound == nodes.end()) return;
+        auto& node = nodeFound->second;
+        const bool completedConsumer =
+            node.state == ArtifactReadiness::GpuReady ||
+            node.state == ArtifactReadiness::Published ||
+            node.state == ArtifactReadiness::UploadSubmitted;
+        if (!waitingOnly && (completedConsumer || node.buildAttempted)) {
+            const ArtifactRequirement* requirement = nullptr;
+            if (!node.requestedRequirementIndex.empty()) {
+                if (const auto indexed = node.requestedRequirementIndex.find(key);
+                    indexed != node.requestedRequirementIndex.end())
+                    requirement = std::addressof(node.requestedRequirements[indexed->second]);
+            } else if (const auto found = std::ranges::find(node.requestedRequirements, key, &ArtifactRequirement::key);
+                found != node.requestedRequirements.end()) {
+                requirement = std::addressof(*found);
+            }
+            if (requirement && LatestEdgeAdvanced(node, *requirement)) {
+                if (completedConsumer) {
+                    QueueLatestSuccessor(node);
+                    return;
                 }
-            }
-
-            const auto current = nodes.find(key);
-			bool exactSelectionAlreadyUsed = false;
-			if (current != nodes.end()) {
-				if (!node.resolvedDependencyIndex.empty()) {
-					const auto captured = node.resolvedDependencyIndex.find(key);
-					exactSelectionAlreadyUsed = captured != node.resolvedDependencyIndex.end() &&
-						captured->second.first == current->second.producedRevision &&
-						captured->second.second == current->second.versionGeneration;
-				} else {
-					exactSelectionAlreadyUsed = std::ranges::any_of(node.resolvedDependencies,
-						[&](const ArtifactSnapshot& dependency) {
-							return dependency.key == key &&
-								dependency.revision == current->second.producedRevision &&
-								dependency.generation == current->second.versionGeneration;
-						});
-				}
-			}
-            const bool completedConsumer =
-                node.state == ArtifactReadiness::GpuReady ||
-                node.state == ArtifactReadiness::Published ||
-                node.state == ArtifactReadiness::UploadSubmitted;
-            if (completedConsumer && keyIsSelected && !exactSelectionAlreadyUsed &&
-                invalidation == DependencyInvalidationPolicy::Latest) {
-                QueueLatestSuccessor(node);
-                return;
-            }
-            if (node.buildAttempted && keyIsSelected && !exactSelectionAlreadyUsed &&
-                invalidation == DependencyInvalidationPolicy::Latest) {
                 node.latestSuccessorNeeded = true;
             }
-            QueueNode(node);
+        }
+        if (evaluate) QueueNode(node);
     }
 
     void WakeWaiters(const ArtifactKey& key, bool waitingOnly = false) {
@@ -2727,6 +2729,11 @@ struct StateGraph<Binding>::Impl : std::enable_shared_from_this<typename StateGr
 							});
 					});
 				RebuildResolvedDependencyIndex(node);
+				// Wakes during the build could not know what it captured. Now that is known.
+				node.latestSuccessorNeeded = node.latestSuccessorNeeded &&
+					std::ranges::any_of(node.requestedRequirements, [&](const ArtifactRequirement& requirement) {
+						return LatestEdgeAdvanced(node, requirement);
+					});
 			} else if (!completion.dependencies.empty()) {
 				deferredSnapshotRelease.push_back(std::move(completion.dependencies));
 			}
@@ -3287,7 +3294,9 @@ struct StateGraph<Binding>::Impl : std::enable_shared_from_this<typename StateGr
                 StoreVersion(node);
                 ready.push_back(MakeSnapshot(node));
                 WakeWaiters(node.key);
-                PromoteSuccessor(node);
+                // Still needed here when the submission and its end are seen in one pass.
+                if (node.latestSuccessorNeeded) QueueLatestSuccessor(node);
+                else PromoteSuccessor(node);
                 if (stats.gpuWaiting) --stats.gpuWaiting;
             }
 			recordApplyPhase("apply_gpu");
@@ -3384,10 +3393,10 @@ struct StateGraph<Binding>::Impl : std::enable_shared_from_this<typename StateGr
 					// mutation slice, evaluating that consumer once observes all of them.
 					// Re-running QueueNode for every edge made scene/manifests repeatedly
 					// scan the same closure while holding the graph mutex.
-					if (!wake.waitingOnly && !evaluatedWaiters.insert(consumer).second && !wake.afterEvaluation) continue;
+					const bool evaluate = wake.waitingOnly || evaluatedWaiters.insert(consumer).second || wake.afterEvaluation;
 					const auto wakeStarted = drainTrace
 						? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-					WakeWaiter(wake.dependency, consumer, wake.waitingOnly);
+					WakeWaiter(wake.dependency, consumer, wake.waitingOnly, evaluate);
 					if (drainTrace) {
 						const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
 							std::chrono::steady_clock::now() - wakeStarted).count();
