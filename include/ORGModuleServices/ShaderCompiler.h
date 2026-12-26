@@ -79,6 +79,9 @@ struct ShaderCompileRequest {
     // Set once the requester no longer needs the result. A queued compile whose requesters all set theirs does not run, and completes
     // with an artifact that has no binary. Null: the result is always needed.
     std::shared_ptr<const std::atomic<bool>> abandoned;
+    // The compile replaces a result still in use (a reload's), so it goes to the background submitter (Configure). A request without
+    // this for the same result moves it ahead.
+    bool background{};
 };
 
 struct ShaderArtifact {
@@ -131,17 +134,18 @@ public:
     // Synchronous: blocks on CompileAsync. Never call it from a thread the configured submitter needs in order to run
     // the compile (for example the thread that drains a manual queue).
     ShaderArtifact Compile(ShaderCompileRequest request);
-    // Synchronous, on the calling thread: a compile this call starts runs here, not through the submitter. One already in
-    // flight for the same key is waited for. For a host thread that should not hand its work to the configured submitter.
+    // Synchronous, on the calling thread: a compile this call starts runs here, not through the submitter, and so does one
+    // still queued for the same key. One already running is waited for. For a host thread that should not hand its work to the configured submitter.
     ShaderArtifact CompileHere(ShaderCompileRequest request);
     // DXC's preprocessor (-P) over the request, on the calling thread: the text a host scans before it compiles (named
     // slots, ShaderSlots.h). Neither the store nor the memory cache takes part, and includes are read from disk through the
     // request's include directories and prefixes. Fails, with diagnostics, without a compiler.
     ShaderPreprocessOutput Preprocess(const ShaderCompileRequest& request);
-    // Installs the executor every compile is submitted to; empty (the default) refuses every compile.
+    // Installs the executor every compile is submitted to; empty (the default) refuses every compile. background: the one for
+    // requests marked background; empty: the same one.
     // Setup: call before the compiler is shared with other threads. Requests submitted earlier keep their executor.
     // Queued compiles keep the compiler's internals alive, so destroying the ShaderCompiler before they run is safe.
-    void Configure(Submit submit);
+    void Configure(Submit submit, Submit background = {});
     // Looks at every result with a binary before it is returned: one just compiled and one from the store. A memory-cache hit
     // was looked at when it was made. Runs on the compile's thread with no lock held. request is what DXC compiled: after a
     // transform, the rewritten source and no transform. The inspector may compile a changed request with CompileHere, for

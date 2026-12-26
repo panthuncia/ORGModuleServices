@@ -67,18 +67,19 @@ void KindOrder() {
     // The first submit takes the only foreground runner, which waits in the dispatch list until the test steps it.
     pump.Submit(BuildKind::Pipeline, [&] { order += 'P'; });
     pump.Submit(BuildKind::Background, [&] { order += 'B'; });
+    pump.Submit(BuildKind::Reload, [&] { order += 'R'; });
     pump.Submit(BuildKind::Stage, [&] { order += 'S'; });
     pump.Submit(BuildKind::Pipeline, [&] { order += 'p'; });
     // One foreground runner and one background runner: no more than the widths.
     CHECK(manual.Waiting(BuildPool::Foreground) == 1);
     CHECK(manual.Waiting(BuildPool::Background) == 1);
     manual.Drain();
-    // Stages before pipelines before background builds, whichever runner takes them.
-    CHECK(order == "SPpB");
+    // Stages, pipelines, a reload's work, then background builds, whichever runner takes them.
+    CHECK(order == "SPpRB");
     CHECK(manual.runs.empty());
     const auto stats = pump.TakeStats();
-    CHECK(stats.kinds[0].tasks == 1 && stats.kinds[1].tasks == 2 && stats.kinds[2].tasks == 1);
-    CHECK(stats.deepest == 4);
+    CHECK(stats.kinds[0].tasks == 1 && stats.kinds[1].tasks == 2 && stats.kinds[2].tasks == 1 && stats.kinds[3].tasks == 1);
+    CHECK(stats.deepest == 5);
     CHECK(stats.width == 1 && stats.backgroundWidth == 1);
     // Taken: the next take is empty.
     CHECK(pump.TakeStats().kinds[1].tasks == 0);
@@ -93,12 +94,15 @@ void ForegroundSkipsBackground() {
     CHECK(manual.runs.empty());
     pump.Submit(BuildKind::Stage, [&] { ++ran; });
     manual.Drain();
-    // The foreground runner never takes a background build.
+    // The foreground runner never takes a background build, but it does take a reload's work.
     CHECK(ran == 1);
+    pump.Submit(BuildKind::Reload, [&] { ++ran; });
+    manual.Drain();
+    CHECK(ran == 2);
     manual.backgroundWidth = 1;
     pump.Submit(BuildKind::Background, [&] { ++ran; });
     manual.Drain();
-    CHECK(ran == 3);
+    CHECK(ran == 4);
 }
 
 void Widths() {
@@ -193,7 +197,7 @@ void Threads() {
             .recordStats = {} });
         constexpr int kTasks = 200;
         for (int i = 0; i < kTasks; ++i) {
-            pump.Submit(static_cast<BuildKind>(i % 3), [&] {
+            pump.Submit(static_cast<BuildKind>(i % kBuildKinds), [&] {
                 const int now = ++running;
                 for (int p = peak.load(); now > p && !peak.compare_exchange_weak(p, now);) {
                 }

@@ -14,15 +14,16 @@
 
 namespace org::async {
 
-/** @brief What a build task is. Queued stages run first, then pipeline builds, then background builds. */
+/** @brief What a build task is. Queued stages run first, then pipeline builds, then a reload's work, then background builds. */
 enum class BuildKind : std::uint8_t {
     Stage,       // a shader stage: a disk cache lookup, else a compile
     Pipeline,    // a pipeline build from ready stages
+    Reload,      // a stage or pipeline built again by a shader reload, whose old one is still in use
     Background,  // a build nothing waits for yet (BackgroundBuild)
 };
-inline constexpr std::size_t kBuildKinds = 3;
+inline constexpr std::size_t kBuildKinds = 4;
 
-/** @brief The two runner pools: foreground runners take stages and pipeline builds, background runners every kind. */
+/** @brief The two runner pools: foreground runners take every kind but Background, background runners every kind. */
 enum class BuildPool : std::uint8_t {
     Foreground,
     Background,
@@ -46,7 +47,7 @@ struct BuildPumpStats {
 };
 
 /**
- * @brief The foreground builds: the stages and pipeline builds something waits for (every kind but BuildKind::Background). A batch
+ * @brief The foreground builds: the ones something waits for (every kind but BuildKind::Background). A batch
  * starts when one is queued with none in flight and ends when the last finishes. total and finished count the batch's tasks.
  */
 struct ForegroundBuildProgress {
@@ -59,7 +60,8 @@ struct ForegroundBuildProgress {
 /**
  * @brief A lock-free, width-limited pump for shader compiles and pipeline builds onto two runner pools of the host's scheduler.
  *
- * Tasks queue without bound. Foreground runners, at most width(Foreground) at once, take shader stages and pipeline builds.
+ * Tasks queue without bound. Foreground runners, at most width(Foreground) at once, take shader stages, pipeline builds and
+ * reloads' work.
  * Background runners, at most width(Background) at once, take every kind, background builds last. A compile can block in the
  * compiler for seconds, so the widths keep workers free for the host's other jobs; the host widens Background while nothing else
  * needs the workers (no frame renders, or foreground builds are queued, GetForegroundBuildProgress) and narrows it otherwise.
@@ -67,7 +69,8 @@ struct ForegroundBuildProgress {
  * once its count reads zero, then looks once more, so a push that found every slot taken is never left without a runner.
  *
  * Shader stages run before queued pipeline builds. A stage is mostly a disk cache hit of a few milliseconds, and a pipeline build
- * can take a hundred; a stage behind a load's builds would hold its pipeline, and what draws with it, for seconds. Background
+ * can take a hundred; a stage behind a load's builds would hold its pipeline, and what draws with it, for seconds. A reload can
+ * queue thousands of compiles of seconds each, and what they replace still draws, so a pipeline that is missing goes first. Background
  * builds run last: a cold startup can queue over a thousand of them, and builds something waits for must not queue behind them.
  *
  * Nothing waits for a task; a task that throws is ignored (tasks report failures through their own results). Submit is safe from
@@ -125,7 +128,7 @@ private:
 
     Host m_host;
     std::array<InboxQueue<Item>, kBuildKinds> m_tasks;  // BuildKind order: stages first; runners never spin on each other
-    // Tasks queued: all kinds, and the foreground runners' (stages and pipeline builds). A pop may precede its push's count, so these
+    // Tasks queued: all kinds, and the foreground runners' (all but background builds). A pop may precede its push's count, so these
     // can read below zero for a moment.
     std::atomic<std::int64_t> m_queued{ 0 }, m_foregroundQueued{ 0 };
     Pool m_foreground{ BuildPool::Foreground };

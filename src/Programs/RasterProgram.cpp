@@ -157,6 +157,7 @@ LiveRebuild RebuildRaster(std::weak_ptr<const RasterProgram> weakProgram, rhi::D
             return done({ .error = compiler ? std::format("missing shader source for {}", stages.label) : std::string("no runtime shader compiler") });
         auto vertexCompile = StageRequest(vertexPath, *vertexSource, stages.vertexEntry, L"vs_6_6", stages);
         vertexCompile.abandoned = request.superseded;
+        vertexCompile.background = true;
         // A memory-cache hit completes inline on this thread.
         (void)compiler->CompileAsync(std::move(vertexCompile),
             [compiler, weakProgram, device, state, stages, request, done, pixelPath, pixelSource](const ShaderArtifact& vertex) {
@@ -167,6 +168,7 @@ LiveRebuild RebuildRaster(std::weak_ptr<const RasterProgram> weakProgram, rhi::D
                                       vertex.diagnostics.substr(0, 2000)) });
                 auto pixelCompile = StageRequest(pixelPath, *pixelSource, stages.pixelEntry, L"ps_6_6", stages);
                 pixelCompile.abandoned = request.superseded;
+                pixelCompile.background = true;
                 (void)compiler->CompileAsync(std::move(pixelCompile),
                     [weakProgram, device, state, stages, request, done, vertexBinary = vertex.binary](const ShaderArtifact& pixel) {
                         if (request.Superseded())

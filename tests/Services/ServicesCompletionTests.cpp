@@ -718,6 +718,45 @@ void ShaderAbandonedCompileDoesNotRun() {
     executor.Drain();
     CHECK(again.get().diagnostics != why);
 }
+
+// A reload's compiles go to the background submitter. One that something needs now does not wait there.
+void ShaderBackgroundCompileMovesAhead() {
+    ManualExecutor executor, background;
+    org::services::ShaderCompiler compiler({}, CompilerDirectory());
+    compiler.Configure(executor.Submitter(), background.Submitter());
+    const auto reload = [](int permutation) {
+        auto request = ShaderRequest(kShader, permutation);
+        request.background = true;
+        return request;
+    };
+    int calls = 0;
+    const auto count = [&](const org::services::ShaderArtifact&) { ++calls; };
+    const auto behind = compiler.CompileAsync(reload(600), count);
+    CHECK(executor.Pending() == 0); CHECK(background.Pending() == 1);
+    // Another reload's request leaves it there. One that needs it queues it ahead, once.
+    (void)compiler.CompileAsync(reload(600), count);
+    CHECK(executor.Pending() == 0);
+    const auto needed = compiler.CompileAsync(ShaderRequest(kShader, 600), count);
+    (void)compiler.CompileAsync(ShaderRequest(kShader, 600), count);
+    CHECK(executor.Pending() == 1); CHECK(background.Pending() == 1);
+    executor.Drain();
+    CHECK(IsReady(behind)); CHECK(IsReady(needed)); CHECK(calls == 4);
+    // Its first task finds it done.
+    background.Drain();
+    CHECK(calls == 4);
+    // A caller that compiles on its own thread takes a queued one, whichever submitter has it.
+    const auto queued = compiler.CompileAsync(reload(601), count);
+    CHECK(static_cast<bool>(compiler.CompileHere(ShaderRequest(kShader, 601))) == shaderCompilesSucceed);
+    CHECK(IsReady(queued)); CHECK(calls == 5);
+    background.Drain();
+    CHECK(calls == 5);
+    // Without a background submitter the one submitter takes both.
+    compiler.Configure(executor.Submitter());
+    const auto single = compiler.CompileAsync(reload(602));
+    CHECK(executor.Pending() == 1);
+    executor.Drain();
+    CHECK(IsReady(single));
+}
 #endif
 
 struct Test { const char* name; void (*run)(); };
@@ -737,6 +776,7 @@ int main() {
 #if defined(ORG_MODULE_SERVICES_HAS_DXC)
         { "ShaderDefaultUnchanged", ShaderDefaultUnchanged },
         { "ShaderAbandonedCompileDoesNotRun", ShaderAbandonedCompileDoesNotRun },
+        { "ShaderBackgroundCompileMovesAhead", ShaderBackgroundCompileMovesAhead },
         { "ShaderCallbacksThroughManualQueue", ShaderCallbacksThroughManualQueue },
         { "ShaderFailureReachesCallbacks", ShaderFailureReachesCallbacks },
         { "ShaderCallbackReentersWithoutDeadlock", ShaderCallbackReentersWithoutDeadlock },

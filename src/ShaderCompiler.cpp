@@ -30,6 +30,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 namespace org::services {
 namespace {
@@ -498,6 +499,13 @@ public:
     ComPtr<IDxcUtils> utils_;
     ComPtr<IDxcCompiler3> compiler_;
     struct Flight : detail::CompletionFlight<ShaderArtifact> {
+        // The compile, for the thread that sets taken. A queued flight can have two tasks, or a caller that runs it itself: the first
+        // to take it runs it.
+        ShaderCompileRequest request;
+        std::vector<std::byte> source;
+        std::atomic<bool> taken{ false };
+        // Under mutex_: whether it is queued with the background submitter only.
+        bool background{};
         // Under mutex_: whether a requester always needs the result, and the other requesters' flags.
         bool needed{};
         std::vector<std::shared_ptr<const std::atomic<bool>>> abandoned;
@@ -516,8 +524,11 @@ public:
         return true;
     }
 
-    // A compile task's body: on the submitter's thread (or the default thread).
-    void RunFlight(const std::shared_ptr<Flight>& flight, ShaderCompileRequest request, std::vector<std::byte> source, uint64_t key) {
+    // A compile task's body: on the submitter's thread, or the caller's (CompileHere). Nothing when another thread took the flight.
+    void RunFlight(const std::shared_ptr<Flight>& flight, uint64_t key) {
+        if (flight->taken.exchange(true, std::memory_order_acq_rel)) return;
+        auto request = std::move(flight->request);
+        auto source = std::move(flight->source);
         const auto format = request.format;
         if (TakeAbandoned(flight, key)) return FinishFlight(flight, key, ShaderArtifact{ key, format, {}, "the compile was abandoned before it ran" }, {});
         ShaderArtifact result;
@@ -544,6 +555,7 @@ public:
     std::unordered_map<uint64_t, ShaderArtifact> memory_;
     std::unordered_map<uint64_t, std::shared_ptr<Flight>> flights_;
     Submit submit_;
+    Submit background_;
     Inspector inspector_;
 };
 
@@ -619,6 +631,7 @@ std::shared_future<ShaderArtifact> ShaderCompiler::Start(ShaderCompileRequest re
     std::optional<ShaderArtifact> hit;
     std::shared_ptr<Impl::Flight> flight;
     Submit submit;
+    const auto format = request.format;
     bool owner = false;
     {
         std::scoped_lock lock(impl_->mutex_);
@@ -627,11 +640,18 @@ std::shared_future<ShaderArtifact> ShaderCompiler::Start(ShaderCompileRequest re
         } else if (auto inFlight = impl_->flights_.find(key); inFlight != impl_->flights_.end()) {
             flight = inFlight->second;
             flight->Join(request.abandoned);
+            // Queued behind a reload, but needed now: queued again, ahead.
+            if (!request.background && std::exchange(flight->background, false)) submit = impl_->submit_;
         } else {
             flight = std::make_shared<Impl::Flight>();
             flight->Join(request.abandoned);
+            flight->background = request.background && impl_->background_;
+            submit = flight->background ? impl_->background_ : impl_->submit_;
+            // The caller's source ends with this call.
+            flight->source.assign(request.source.begin(), request.source.end());
+            flight->request = std::move(request);
+            flight->request.source = {};
             impl_->flights_.emplace(key, flight);
-            submit = impl_->submit_;
             owner = true;
         }
     }
@@ -644,21 +664,21 @@ std::shared_future<ShaderArtifact> ShaderCompiler::Start(ShaderCompileRequest re
     // is then invoked here, on its own thread.
     flight->Attach(std::move(onComplete));
     auto future = flight->Future();
-    if (!owner) return future;
-    const auto format = request.format;
-    std::vector<std::byte> source(request.source.begin(), request.source.end()); request.source = {};
     if (onCaller) {
-        impl_->RunFlight(flight, std::move(request), std::move(source), key);
+        impl_->RunFlight(flight, key);
         return future;
     }
-    ServiceTask task = [impl = impl_, flight, request = std::move(request), source = std::move(source), key]() mutable {
-        impl->RunFlight(flight, std::move(request), std::move(source), key);
-    };
-    if (!detail::LaunchServiceTask(submit, std::move(task)))
+    if (!owner && !submit) return future;
+    const bool accepted = detail::LaunchServiceTask(submit, [impl = impl_, flight, key] { impl->RunFlight(flight, key); });
+    if (!accepted && owner && !flight->taken.exchange(true, std::memory_order_acq_rel))
         impl_->FinishFlight(flight, key, ShaderArtifact{ key, format, {}, "the shader compile submitter refused the request" }, {});
     return future;
 }
-void ShaderCompiler::Configure(Submit submit) { std::scoped_lock lock(impl_->mutex_); impl_->submit_ = std::move(submit); }
+void ShaderCompiler::Configure(Submit submit, Submit background) {
+    std::scoped_lock lock(impl_->mutex_);
+    impl_->submit_ = std::move(submit);
+    impl_->background_ = std::move(background);
+}
 void ShaderCompiler::Inspect(Inspector inspector) { impl_->inspector_ = std::move(inspector); }
 ShaderArtifact ShaderCompiler::Compile(ShaderCompileRequest request) { return CompileAsync(std::move(request)).get(); }
 ShaderArtifact ShaderCompiler::CompileHere(ShaderCompileRequest request) { return Start(std::move(request), {}, true).get(); }

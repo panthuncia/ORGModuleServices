@@ -64,6 +64,7 @@ LiveRebuild RebuildCompute(std::weak_ptr<const ComputeProgram> weakProgram, rhi:
             return done({ .error = compiler ? std::format("missing shader source {}", PathText(path)) : std::string("no runtime shader compiler") });
         auto compile = MakeComputeRequest(desc, path, source);
         compile.abandoned = request.superseded;
+        compile.background = true;
         // A memory-cache hit completes here on this thread.
         (void)compiler->CompileAsync(std::move(compile),
             [weakProgram, device, request, done = std::move(done), entry = build::Narrow(desc.entry), sourcePath = std::filesystem::path(desc.source)](
