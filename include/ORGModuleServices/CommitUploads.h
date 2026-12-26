@@ -33,7 +33,8 @@ namespace org::services {
 /**
  * @brief Reuses a released batch from pool (one only the pool holds), or adds a new one. The batch comes back reset. The pool
  * grows in a load's burst and the first free batch serves the play that follows, so past kKeptFreeBatches the free batches
- * passed over are removed, and the ones kept let go of their pages once idle (StagedUploadBatch::TrimIdle).
+ * passed over are removed, and the ones kept let go of what they wrote, and of their pages once idle (StagedUploadBatch::TrimIdle).
+ * A free batch whose last payload passed StagedUploadBatch::kMaxReusedBytes is removed too, rather than kept with all its pages.
  */
 inline std::shared_ptr<org::runtime::StagedUploadBatch> AcquireStagedBatch(
     std::vector<std::shared_ptr<org::runtime::StagedUploadBatch>>& pool, std::size_t pageSize = std::size_t{4} << 20) {
@@ -42,6 +43,7 @@ inline std::shared_ptr<org::runtime::StagedUploadBatch> AcquireStagedBatch(
     std::size_t keptFree = 0;
     std::erase_if(pool, [&](const std::shared_ptr<org::runtime::StagedUploadBatch>& candidate) {
         if (candidate.use_count() != 1) return false;
+        if (candidate->Bytes() > org::runtime::StagedUploadBatch::kMaxReusedBytes) return true;
         if (!batch) {
             batch = candidate;
             return false;
