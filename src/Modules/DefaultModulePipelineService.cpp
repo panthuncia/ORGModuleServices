@@ -18,6 +18,7 @@
 
 #include <ORGModuleServices/Modules/ModuleRootAbi.h>
 #include <ORGModuleServices/Modules/ModuleRootLayout.h>
+#include <ORGModuleServices/PathText.h>
 #include <ORGModuleServices/Programs/ShaderIncludePrefixes.h>
 #include <ORGModuleServices/ShaderCompiler.h>
 #include <ORGModuleServices/ShaderSlots/ShaderSlots.h>
@@ -203,12 +204,12 @@ struct DefaultModulePipelineService::State {
             out.path = resolved ? *resolved : desc.shaderRoot / relative;
             auto text = ReadText(out.path);
             if (!text) {
-                error = "missing shader source " + out.path.string();
+                error = "missing shader source " + PathText(out.path);
                 return std::nullopt;
             }
             out.root = std::move(*text);
             auto& request = out.request;
-            request.sourceName = out.path.generic_string();
+            request.sourceName = GenericPathText(out.path);
             request.source = Bytes(out.root);
             request.entryPoint = stage.source.entry;
             request.target = stage.source.target;
@@ -222,14 +223,14 @@ struct DefaultModulePipelineService::State {
             request.keepInMemory = false;
             auto preprocessed = compiler->Preprocess(request);
             if (!preprocessed.succeeded) {
-                error = "preprocessing " + out.path.string() + " (" + Narrow(stage.source.entry) + ") failed:\n" + preprocessed.diagnostics;
+                error = "preprocessing " + PathText(out.path) + " (" + Narrow(stage.source.entry) + ") failed:\n" + preprocessed.diagnostics;
                 return std::nullopt;
             }
             out.preprocessed = std::move(preprocessed.text);
             try {
                 out.scan = slots::PrepareShaderSourceForEntryPoint(out.preprocessed, Narrow(stage.source.entry));
             } catch (const std::exception& failure) {
-                error = "scanning " + out.path.string() + " failed: " + failure.what();
+                error = "scanning " + PathText(out.path) + " failed: " + failure.what();
                 return std::nullopt;
             }
             mandatory.insert(out.scan.mandatoryIDs.begin(), out.scan.mandatoryIDs.end());
@@ -256,11 +257,11 @@ struct DefaultModulePipelineService::State {
             try {
                 finalSource = slots::FinalizePreparedShaderSource(stage.scan, replacements, options);
             } catch (const std::exception& failure) {
-                error = "rewriting " + stage.path.string() + " failed: " + failure.what();
+                error = "rewriting " + PathText(stage.path) + " failed: " + failure.what();
                 return std::nullopt;
             }
             if (stage.scan.diagnostics.usedFallbackRewrite)
-                Log("DefaultModulePipelineService: slot scan fallback for " + stage.path.string() + ": " +
+                Log("DefaultModulePipelineService: slot scan fallback for " + PathText(stage.path) + ": " +
                     slots::FormatShaderPreprocessDiagnostics(stage.scan.diagnostics));
             if (finalSource.empty()) finalSource = stage.preprocessed;
             built.sourceHash = Fnv(built.sourceHash, finalSource.data(), finalSource.size());
@@ -273,7 +274,7 @@ struct DefaultModulePipelineService::State {
             request.includePrefixes.clear();
             const auto artifact = compiler->CompileHere(std::move(request));
             if (!artifact) {
-                error = "compiling " + stage.path.string() + " (" + Narrow(stages[index].source.entry) + ") failed:\n" + artifact.diagnostics;
+                error = "compiling " + PathText(stage.path) + " (" + Narrow(stages[index].source.entry) + ") failed:\n" + artifact.diagnostics;
                 return std::nullopt;
             }
             built.bytecodeHash = Fnv(built.bytecodeHash, artifact.binary.data(), artifact.binary.size());
@@ -375,8 +376,8 @@ bool DefaultModulePipelineService::RegisterShaderRoot(const ShaderRootDesc& root
     for (const auto& existing : org::services::ShaderIncludePrefixes()) {
         if (existing.prefix != prefix) continue;
         if (SameDirectory(existing.directory, root.directory)) return true;
-        m_state->Log("DefaultModulePipelineService: shader root '" + prefix + "' refused: it is registered for " + existing.directory.string() +
-            ", not " + root.directory.string());
+        m_state->Log("DefaultModulePipelineService: shader root '" + prefix + "' refused: it is registered for " + PathText(existing.directory) +
+            ", not " + PathText(root.directory));
         return false;
     }
     // The scan accepts any slot name, so the root's slot prefixes need no registration.

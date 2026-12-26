@@ -1,4 +1,5 @@
 #include <ORGModuleServices/ShaderStore.h>
+#include <ORGModuleServices/PathText.h>
 
 #define XXH_INLINE_ALL
 #include "xxhash.h"
@@ -395,7 +396,7 @@ fs::path PackPath(const fs::path& cacheDirectory, uint32_t id) {
 // The id in a pack file's name, or nothing for any other file.
 std::optional<uint32_t> PackIdOf(const fs::path& path) {
     if (path.extension() != ".pack") return std::nullopt;
-    const auto stem = path.stem().generic_string();
+    const auto stem = PathText(path.stem());
     if (stem.size() != 8 || !std::all_of(stem.begin(), stem.end(), [](unsigned char c) { return std::isxdigit(c) != 0; })) return std::nullopt;
     return static_cast<uint32_t>(std::strtoul(stem.c_str(), nullptr, 16));
 }

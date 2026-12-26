@@ -53,7 +53,7 @@ inline constexpr uint8_t kTransformedSourceFormat = 3;
 std::string ModuleBuildIdentity(const void* a_address);
 
 struct ShaderCompileRequest {
-    std::string sourceName;
+    std::string sourceName;  // UTF-8 (PathText.h).
     std::span<const std::byte> source;
     std::wstring entryPoint;
     std::wstring target;

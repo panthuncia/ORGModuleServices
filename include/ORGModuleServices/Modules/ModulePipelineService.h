@@ -19,6 +19,7 @@
 
 #include <ORGModuleServices/Modules/ModuleRootAbi.h>
 #include <ORGModuleServices/Modules/ModuleRootLayout.h>
+#include <ORGModuleServices/PathText.h>
 
 // A module's pipelines and command signatures, declared by description and built by the host on the module shader ABI v1
 // layouts (ModuleRootAbi.h). The descriptions cover what BasicRenderer's br::ComputePipelineDesc, br::GraphicsPipelineDesc
@@ -300,7 +301,7 @@ inline void RegisterModuleShaderRoot(IModulePipelineService& pipelines, std::str
     root.directory = std::move(directory);
     root.slotPrefixes = std::move(slotPrefixes);
     if (!pipelines.RegisterShaderRoot(root)) {
-        throw std::invalid_argument("the host refused the shader root '" + root.virtualPrefix + "' at '" + root.directory.string() + "'");
+        throw std::invalid_argument("the host refused the shader root '" + root.virtualPrefix + "' at '" + PathText(root.directory) + "'");
     }
 }
 
