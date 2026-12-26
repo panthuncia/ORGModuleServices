@@ -307,6 +307,9 @@ struct StagedBuilds::Impl {
         auto& host = *desc.host;
         const auto epoch = done.job.epoch;
         if (!done.graph || !done.graph->Built()) {
+            // The host refuses it and keeps the names it looked up: registering one asks for the epoch again.
+            if (done.graph)
+                (void)host.AttachEpochGraph(done.graph);
             Fail(done, done.graph ? done.graph->Error() : done.error);
             return false;
         }

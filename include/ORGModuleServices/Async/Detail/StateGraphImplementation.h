@@ -1961,6 +1961,7 @@ struct StateGraph<Binding>::Impl : std::enable_shared_from_this<typename StateGr
     void FailCycle(const std::vector<ArtifactKey>& cycle) {
         const auto error = "dependency cycle: " + CycleString(cycle);
         std::unordered_set<ArtifactKey, typename ArtifactKey::Hasher> unique;
+        std::vector<ArtifactKey> failed;
         for (const auto& key : cycle) {
             if (!unique.insert(key).second) continue;
             const auto found = nodes.find(key);
@@ -1971,8 +1972,17 @@ struct StateGraph<Binding>::Impl : std::enable_shared_from_this<typename StateGr
             found->second.retryAt.reset();
             SetState(found->second, ArtifactReadiness::Failed);
             ++stats.failed;
+            failed.push_back(key);
+            // The archive keeps a version that was produced, as it is: only one that never was ends here.
+            if (found->second.producedRevision == 0) propagatedReady.push_back(MakeSnapshot(found->second));
+            WakeWaiters(key);
         }
         ++stats.cycles;
+        // Once every node of the cycle failed: a successor may depend on another of them. One that closes a cycle again has
+        // promoted the successors of its nodes itself: those are left as they are.
+        for (const auto& key : failed)
+            if (const auto found = nodes.find(key); found != nodes.end() && found->second.state == ArtifactReadiness::Failed)
+                PromoteSuccessor(found->second);
     }
 
     // A Latest edge selects only versions that reached its milestone, so a failed
