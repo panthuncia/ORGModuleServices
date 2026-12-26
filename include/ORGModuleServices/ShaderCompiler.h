@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -75,6 +76,9 @@ struct ShaderCompileRequest {
     bool keepInMemory{ true };
     // Rewrites the preprocessed source before it compiles. Null compiles the source as it is.
     std::shared_ptr<const ShaderSourceTransform> transform;
+    // Set once the requester no longer needs the result. A queued compile whose requesters all set theirs does not run, and completes
+    // with an artifact that has no binary. Null: the result is always needed.
+    std::shared_ptr<const std::atomic<bool>> abandoned;
 };
 
 struct ShaderArtifact {

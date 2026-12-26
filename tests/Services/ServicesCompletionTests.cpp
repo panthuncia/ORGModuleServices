@@ -179,6 +179,111 @@ void PipelineBuildWithoutSubmitterRefused() {
     CHECK(calls.Count() == 1); CHECK(onCaller);
 }
 
+// A registry whose pipelines are the value of `input` as their rebuild read it. A rebuild compiles on `compiles`.
+struct ReloadScene {
+    ManualExecutor starts, compiles;
+    org::services::PipelineRegistry registry;
+    int input{ 1 };
+    uint64_t revision{};
+    size_t rebuilds{};
+
+    ReloadScene() {
+        registry.Configure(starts.Submitter());
+        registry.SetInputs([this] { return revision; });
+    }
+    void Set(int value) { ++revision; input = value; }
+    std::shared_ptr<org::services::LivePipelineSlot> Add(const char* source, int value, uint64_t builtFor) {
+        org::services::LivePipelineDesc desc;
+        desc.id = source;
+        desc.sources = { source };
+        desc.rebuild = [this](const org::services::LiveRebuildRequest& request, org::services::LiveRebuildDone done) {
+            ++rebuilds;
+            compiles.Submitter()([this, request, done] {
+                if (request.Superseded()) return done({ .error = "superseded" });
+                const auto fingerprint = static_cast<uint64_t>(input);
+                if (fingerprint == request.fingerprint && !request.force) return done({ .fingerprint = fingerprint });
+                done({ .payload = std::make_shared<int>(input), .fingerprint = fingerprint });
+            });
+        };
+        return registry.Register(std::move(desc), std::make_shared<int>(value), static_cast<uint64_t>(value), builtFor);
+    }
+    // Starts what is queued, then runs its compiles.
+    void Work() { starts.Drain(); compiles.Drain(); }
+};
+int ValueOf(const std::shared_ptr<org::services::LivePipelineSlot>& slot) { return *static_cast<const int*>(slot->Load().get()); }
+
+// Asked again while one runs: nothing of the older reload is published, though all its results are in, and the newer one has them all.
+void ReloadAskedAgainWhileRunning() {
+    ReloadScene scene;
+    const auto a = scene.Add("a.hlsl", 1, 0), b = scene.Add("b.hlsl", 1, 0);
+    scene.Set(2);
+    scene.registry.RequestReload();
+    CHECK(!scene.registry.Service().finished);
+    scene.Work();
+    scene.Set(1);
+    scene.registry.RequestReload();
+    const auto again = scene.registry.Service();
+    CHECK(again.superseded); CHECK(!again.finished); CHECK(!scene.registry.Idle());
+    CHECK(scene.registry.Generation() == 0); CHECK(scene.registry.SourcesGeneration() == 2);
+    scene.Work();
+    const auto done = scene.registry.Service();
+    CHECK(done.finished); CHECK(done.published == 0); CHECK(scene.registry.Idle());
+    CHECK(scene.registry.LastReload().unchanged == 2);
+    CHECK(ValueOf(a) == 1); CHECK(ValueOf(b) == 1);
+}
+
+// The older reload's rebuilds that have not started never start. Its files and its force carry over to the newer one.
+void ReloadSupersededDropsQueuedRebuilds() {
+    ReloadScene scene;
+    const auto a = scene.Add("a.hlsl", 1, 0), b = scene.Add("b.hlsl", 1, 0), c = scene.Add("c.hlsl", 1, 0);
+    const auto before = a->Load();
+    scene.registry.RequestReload("a.hlsl", true);
+    scene.registry.Service();
+    scene.registry.RequestReload("b.hlsl");
+    CHECK(scene.registry.Service().superseded);
+    scene.starts.Drain();
+    CHECK(scene.rebuilds == 2);  // a and b, once each
+    scene.compiles.Drain();
+    const auto done = scene.registry.Service();
+    CHECK(done.finished); CHECK(done.published == 1);
+    CHECK(a->Load() != before);
+    CHECK(scene.registry.LastReload().entries == 2);
+}
+
+// The host's inputs moved, and the reload for them is not asked for yet: results that may be from two lists are not published.
+void ReloadInputsMovedBeforeTheAsk() {
+    ReloadScene scene;
+    const auto a = scene.Add("a.hlsl", 1, 0), b = scene.Add("b.hlsl", 1, 0);
+    scene.Set(2);
+    scene.registry.RequestReload();
+    scene.registry.Service();
+    scene.Work();
+    scene.Set(3);
+    CHECK(scene.registry.Service().superseded);
+    CHECK(ValueOf(a) == 1);
+    scene.Work();
+    CHECK(scene.registry.Service().published == 2);
+    CHECK(ValueOf(a) == 3); CHECK(ValueOf(b) == 3);
+}
+
+// A pipeline whose build began before the reload and that registers while it runs is rebuilt before the reload publishes.
+void ReloadWaitsForPipelinesBuiltBefore() {
+    ReloadScene scene;
+    const auto a = scene.Add("a.hlsl", 1, 0);
+    const auto builtFor = scene.registry.SourcesGeneration();
+    scene.Set(2);
+    scene.registry.RequestReload();
+    scene.registry.Service();
+    const auto late = scene.Add("late.hlsl", 1, builtFor);
+    scene.Work();
+    CHECK(!scene.registry.Service().finished); CHECK(scene.registry.Generation() == 0); CHECK(ValueOf(a) == 1);
+    scene.Work();
+    const auto done = scene.registry.Service();
+    CHECK(done.finished); CHECK(done.published == 2); CHECK(scene.registry.Generation() == 1);
+    CHECK(ValueOf(a) == 2); CHECK(ValueOf(late) == 2);
+    CHECK(a->Current()->generation == late->Current()->generation);
+}
+
 #if defined(ORG_MODULE_SERVICES_HAS_DXC)
 constexpr char kShader[] = "[numthreads(1,1,1)] void main() {}";
 constexpr char kBrokenShader[] = "this is not hlsl";
@@ -591,6 +696,30 @@ void CacheNotPersistentSavesNothing() {
 }
 #endif
 
+#if defined(ORG_MODULE_SERVICES_HAS_DXC)
+// A queued compile nobody needs any more does not run. One that another requester still needs does.
+void ShaderAbandonedCompileDoesNotRun() {
+    ManualExecutor executor;
+    org::services::ShaderCompiler compiler({}, CompilerDirectory());
+    compiler.Configure(executor.Submitter());
+    const auto flag = std::make_shared<std::atomic<bool>>(false);
+    auto abandoned = ShaderRequest(kShader, 1), shared = ShaderRequest(kShader, 2);
+    abandoned.abandoned = shared.abandoned = flag;
+    const auto dropped = compiler.CompileAsync(abandoned);
+    const auto joined = compiler.CompileAsync(shared);
+    const auto needed = compiler.CompileAsync(ShaderRequest(kShader, 2));
+    flag->store(true);
+    executor.Drain();
+    const std::string why = "the compile was abandoned before it ran";
+    CHECK(!dropped.get()); CHECK(dropped.get().diagnostics == why);
+    CHECK(joined.get().diagnostics != why); CHECK(needed.get().diagnostics != why);
+    // The dropped result is not kept.
+    const auto again = compiler.CompileAsync(ShaderRequest(kShader, 1));
+    executor.Drain();
+    CHECK(again.get().diagnostics != why);
+}
+#endif
+
 struct Test { const char* name; void (*run)(); };
 
 }
@@ -601,8 +730,13 @@ int main() {
         { "PipelineBuildFailuresReachDone", PipelineBuildFailuresReachDone },
         { "PipelineBuildFixedPool", PipelineBuildFixedPool },
         { "PipelineBuildWithoutSubmitterRefused", PipelineBuildWithoutSubmitterRefused },
+        { "ReloadAskedAgainWhileRunning", ReloadAskedAgainWhileRunning },
+        { "ReloadSupersededDropsQueuedRebuilds", ReloadSupersededDropsQueuedRebuilds },
+        { "ReloadInputsMovedBeforeTheAsk", ReloadInputsMovedBeforeTheAsk },
+        { "ReloadWaitsForPipelinesBuiltBefore", ReloadWaitsForPipelinesBuiltBefore },
 #if defined(ORG_MODULE_SERVICES_HAS_DXC)
         { "ShaderDefaultUnchanged", ShaderDefaultUnchanged },
+        { "ShaderAbandonedCompileDoesNotRun", ShaderAbandonedCompileDoesNotRun },
         { "ShaderCallbacksThroughManualQueue", ShaderCallbacksThroughManualQueue },
         { "ShaderFailureReachesCallbacks", ShaderFailureReachesCallbacks },
         { "ShaderCallbackReentersWithoutDeadlock", ShaderCallbackReentersWithoutDeadlock },

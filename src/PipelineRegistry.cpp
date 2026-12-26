@@ -65,9 +65,10 @@ struct PipelineRegistry::Entry {
     uint64_t fingerprint{};    // the slot's newest version's (mutex_)
     bool stale{};              // built for an earlier SourcesGeneration: in the next reload (mutex_)
     bool inBatch{};            // the running reload's (mutex_)
+    bool forced{};             // a superseded reload was to build it even when unchanged, so the next one does (mutex_)
 };
 
-// One reload: its entries and their rebuilds' results, each written once by its done, counted down to zero.
+// A reload, or a part of one: its entries and their rebuilds' results, each written once by its done, counted down to zero.
 struct PipelineRegistry::Batch {
     struct Result {
         std::atomic<bool> done{ false };
@@ -78,6 +79,8 @@ struct PipelineRegistry::Batch {
     std::unique_ptr<Result[]> results;
     std::atomic<uint32_t> remaining{ 0 };
     std::chrono::steady_clock::time_point started;
+    uint64_t inputs{};  // the host's inputs revision before any rebuild started
+    std::shared_ptr<std::atomic<bool>> superseded = std::make_shared<std::atomic<bool>>(false);
 
     void Complete(size_t index, LiveBuild build) {
         auto& result = results[index];
@@ -90,6 +93,8 @@ struct PipelineRegistry::Batch {
 PipelineRegistry::~PipelineRegistry() = default;
 
 void PipelineRegistry::Configure(ServiceSubmit submit) { std::scoped_lock lock(mutex_); submit_ = std::move(submit); }
+
+void PipelineRegistry::SetInputs(std::function<uint64_t()> revision) { std::scoped_lock lock(mutex_); inputs_ = std::move(revision); }
 
 void PipelineRegistry::AddListener(std::function<void()> listener) {
     if (!listener) return;
@@ -146,30 +151,67 @@ std::shared_ptr<const PipelinePin> PipelineRegistry::Pin() {
 
 PipelineRegistry::ServiceResult PipelineRegistry::Service() {
     ServiceResult result;
-    if (running_ && running_->remaining.load(std::memory_order_acquire) == 0) {
+    if (running_ && Outdated()) {
+        SupersedeBatch();
+        result.superseded = true;
+    }
+    if (!running_ && asked_.load(std::memory_order_acquire)) StartBatch(false);
+    // Every rebuild may have completed at once (nothing changed, or no entry to rebuild).
+    while (running_ && running_->remaining.load(std::memory_order_acquire) == 0) {
+        // Looked at again now that every result is in: the last ones may be from inputs that moved since. The next Service supersedes it.
+        if (Outdated()) break;
+        if (asked_.load(std::memory_order_acquire)) {
+            // Pipelines registered meanwhile were built from the files of before. The new generation waits for them, so none of its
+            // pipelines is from an older set than the rest.
+            parts_.push_back(std::move(running_));
+            running_.reset();
+            StartBatch(true);
+            continue;
+        }
         result.published += FinishBatch();
         result.finished = true;
-    }
-    if (!running_ && asked_.load(std::memory_order_acquire)) {
-        StartBatch();
-        // Every rebuild may have completed at once (nothing changed, or no entry to rebuild).
-        if (running_ && running_->remaining.load(std::memory_order_acquire) == 0) {
-            result.published += FinishBatch();
-            result.finished = true;
-        }
     }
     return result;
 }
 
-void PipelineRegistry::StartBatch() {
+bool PipelineRegistry::Outdated() const {
+    std::scoped_lock lock(mutex_);
+    return request_.asked || (inputs_ && inputs_() != running_->inputs);
+}
+
+void PipelineRegistry::SupersedeBatch() {
+    parts_.push_back(std::move(running_));
+    running_.reset();
+    std::scoped_lock lock(mutex_);
+    for (const auto& part : parts_) {
+        // Its rebuilds not started yet never start, and the ones under way stop at their next step.
+        part->superseded->store(true, std::memory_order_release);
+        // None of them has what it was asked to have, so all are in the next reload.
+        for (size_t i = 0; i < part->entries.size(); ++i) {
+            auto& entry = *part->entries[i];
+            entry.inBatch = false;
+            entry.stale = true;
+            entry.forced = entry.forced || part->requests[i].force;
+        }
+    }
+    parts_.clear();
+    asked_.store(true, std::memory_order_release);
+}
+
+void PipelineRegistry::StartBatch(bool part) {
     auto batch = std::make_shared<Batch>();
-    batch->started = std::chrono::steady_clock::now();
+    batch->started = part ? parts_.front()->started : std::chrono::steady_clock::now();
+    // Before asked_ is cleared, so Idle never sees neither.
+    batchRunning_.store(true, std::memory_order_release);
     bool moved = false;
     ServiceSubmit submit;
     {
         std::scoped_lock lock(mutex_);
-        const Request request = std::exchange(request_, {});
-        asked_.store(false, std::memory_order_release);
+        // Read before any rebuild starts. A part keeps the reload's, since its results are published with the others.
+        batch->inputs = part ? parts_.front()->inputs : inputs_ ? inputs_() : 0;
+        // A part takes the stale entries only. A request made since supersedes the reload.
+        const Request request = part ? Request{} : std::exchange(request_, {});
+        asked_.store(request_.asked, std::memory_order_release);
         PruneLocked();
         // A changed file no entry is built from is an include (or unknown): it may be any entry's, so every entry is rebuilt; the
         // unchanged ones come back so (their fingerprints) at a compile cache hit's cost.
@@ -187,8 +229,9 @@ void PipelineRegistry::StartBatch() {
             }));
             if (!picked && !entry->stale) continue;
             batch->entries.push_back(entry);
-            batch->requests.push_back({ entry->fingerprint, picked && request.force });
+            batch->requests.push_back({ entry->fingerprint, (picked && request.force) || entry->forced, batch->superseded });
             entry->stale = false;
+            entry->forced = false;
             entry->inBatch = true;
         }
         // The files are read again from here on (a rebuild below reads them after this).
@@ -201,12 +244,12 @@ void PipelineRegistry::StartBatch() {
     batch->results = std::make_unique<Batch::Result[]>(batch->entries.size());
     batch->remaining.store(static_cast<uint32_t>(batch->entries.size()), std::memory_order_release);
     running_ = batch;
-    batchRunning_.store(true, std::memory_order_release);
     if (moved) Notify();
     if (batch->entries.empty()) return;
     // One task starts every rebuild in turn; a rebuild only starts its work (compiles), which completes on other threads.
     ServiceTask task = [batch] {
         for (size_t i = 0; i < batch->entries.size(); ++i) {
+            if (batch->superseded->load(std::memory_order_acquire)) return;
             const auto& rebuild = batch->entries[i]->desc.rebuild;
             if (!rebuild) {
                 batch->Complete(i, LiveBuild{ {}, 0, "no rebuild function" });
@@ -229,6 +272,7 @@ std::optional<PipelineRegistry::RunningReload> PipelineRegistry::Running(size_t 
     if (!running_) return std::nullopt;
     RunningReload out;
     out.entries = static_cast<uint32_t>(running_->entries.size());
+    for (const auto& part : parts_) out.entries += static_cast<uint32_t>(part->entries.size());
     out.remaining = running_->remaining.load(std::memory_order_acquire);
     out.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - running_->started).count();
     for (size_t i = 0; i < running_->entries.size() && out.waiting.size() < maxWaiting; ++i)
@@ -259,40 +303,45 @@ void BuildPipeline(const ServiceSubmit& submit, std::function<PipelinePayload()>
 }
 
 uint32_t PipelineRegistry::FinishBatch() {
-    auto batch = std::exchange(running_, {});
-    batchRunning_.store(false, std::memory_order_release);
+    parts_.push_back(std::move(running_));
+    running_.reset();
+    const auto parts = std::exchange(parts_, {});
     ReloadOutcome outcome;
-    outcome.entries = static_cast<uint32_t>(batch->entries.size());
-    outcome.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - batch->started).count();
+    outcome.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - parts.front()->started).count();
     uint32_t published = 0;
     {
         std::scoped_lock lock(mutex_);
         outcome.serial = outcome_.serial + 1;
         // Every new payload of this reload is a version of the same next generation. A pin taken before binds none of them.
         const uint64_t generation = generation_.load(std::memory_order_acquire) + 1;
-        for (size_t i = 0; i < batch->entries.size(); ++i) {
-            auto& entry = *batch->entries[i];
-            auto& build = batch->results[i].build;
-            entry.inBatch = false;
-            if (build.payload) {
-                // A slot released meanwhile: nothing binds it.
-                if (const auto slot = entry.slot.lock()) {
-                    slot->Append(std::make_shared<const PipelineVersion>(PipelineVersion{ std::move(build.payload), generation }));
-                    entry.fingerprint = build.fingerprint;
-                    ++published;
+        for (const auto& batch : parts) {
+            outcome.entries += static_cast<uint32_t>(batch->entries.size());
+            for (size_t i = 0; i < batch->entries.size(); ++i) {
+                auto& entry = *batch->entries[i];
+                auto& build = batch->results[i].build;
+                entry.inBatch = false;
+                if (build.payload) {
+                    // A slot released meanwhile: nothing binds it.
+                    if (const auto slot = entry.slot.lock()) {
+                        slot->Append(std::make_shared<const PipelineVersion>(PipelineVersion{ std::move(build.payload), generation }));
+                        entry.fingerprint = build.fingerprint;
+                        ++published;
+                    }
+                    ++outcome.rebuilt;
+                } else if (!build.error.empty()) {
+                    ++outcome.failed;
+                    if (outcome.errors.size() < kMaxErrors) outcome.errors.push_back(entry.desc.id + ": " + build.error);
+                } else {
+                    ++outcome.unchanged;
                 }
-                ++outcome.rebuilt;
-            } else if (!build.error.empty()) {
-                ++outcome.failed;
-                if (outcome.errors.size() < kMaxErrors) outcome.errors.push_back(entry.desc.id + ": " + build.error);
-            } else {
-                ++outcome.unchanged;
             }
         }
         if (published) generation_.store(generation, std::memory_order_release);
         outcome.generation = generation_.load(std::memory_order_acquire);
         outcome_ = std::move(outcome);
     }
+    // After the generation moved: who sees no reload sees what the last one published.
+    batchRunning_.store(false, std::memory_order_release);
     if (published) Notify();
     return published;
 }

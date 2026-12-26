@@ -154,14 +154,22 @@ LiveRebuild RebuildRaster(std::weak_ptr<const RasterProgram> weakProgram, rhi::D
         auto pixelSource = std::make_shared<std::vector<std::byte>>(StageBytes(pixelPath, stages.pixelText));
         if (!compiler || vertexSource->empty() || pixelSource->empty())
             return done({ .error = compiler ? std::format("missing shader source for {}", stages.label) : std::string("no runtime shader compiler") });
+        auto vertexCompile = StageRequest(vertexPath, *vertexSource, stages.vertexEntry, L"vs_6_6", stages);
+        vertexCompile.abandoned = request.superseded;
         // A memory-cache hit completes inline on this thread.
-        (void)compiler->CompileAsync(StageRequest(vertexPath, *vertexSource, stages.vertexEntry, L"vs_6_6", stages),
+        (void)compiler->CompileAsync(std::move(vertexCompile),
             [compiler, weakProgram, device, state, stages, request, done, pixelPath, pixelSource](const ShaderArtifact& vertex) {
+                if (request.Superseded())
+                    return done({ .error = "superseded by a newer reload" });
                 if (!vertex)
                     return done({ .error = std::format("{} build of {}'s vertex stage failed:\n{}", ShaderFormatName(build::Format()), stages.label,
                                       vertex.diagnostics.substr(0, 2000)) });
-                (void)compiler->CompileAsync(StageRequest(pixelPath, *pixelSource, stages.pixelEntry, L"ps_6_6", stages),
+                auto pixelCompile = StageRequest(pixelPath, *pixelSource, stages.pixelEntry, L"ps_6_6", stages);
+                pixelCompile.abandoned = request.superseded;
+                (void)compiler->CompileAsync(std::move(pixelCompile),
                     [weakProgram, device, state, stages, request, done, vertexBinary = vertex.binary](const ShaderArtifact& pixel) {
+                        if (request.Superseded())
+                            return done({ .error = "superseded by a newer reload" });
                         if (!pixel)
                             return done({ .error = std::format("{} build of {}'s pixel stage failed:\n{}", ShaderFormatName(build::Format()), stages.label,
                                               pixel.diagnostics.substr(0, 2000)) });

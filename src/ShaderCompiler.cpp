@@ -496,11 +496,29 @@ public:
 	ModuleHandle validatorModule_{};
     ComPtr<IDxcUtils> utils_;
     ComPtr<IDxcCompiler3> compiler_;
-    using Flight = detail::CompletionFlight<ShaderArtifact>;
+    struct Flight : detail::CompletionFlight<ShaderArtifact> {
+        // Under mutex_: whether a requester always needs the result, and the other requesters' flags.
+        bool needed{};
+        std::vector<std::shared_ptr<const std::atomic<bool>>> abandoned;
+
+        void Join(const std::shared_ptr<const std::atomic<bool>>& flag) {
+            if (flag) abandoned.push_back(flag);
+            else needed = true;
+        }
+    };
+
+    // Whether no requester needs the flight any more. It leaves the flight table with the decision, so a later request starts afresh.
+    bool TakeAbandoned(const std::shared_ptr<Flight>& flight, uint64_t key) {
+        std::scoped_lock lock(mutex_);
+        if (flight->needed || !std::ranges::all_of(flight->abandoned, [](const auto& flag) { return flag->load(std::memory_order_acquire); })) return false;
+        if (auto found = flights_.find(key); found != flights_.end() && found->second == flight) flights_.erase(found);
+        return true;
+    }
 
     // A compile task's body: on the submitter's thread (or the default thread).
     void RunFlight(const std::shared_ptr<Flight>& flight, ShaderCompileRequest request, std::vector<std::byte> source, uint64_t key) {
         const auto format = request.format;
+        if (TakeAbandoned(flight, key)) return FinishFlight(flight, key, ShaderArtifact{ key, format, {}, "the compile was abandoned before it ran" }, {});
         ShaderArtifact result;
         std::exception_ptr error;
         std::string message;
@@ -607,8 +625,10 @@ std::shared_future<ShaderArtifact> ShaderCompiler::Start(ShaderCompileRequest re
             hit = found->second; hit->fromCache = true;
         } else if (auto inFlight = impl_->flights_.find(key); inFlight != impl_->flights_.end()) {
             flight = inFlight->second;
+            flight->Join(request.abandoned);
         } else {
             flight = std::make_shared<Impl::Flight>();
+            flight->Join(request.abandoned);
             impl_->flights_.emplace(key, flight);
             submit = impl_->submit_;
             owner = true;

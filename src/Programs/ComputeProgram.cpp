@@ -61,10 +61,14 @@ LiveRebuild RebuildCompute(std::weak_ptr<const ComputeProgram> weakProgram, rhi:
         const auto source = build::ReadSource(path);
         if (!compiler || source.empty())
             return done({ .error = compiler ? std::format("missing shader source {}", path.string()) : std::string("no runtime shader compiler") });
+        auto compile = MakeComputeRequest(desc, path, source);
+        compile.abandoned = request.superseded;
         // A memory-cache hit completes here on this thread.
-        (void)compiler->CompileAsync(MakeComputeRequest(desc, path, source),
+        (void)compiler->CompileAsync(std::move(compile),
             [weakProgram, device, request, done = std::move(done), entry = build::Narrow(desc.entry), sourcePath = std::filesystem::path(desc.source)](
                 const ShaderArtifact& artifact) {
+                if (request.Superseded())
+                    return done({ .error = "superseded by a newer reload" });
                 if (!artifact)
                     return done({ .error = std::format("{} build ({}) failed:\n{}", ShaderFormatName(build::Format()), entry, artifact.diagnostics.substr(0, 2000)) });
                 if (!artifact.warning.empty())
