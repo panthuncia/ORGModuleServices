@@ -344,6 +344,9 @@ struct StagedBuilds::Impl {
             if (refused && Starve(done))
                 return false;
             starved.erase(epoch);
+            // The host refuses it and keeps the names it looked up: registering one asks for the epoch again.
+            if (done.graph)
+                (void)host.AttachEpochGraph(done.graph);
             Fail(done, done.graph ? done.graph->Error() + (refused ? ". Free: " + org::memory::DescribeFree() : std::string()) : done.error);
             return false;
         }

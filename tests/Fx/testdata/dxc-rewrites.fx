@@ -1,6 +1,7 @@
-// The DXC rewrites (src/Features/Effects11/ORG/FxRewrite.cpp): FXC compiles this text as it is, DXC only after the rewrites.
-// The test expects exactly 3: the two captures in Tint and the Atlas initializer (NAT 3.1.1C's enbeffect.fx has the same
-// shapes). Plain and the struct without a texture need no rewrite and must be left alone.
+// The DXC rewrites (src/Fx/FxRewrite.cpp): FXC compiles this text as it is, DXC only after the rewrites, or with undefined
+// values. The test expects exactly 12: the two captures in Tint, the Atlas initializer (NAT 3.1.1C's enbeffect.fx has the same
+// shapes), and the values without a start: six locals and the out parameter of Blur, and a local each in VS and PS. Plain and
+// the struct without a texture need no rewrite and must be left alone.
 
 Texture2D TextureColor;
 Texture2D TextureLut;
@@ -53,6 +54,28 @@ float3 Tint(float3 color, int slice)
 	return lookup_t::run(TextureLut) + lookup_t::scaled() + lookup_t::plain(color) * (p.a + p.b);
 }
 
+// Values that are read before a write: FXC starts them at zero, DXC leaves them undefined.
+void Blur(float2 uv, out float weight)
+{
+	float3 sum;
+	float3x3 rows;
+	Pair pair, pairs[2];
+	float w[4];
+	for (int i = 0; i < 4; i++)
+	{
+		sum += TextureColor.SampleLevel(Point, uv + i * Params.zw, 0).rgb;
+		rows[i % 3] += sum;
+		pair.b += sum.x;
+		pairs[i & 1].a += sum.y;
+		w[i] += sum.z;
+	}
+	float2 half2;
+	half2 = uv * 0.5;
+	if (Params.x > 0.5)
+		return;
+	weight = dot(sum + rows[2] + pair.b + pairs[1].a + w[int(Params.y) & 3], 1) + half2.x;
+}
+
 VS_OUTPUT VS(float3 pos : POSITION, float2 uv : TEXCOORD0)
 {
 	VS_OUTPUT o;
@@ -64,7 +87,9 @@ VS_OUTPUT VS(float3 pos : POSITION, float2 uv : TEXCOORD0)
 float4 PS(VS_OUTPUT i) : SV_Target
 {
 	float4 c = TextureColor.Sample(Point, i.uv);
-	return float4(Tint(c.rgb, int(Params.y)), c.a);
+	float weight;
+	Blur(i.uv, weight);
+	return float4(Tint(c.rgb, int(Params.y)) * weight, c.a);
 }
 
 technique11 Rewrites

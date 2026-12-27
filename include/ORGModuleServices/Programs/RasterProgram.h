@@ -40,6 +40,7 @@ struct RasterProgram {
     std::uint32_t constantWords = 0;
     std::uint32_t targetCount = 0;
     bool hasDepth = false;
+    rhi::PrimitiveTopology topology = rhi::PrimitiveTopology::TriangleList;
     // The draw command signature under the program's layout, for DrawDesc::indirect.
     rhi::CommandSignaturePtr drawSignature;
 
@@ -70,7 +71,7 @@ struct RasterProgram {
         // The stencil reference is the draw's (DrawDesc::stencilReference, 0 by default).
         rhi::DepthStencilState depth{ .depthEnable = false, .depthWrite = false, .depthFunc = rhi::CompareOp::Always };
         rhi::RasterState raster{ .cull = rhi::CullMode::None };
-        // The pipeline's primitive type: a draw sets the same one (SetPrimitiveTopology) before it draws.
+        // The pipeline's primitive type. Draw sets it on the command list.
         rhi::PrimitiveTopology topology = rhi::PrimitiveTopology::TriangleList;
         bool alphaToCoverage = false;
         // Also give each stage the environment's common defines (ProgramEnvironment::commonDefines). Off for generated stages.
@@ -170,6 +171,7 @@ struct RasterProgram {
         bool m_scissorChanged = false;
         rhi::PipelineLayoutHandle m_layout{};
         rhi::PipelineHandle m_pipeline{};
+        rhi::PrimitiveTopology m_topology = rhi::PrimitiveTopology::TriangleList;
     };
     bool Draw(PassRun& run, const DrawDesc& draw) const;
 

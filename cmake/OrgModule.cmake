@@ -184,15 +184,14 @@ function(org_module_device_executable target)
             target_link_libraries(${target} PRIVATE "${ORG_MODULE_PIX_RUNTIME}")
         endif()
     endif()
+    set(_dlls)
     foreach(_dll WinPixEventRuntime.dll dxcompiler.dll dxil.dll)
         if(EXISTS "${_runtime}/${_dll}")
-            add_custom_command(TARGET ${target} POST_BUILD
-                COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_runtime}/${_dll}" "$<TARGET_FILE_DIR:${target}>"
-                VERBATIM)
+            list(APPEND _dlls "${_runtime}/${_dll}")
         endif()
     endforeach()
     add_custom_command(TARGET ${target} POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E $<IF:$<BOOL:$<TARGET_RUNTIME_DLLS:${target}>>,copy_if_different,true> $<TARGET_RUNTIME_DLLS:${target}> "$<TARGET_FILE_DIR:${target}>"
+        COMMAND "${CMAKE_COMMAND}" "-DTO=$<TARGET_FILE_DIR:${target}>" -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/StageFiles.cmake" ${_dlls} $<TARGET_RUNTIME_DLLS:${target}>
         COMMAND_EXPAND_LISTS
         VERBATIM)
     set(_agility FALSE)

@@ -162,6 +162,9 @@ VersionedBufferBuildOutcome Build(const VersionedBufferBuildInput& input, const 
     const auto& resource = backing.buffer;
     if (!resource) return Fail("versioned buffer backing has no buffer");
     std::vector<std::shared_ptr<TrackedUploadTicket>> tickets;
+    // Before the branch: a version that uploads nothing replaces the backing's tickets too, and an upload left queued would have no order
+    // against the next version's.
+    const auto held = HeldEpoch(backing);
     // Indirect argument buffers are transient UAV outputs whose producer writes every command before they are consumed: uploading
     // the zero-filled CPU image is unnecessary, and thousands of them would serialize behind the copy timeline at load.
     const bool needsInitialContent =
@@ -171,7 +174,6 @@ VersionedBufferBuildOutcome Build(const VersionedBufferBuildInput& input, const 
             std::size_t offset = 0, size = 0;
         };
         std::vector<DirtyRange> dirtyRanges;
-        const auto held = HeldEpoch(backing);
         // Catch up from what the backing holds: every journal write since its contentEpoch, when the journal reaches back that far.
         // An append grows the image, so a smaller held image still qualifies; what lies past it is filled below.
         const bool journalCoversBacking = !acquired.allocated && input.image && held != 0 && held >= input.journalBaseSequence &&
@@ -235,6 +237,8 @@ VersionedBufferBuildOutcome Build(const VersionedBufferBuildInput& input, const 
             if (!ticket) return giveUp("versioned buffer streaming upload enqueue failed");
             tickets.push_back(std::move(ticket));
         }
+    } else {
+        tickets = Unfinished(backing);
     }
     const auto uploads = ShareTickets(std::move(tickets));
     backing.image = input.gpuWritten ? nullptr : image;

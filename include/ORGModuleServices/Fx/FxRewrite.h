@@ -15,6 +15,9 @@
 //    passes them.
 // 2. A local brace initializer of a struct that holds a texture or sampler (NAT's Texture2DAtlas r = {t, k};). DXC:
 //    "initializer for type '...' unimplemented". It becomes a declaration and one assignment per member, on the same line.
+// 3. A local or out parameter that starts without a value (float3 sum; for (...) sum += ...). Neither compiler complains. FXC
+//    starts it at zero, DXC leaves it undefined, and the GPU then reads what its register held. It gets "= (float3)0", an out
+//    parameter an assignment at the function's start. Types that are or hold a texture or sampler are left alone.
 
 #include <ORGModuleServices/Fx/FxModel.h>
 
@@ -29,9 +32,10 @@ struct DxcRewrite {
     std::string text;
     std::uint32_t capturesRewritten = 0;      // local-class methods given their enclosing values as parameters
     std::uint32_t initializersRewritten = 0;  // brace initializers turned into member assignments
+    std::uint32_t valuesZeroed = 0;           // locals and out parameters given a zero to start with
     std::vector<Diagnostic> diagnostics;      // Info: each rewrite and each construct left alone, with its line
 
-    std::uint32_t Count() const { return capturesRewritten + initializersRewritten; }
+    std::uint32_t Count() const { return capturesRewritten + initializersRewritten + valuesZeroed; }
 };
 
 /** @brief Rewrites a_text's FXC-only constructs (see above). Text that needs nothing comes back unchanged. */

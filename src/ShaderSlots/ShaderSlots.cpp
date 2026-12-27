@@ -319,6 +319,31 @@ void BuildFunctionDefs(std::unordered_map<std::string, std::vector<TSNode>>& fun
     }
 }
 
+// Whether a line holds attributes alone ("[numthreads(8, 8, 1)]", "[a] [b] // c"). A whole declaration can follow its
+// attributes on one line, and is not part of the function after it.
+bool IsAttributeLine(std::string_view line)
+{
+    size_t at = 0;
+    bool any = false;
+    for (;;) {
+        at = line.find_first_not_of(" \t\r\n", at);
+        if (at == std::string_view::npos || line.substr(at).starts_with("//")) return any;
+        if (line[at] != '[') return false;
+        int depth = 0;
+        bool quoted = false;
+        for (; at < line.size(); ++at) {
+            const char c = line[at];
+            if (c == '"') quoted = !quoted;
+            else if (quoted) continue;
+            else if (c == '[') ++depth;
+            else if (c == ']' && --depth == 0) break;
+        }
+        if (at == line.size()) return false;
+        ++at;
+        any = true;
+    }
+}
+
 uint32_t
 shrinkToIncludeDecorators(const char* src, uint32_t origStart)
 {
@@ -343,7 +368,7 @@ shrinkToIncludeDecorators(const char* src, uint32_t origStart)
             newStart = (uint32_t)lineBegin;
             continue;
         }
-        if (sv[first] == '[') {
+        if (IsAttributeLine(sv)) {
             // decorator: include this line too
             newStart = (uint32_t)lineBegin;
             continue;

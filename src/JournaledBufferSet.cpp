@@ -160,7 +160,9 @@ JournaledPublication JournaledBufferSet::Publish(std::span<const JournaledPartRe
             publication.runs += version.runs;
         }
     } catch (...) {
-        // Writes already queued land in backings that now hold nothing (written whole when next leased); the leases go here.
+        // The backings now hold nothing (written whole when next leased), and the leases go here. Writes still queued are cancelled:
+        // in one batch with the next lease's they would have no order against them.
+        for (const auto& ticket : tickets) ticket->Cancel();
         for (auto& version : publication.parts)
             if (version.lease) version.lease->contentEpoch.store(0, std::memory_order_release);
         throw;
