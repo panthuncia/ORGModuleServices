@@ -15,11 +15,13 @@ namespace org::services::memory {
  *
  * The allocator frees a block that empties only when a second one is already empty, or when the budget is exceeded at that
  * moment. Each pool keeps one empty block in reserve, and nothing looks at the empty blocks again when the budget falls later
- * (another application takes video memory while the host runs in the background). Once a second, and at once when the host's
- * window gets the focus back, this reads the budget again; while use is over the target (BudgetTarget), or system memory is at 90%
+ * (another application takes video memory while the host runs in the background). Once a second, at once when the host's
+ * window gets the focus back, and every frame while somebody waits for memory (BudgetTarget::Want), this reads the budget again; while use is over the target (BudgetTarget), or system memory is at 90%
  * of its own budget, it frees every empty block of that kind, the reserve blocks included, and the range pool's kept pages. An
  * empty block holds no allocation, so nothing the GPU uses goes. Nothing moves: free space inside blocks that still hold
  * allocations is the mover's (org::relocation::Mover).
+ *
+ * Each check also sets what the allocator's spillable allocations leave free (BudgetTarget::Reserve).
  *
  * Logs what it frees and each crossing of the target through spdlog.
  */
