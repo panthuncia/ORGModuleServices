@@ -430,7 +430,9 @@ bool org::DynamicBuffer::PublishReadyAsyncResizeLocked(bool wait) {
         });
         return false;
     }
-    const bool logicalCapacityAlreadyExtended = m_capacity >= newCapacity;
+    // The allocation index covers the logical capacity, which grows ahead of the backing.
+    const size_t previousCapacity = m_capacity;
+    const bool logicalCapacityAlreadyExtended = previousCapacity >= newCapacity;
     m_pendingResizeCapacity = 0;
     m_requestedResizeCapacity = 0;
     m_pendingResizeValid = false;
@@ -446,7 +448,7 @@ bool org::DynamicBuffer::PublishReadyAsyncResizeLocked(bool wait) {
     }
     if (!logicalCapacityAlreadyExtended) {
         BT_ZONE_SCOPE("DynamicBuffer::PublishReadyAsyncResizeLocked::MergeFreeBlock");
-        size_t newBlockOffset = previousBackingCapacity;
+        size_t newBlockOffset = previousCapacity;
         if (!m_blocksByOffset.empty()) {
             auto lastIt = std::prev(m_blocksByOffset.end());
             if (lastIt->second.isFree) {

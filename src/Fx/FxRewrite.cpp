@@ -28,6 +28,9 @@ struct LocalValue {
     std::string name;
     std::string declaration;  // the parameter it becomes: its type and declarator, as "float3 color" or "float w[4]"
     std::uint32_t begin = 0;  // where it is declared
+    std::uint32_t scopeEnd = ~0u;  // where its scope ends; a parameter's holds the whole function
+
+    bool VisibleAt(std::uint32_t a_at) const { return begin < a_at && a_at < scopeEnd; }
 };
 
 struct Member {
@@ -199,7 +202,17 @@ private:
 
     // The values a scope declares: parameters and locals, with the text each becomes as a parameter.
 
-    void AddValue(std::vector<LocalValue>& a_values, TSNode a_type, TSNode a_declarator) const {
+    /** @brief The end of the block a local declaration is in. A for's variable counts as visible after its loop, as old HLSL has it. */
+    static std::uint32_t ScopeEnd(TSNode a_declaration) {
+        for (TSNode n = ts_node_parent(a_declaration); !ts_node_is_null(n); n = ts_node_parent(n)) {
+            if (Type(n) == "compound_statement") {
+                return ts_node_end_byte(n);
+            }
+        }
+        return ~0u;
+    }
+
+    void AddValue(std::vector<LocalValue>& a_values, TSNode a_type, TSNode a_declarator, std::uint32_t a_scopeEnd = ~0u) const {
         TSNode declarator = a_declarator;
         if (Type(declarator) == "init_declarator") {
             declarator = Field(declarator, "declarator");
@@ -208,7 +221,7 @@ private:
         if (ts_node_is_null(name) || ts_node_is_null(a_type)) {
             return;
         }
-        a_values.push_back({ std::string(Text(name)), std::format("{} {}", Text(a_type), Text(declarator)), ts_node_start_byte(name) });
+        a_values.push_back({ std::string(Text(name)), std::format("{} {}", Text(a_type), Text(declarator)), ts_node_start_byte(name), a_scopeEnd });
     }
 
     void AddParameters(std::vector<LocalValue>& a_values, TSNode a_definition) const {
@@ -236,7 +249,7 @@ private:
             if (type == "declaration") {
                 const auto declaredType = Field(a_node, "type");
                 for (const auto& declarator : Fields(a_node, "declarator")) {
-                    AddValue(a_values, declaredType, declarator);
+                    AddValue(a_values, declaredType, declarator, ScopeEnd(a_node));
                 }
             }
             return true;
@@ -314,7 +327,7 @@ private:
             if (ownNames.contains(name)) {
                 return false;
             }
-            if (!std::ranges::any_of(a_enclosing, [&](const LocalValue& v) { return v.name == name && v.begin < classBegin; })) {
+            if (!std::ranges::any_of(a_enclosing, [&](const LocalValue& v) { return v.name == name && v.VisibleAt(classBegin); })) {
                 return false;
             }
             read.insert(name);
@@ -365,13 +378,23 @@ private:
             return Note(method, std::format("{} is called from inside its class or through an instance; left as it is", where));
         }
 
-        // The values as parameters, in the order the function declares them.
-        std::string parameters, arguments;
+        // The values as parameters, in the order the function declares them. Of several visible by one name, the last declared
+        // hides the others.
+        std::vector<const LocalValue*> captured;
         for (const auto& v : a_enclosing) {
-            if (read.contains(v.name) && v.begin < classBegin && arguments.find(std::format(", {},", v.name)) == std::string::npos) {
-                parameters += ", " + v.declaration;
-                arguments += ", " + v.name;
+            if (!read.contains(v.name) || !v.VisibleAt(classBegin)) {
+                continue;
             }
+            if (const auto same = std::ranges::find(captured, v.name, &LocalValue::name); same != captured.end()) {
+                *same = &v;
+            } else {
+                captured.push_back(&v);
+            }
+        }
+        std::string parameters, arguments;
+        for (const auto* v : captured) {
+            parameters += ", " + v->declaration;
+            arguments += ", " + v->name;
         }
         const auto parameterList = Field(FunctionDeclarator(method), "parameters");
         const bool noParameters = ts_node_named_child_count(parameterList) == 0;

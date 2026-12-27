@@ -104,7 +104,7 @@ public:
         std::uint64_t requestFingerprint = 0);
     // Derived latest-value intent. Intermediate successors that were submitted
     // through this API and have not started may be replaced; exact Request
-    // versions are never coalesced.
+    // versions are never coalesced. A replaced version ends Superseded.
     ArtifactRequestStatus SubmitLatestIntent(ArtifactKey key, std::uint64_t desiredRevision,
         std::vector<ArtifactRequirement> requirements = {}, ArtifactPayload input = {},
         std::uint64_t requestFingerprint = 0);
@@ -132,6 +132,9 @@ public:
         std::vector<DependencyExpression> dependencies, ArtifactPayload input = {},
         std::uint64_t requestFingerprint = 0);
     bool Invalidate(ArtifactKey key, std::uint64_t desiredRevision);
+    // Cancel and Release (which also forgets the address) end the versions of the address that did not reach the GPU:
+    // their exact dependents fail and their awaiters run onTerminal. Finished versions stay readable while something
+    // holds them, and work that already runs on the GPU still carries its version to GpuReady.
     void Cancel(ArtifactKey key);
     void Release(ArtifactKey key);
     void ReleaseBatch(std::span<const ArtifactKey> keys);

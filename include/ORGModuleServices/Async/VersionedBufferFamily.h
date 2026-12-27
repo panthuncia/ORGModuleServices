@@ -25,7 +25,8 @@ namespace org::services {
  * Binding: the graph's (StateGraph<Binding>) identity types. Requests (each method's template parameter): the host's request
  * service, providing
  *   - `typename Binding::ArtifactRequestResult SubmitLatest(typename Binding::ArtifactIntent)`;
- *   - `void PostLatest(typename Binding::ArtifactIntent)` (lock-free posting for the owner thread; Post* only).
+ *   - `void PostLatest(typename Binding::ArtifactIntent)` (lock-free posting for the owner thread; Post* only);
+ *   - `Snapshot(ArtifactAddress)` and `Snapshot(ArtifactVersionID)`, the graph's (RetireFailed only).
  *
  * Thread-safe; its mutex is BasicRenderer's (moved with it, not new).
  */
@@ -69,7 +70,10 @@ public:
     template <class Requests>
     [[nodiscard]] ArtifactRequestResult RequestContentSnapshot(Requests& requests, std::shared_ptr<runtime::IUploadService> uploads,
         std::span<const std::byte> bytes, std::uint64_t elementCount, std::uint64_t capacity = 0);
-    /** @brief A journal capture at `revision` (its writeSequence); the same revision again returns the handle already requested. */
+    /**
+     * @brief A journal capture at `revision` (its writeSequence); the same revision again returns the handle already requested. The
+     * version's own revision is that plus the builds that failed (RetireFailed), so compare journals by its writeSequence.
+     */
     template <class Requests>
     [[nodiscard]] ArtifactRequestResult RequestCapture(
         Requests& requests, std::shared_ptr<runtime::IUploadService> uploads, std::uint64_t revision, BufferJournal::Capture capture);
@@ -88,6 +92,13 @@ public:
     [[nodiscard]] ArtifactVersionID PostSnapshot(Requests& requests, std::shared_ptr<runtime::IUploadService> uploads, std::uint64_t revision,
         std::span<const std::byte> bytes, std::uint64_t elementCount, std::uint64_t capacity = 0);
     /**
+     * @brief Forgets the newest journal or content version when it ended without a buffer, and returns whether it had. A failed
+     * version stays failed, and its revision requested again returns it: after this, the same contents get a new revision. Versions
+     * requested at the caller's own revision (RequestSnapshot, RequestGpuWritten, PostSnapshot) are the caller's to raise.
+     */
+    template <class Requests>
+    bool RetireFailed(const Requests& requests);
+    /**
      * @brief A version of this family became the published one: it is the successor's predecessor, and the version it replaces is
      * bound to the pool clock's Completed() + 2·framesInFlight + 1 (its backing is not reused before).
      */
@@ -105,6 +116,7 @@ private:
     std::mutex m_mutex;
     std::shared_ptr<const PublishedBufferVersion> m_previous;
     std::uint64_t m_lastJournalRevision = 0;
+    std::uint64_t m_failedJournalBuilds = 0;  // added to the revision of every journal version; never decreases
     ArtifactVersionHandle m_lastJournalHandle;
     // Only the current semantic image is remembered: keeping every historical fingerprint grew CPU memory with world streaming.
     std::uint64_t m_lastContentFingerprint = 0;
@@ -255,7 +267,7 @@ typename VersionedBufferFamily<Binding>::ArtifactRequestResult VersionedBufferFa
     std::lock_guard familyLock(m_mutex);
     if (revision == m_lastJournalRevision && m_lastJournalHandle)
         return {async::ArtifactRequestStatus::AlreadyDesired, m_lastJournalHandle.version.generation, m_lastJournalHandle.version, m_lastJournalHandle.lease};
-    auto result = requests.SubmitLatest(MakeCaptureIntent(std::move(uploads), revision, std::move(capture)));
+    auto result = requests.SubmitLatest(MakeCaptureIntent(std::move(uploads), revision + m_failedJournalBuilds, std::move(capture)));
     if (result) {
         m_lastJournalRevision = revision;
         m_lastJournalHandle = result.Handle();
@@ -269,11 +281,37 @@ typename VersionedBufferFamily<Binding>::ArtifactVersionID VersionedBufferFamily
     Requests& requests, std::shared_ptr<runtime::IUploadService> uploads, std::uint64_t revision, BufferJournal::Capture capture) {
     if (!uploads || revision == 0 || capture.writeSequence != revision) return {};
     std::lock_guard familyLock(m_mutex);
-    if (revision == m_lastJournalRevision) return {m_config.address, revision, 0};
-    requests.PostLatest(MakeCaptureIntent(std::move(uploads), revision, std::move(capture)));
+    const auto versionRevision = revision + m_failedJournalBuilds;
+    if (revision == m_lastJournalRevision) return {m_config.address, versionRevision, 0};
+    requests.PostLatest(MakeCaptureIntent(std::move(uploads), versionRevision, std::move(capture)));
     m_lastJournalRevision = revision;
     m_lastJournalHandle = {};
-    return {m_config.address, revision, 0};
+    return {m_config.address, versionRevision, 0};
+}
+
+template <class Binding>
+template <class Requests>
+bool VersionedBufferFamily<Binding>::RetireFailed(const Requests& requests) {
+    // A posted version is the address's current one: its revision names it.
+    const auto ended = [](const auto& snapshot, std::uint64_t revision) {
+        return snapshot.revision == revision && (snapshot.readiness == async::ArtifactReadiness::Failed ||
+            snapshot.readiness == async::ArtifactReadiness::Cancelled || snapshot.readiness == async::ArtifactReadiness::Superseded);
+    };
+    std::lock_guard lock(m_mutex);
+    bool retired = false;
+    if (m_lastJournalRevision != 0 &&
+        ended(m_lastJournalHandle ? requests.Snapshot(m_lastJournalHandle.version) : requests.Snapshot(m_config.address),
+            m_lastJournalRevision + m_failedJournalBuilds)) {
+        ++m_failedJournalBuilds;
+        m_lastJournalRevision = 0;
+        m_lastJournalHandle = {};
+        retired = true;
+    }
+    if (m_lastContentRevision != 0 && ended(requests.Snapshot(m_config.address), m_lastContentRevision)) {
+        m_lastContentRevision = 0;
+        retired = true;
+    }
+    return retired;
 }
 
 template <class Binding>
