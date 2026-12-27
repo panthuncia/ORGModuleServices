@@ -1,7 +1,10 @@
 #include <ORGModuleServices/StagedBuilds.h>
 
 #include <OpenRenderGraph/GraphHost.h>
+#include <OpenRenderGraph/MemoryGate.h>
 #include <Resources/ResourceIdentifier.h>
+
+#include <rhi_freed_memory.h>
 
 #include <algorithm>
 #include <atomic>
@@ -9,6 +12,7 @@
 #include <format>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -58,6 +62,13 @@ struct StagedBuilds::Impl {
         std::unique_ptr<org::GraphHost::EpochGraph> graph;
         BuildContext context;
         std::string error;  // a throw out of BuildEpochGraph itself
+        std::uint64_t freedBefore = 0;  // rhi::FreedMemoryBytes() from before the build
+    };
+
+    // An epoch whose last build the device refused memory. It is built again once some came free; its graph runs on meanwhile.
+    struct Starved {
+        org::memory::MemoryPatience patience{ org::memory::Need::Must };
+        std::optional<org::memory::Shortage> shortage;
     };
 
     struct Group {
@@ -85,6 +96,7 @@ struct StagedBuilds::Impl {
     std::map<std::uint64_t, Group> groups;
     std::unordered_set<std::uint32_t> inFlight;
     std::unordered_map<std::uint32_t, std::uint64_t> failedAt;  // the request count its last build failed at
+    std::unordered_map<std::uint32_t, Starved> starved;
     std::unordered_map<std::uint32_t, std::uint32_t> supersededInARow;
     std::unordered_map<std::uint32_t, std::uint32_t> rejectedInARow;
     std::uint64_t groupSerial = 0;
@@ -139,6 +151,7 @@ struct StagedBuilds::Impl {
         done->context.input = done->job.input;
         std::scoped_lock lock(buildMutex);
         BuildScope scope(done->context);
+        done->freedBefore = rhi::FreedMemoryBytes();
         try {
             done->graph = desc.host->BuildEpochGraph(done->job.epoch, done->job.reason);
             // The host's diagnostics read the graph on the build thread, before the attach takes it.
@@ -232,6 +245,8 @@ struct StagedBuilds::Impl {
         } else if (!host.RebuildRequested(epoch)) {
             return false;
         }
+        if (const auto starving = starved.find(epoch); starving != starved.end() && !starving->second.patience.Due(rhi::FreedMemoryBytes(), Clock::now()))
+            return false;
         const auto failed = failedAt.find(epoch);
         return failed == failedAt.end() || failed->second != host.RebuildRequests(epoch);
     }
@@ -302,13 +317,39 @@ struct StagedBuilds::Impl {
         desc.host->RequestRebuild(epoch, std::format("its last build was rejected at the {}", at));
     }
 
+    // Asks for a build that was refused memory again, for when some came free. False when it was refused too long.
+    bool Starve(Done& done) {
+        const auto epoch = done.job.epoch;
+        const auto bytes = done.graph->RefusedBytes();
+        const auto now = Clock::now();
+        auto& starving = starved[epoch];
+        const bool first = !starving.shortage;
+        if (!starving.patience.Refused(done.freedBefore, bytes, now))
+            return false;
+        starving.shortage.reset();
+        starving.shortage.emplace(bytes);
+        if (first)
+            Log(BuildLogLevel::Warning, "[ORG] build manager: no memory to build {}: built again once some came free{} ({}). Free: {}", Label(epoch),
+                desc.host->Graph(epoch) ? ", its previous graph keeps running" : "", done.graph->Error(), org::memory::DescribeFree());
+        desc.host->RequestRebuild(epoch, "its last build found no memory");
+        return true;
+    }
+
     // Attaches one finished build or drops it. Returns whether it was attached or staged.
     bool Finish(Done& done) {
         auto& host = *desc.host;
         const auto epoch = done.job.epoch;
         if (!done.graph || !done.graph->Built()) {
-            Fail(done, done.graph ? done.graph->Error() : done.error);
+            const bool refused = done.graph && done.graph->RefusedBytes();
+            if (refused && Starve(done))
+                return false;
+            starved.erase(epoch);
+            Fail(done, done.graph ? done.graph->Error() + (refused ? ". Free: " + org::memory::DescribeFree() : std::string()) : done.error);
             return false;
+        }
+        if (const auto starving = starved.find(epoch); starving != starved.end()) {
+            Log(BuildLogLevel::Info, "[ORG] build manager: {} has its memory after {} ms", Label(epoch), starving->second.patience.Waited(Clock::now()).count());
+            starved.erase(starving);
         }
         // Read now, since an attach takes the graph.
         const double buildMs = done.graph->BuildMilliseconds();
@@ -495,6 +536,7 @@ struct StagedBuilds::Impl {
         finished.clear();
         groups.clear();
         inFlight.clear();
+        starved.clear();
         changes.clear();
     }
 
@@ -513,6 +555,8 @@ struct StagedBuilds::Impl {
         std::vector<std::uint32_t> changedEpochs;
         call.changed = m.AttachFinished(changedEpochs);
         m.RequestStale();
+        // One that a build elsewhere answered, or nobody asks for any more, wants no memory.
+        std::erase_if(m.starved, [&](const auto& entry) { return !m.inFlight.contains(entry.first) && !m.desc.host->RebuildRequested(entry.first); });
         if (m.changes.empty())
             m.Dispatch();
         // The listener hears of every poll, since any may stage its epochs.
