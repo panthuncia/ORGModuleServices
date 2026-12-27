@@ -135,7 +135,7 @@ past the end takes element 0, as in FX11. When a value changes the host lowers a
 
 ## DXC rewrites (`RewriteForDxc`)
 
-Some preset code compiles with FXC and not with DXC. `RewriteForDxc` parses the preprocessed text with tree-sitter's HLSL
+Some preset code compiles with FXC and not with DXC, or compiles with both and gives other values. `RewriteForDxc` parses the preprocessed text with tree-sitter's HLSL
 grammar and rewrites what it fully understands, on the same lines, before the parse:
 
 1. A class or struct declared inside a function whose static methods read the function's parameters or earlier locals (NAT's
@@ -143,6 +143,16 @@ grammar and rewrites what it fully understands, on the same lines, before the pa
    a method reads become extra parameters, and every `Class::method(...)` call in the function passes them.
 2. A local brace initializer of a struct that holds a texture or sampler (NAT's `Texture2DAtlas r = {t, k};`). DXC:
    "initializer for type unimplemented". It becomes a declaration and one assignment per member.
+3. A local or an `out` parameter without a value (`float3 sum; for (...) sum += ...;`). FXC starts it at zero and says
+   nothing. DXC leaves it undefined and says nothing either, so the sum holds whatever the register had, NaN included.
+   Numeric scalars, vectors, matrices, arrays and structs of these get ` = (T)0`, each declarator of a statement and those of
+   `for` loops too, and an `out` parameter is set at the start of the function, so an early return leaves it at zero.
+   `static`, `const`, `uniform` and `groupshared` declarations, globals, textures, samplers and structs that hold one are left
+   alone. So is a local with the name of its own type, which hides the type from the cast (Info note).
+
+The text is preprocessed, so what a macro declares is an ordinary declaration here. A zero that is overwritten before it is
+read is gone after optimisation, with two exceptions: an array indexed by a variable is really filled, and a struct the entry
+point returns has its outputs stored twice.
 
 Anything else is left as it is with an Info note, and DXC's error then names it. Assignment to a vector constructor
 (`float2(a, b) = ...;`, NAT's `enbeffectprepass.fx`) is not rewritten.
@@ -151,16 +161,19 @@ Anything else is left as it is with an Info note, and DXC's error then names it.
 
 `ORGFxParseCheck` (built with `ORG_MODULE_SERVICES_BUILD_TESTS`, Windows only) runs a host's text steps on each `.fx`
 (`D3DPreprocess` with includes from the preset folder, stringify expansion, `#line` stripping), parses it and prints the
-techniques, chains, passes, entry resolution, globals with their offsets and defaults, textures, samplers, UI variables and
-every diagnostic. It compiles pixel entries with FXC (`ps_5_0`) until one reads `$Globals` and compares each variable's
-offset, size and default bytes with FXC's reflection. With `--dxc <dxc.exe>` it also lowers every pass and compiles both
-wrappers with DXC, keeping the sources in `--out`. The tests run it over `tests/Fx/testdata`: `constructs.fx` (the syntax
-presets do not use), `shader-arrays.fx`, `packing.fx`, `many-resources.fx` and `dxc-rewrites.fx` (both rewrites and the cases left alone). `ORGFxValuesTests`
-checks `Values` against FX11's accessor rules, and `ORGFxLowerTests` the array indices FX11 takes and refuses and the semantics
-of nested structs. `--fx5` also compiles a file with FXC's `fx_5_0`, to show that FX11 accepts it.
+techniques, chains, passes, entry resolution, globals with their offsets and defaults, textures, samplers, UI variables
+and every diagnostic. It compiles pixel entries with FXC (`ps_5_0`) until one reads `$Globals` and compares each
+variable's offset, size and default bytes with FXC's reflection. With `--dxc <dxc.exe>` it also lowers every pass and
+compiles both wrappers with DXC to SPIR-V and to DXIL, keeping the sources and listings in `--out`. A listing that
+computes with an undefined value fails the stage. `--no-rewrite` leaves the DXC rewrites out, to show what they change.
+The tests run it over `tests/Fx/testdata`: `constructs.fx` (the syntax presets do not use), `shader-arrays.fx`,
+`packing.fx`, `many-resources.fx` and `dxc-rewrites.fx` (the rewrites and the cases left alone). `ORGFxRewriteTests`
+checks the text of the third rewrite case by case, `ORGFxValuesTests` checks `Values` against FX11's accessor rules, and
+`ORGFxLowerTests` the array indices FX11 takes and refuses and the semantics of nested structs. `--fx5` also compiles a
+file with FXC's `fx_5_0`, to show that FX11 accepts it.
 
 ```
-ORGFxParseCheck [-v] [--fx5] [--dxc C:\VulkanSDK\<ver>\Bin\dxc.exe] [--out <folder>] [--expect-rewrites <n>] <preset folder or .fx>...
+ORGFxParseCheck [-v] [--fx5] [--dxc C:\VulkanSDK\<ver>\Bin\dxc.exe] [--no-rewrite] [--out <folder>] [--expect-rewrites <n>] <preset folder or .fx>...
 ```
 
 Over the presets it was developed against (NAT 3.1.1C, Rudy ENB for Obsidian Weathers; Silent Horizons is encrypted and
