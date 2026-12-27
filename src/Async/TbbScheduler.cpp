@@ -565,7 +565,11 @@ struct TbbScheduler::State : std::enable_shared_from_this<TbbScheduler::State> {
         t_schedulerThread = true;
         t_blockingLane = true;
         NameThread(desc.namePrefix + " blocking worker " + std::to_string(a_index));
-        SetOsPriority(OsPriority::Lowest);
+        {
+            std::lock_guard lock(blocking.mutex);  // Shutdown raises the priority under it, for good
+            if (!stopping.load())
+                SetOsPriority(OsPriority::Lowest);
+        }
         for (;;) {
             Job* job = nullptr;
             {
@@ -1142,6 +1146,14 @@ void TbbScheduler::Shutdown() {
         std::lock_guard lock(state->timerMutex);
         state->stopping.store(true);
     }
+#ifdef _WIN32
+    {
+        // Shutdown waits for these threads. At the lowest priority a busy machine may not run them for seconds.
+        std::lock_guard lock(state->blocking.mutex);
+        for (auto& thread : state->blocking.threads)
+            SetThreadPriority(static_cast<HANDLE>(thread.native_handle()), THREAD_PRIORITY_NORMAL);
+    }
+#endif
     // The timer drops its jobs as cancelled and leaves.
     state->timerWake.notify_one();
     state->timerThread.join();

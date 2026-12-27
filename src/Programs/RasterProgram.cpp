@@ -275,6 +275,7 @@ std::shared_ptr<const RasterProgram> RasterProgram::Load(rhi::Device device, con
     program->constantWords = desc.constantWords;
     program->targetCount = static_cast<std::uint32_t>(desc.targets.size());
     program->hasDepth = desc.depthFormat != rhi::Format::Unknown;
+    program->topology = desc.topology;
     rhi::PushConstantRangeDesc constants{};
     constants.visibility = rhi::ShaderStage::AllGraphics;
     constants.num32BitValues = desc.constantWords;
@@ -440,7 +441,7 @@ bool RasterProgram::Draw(org::RecordingContext& recording, const DrawDesc& draw)
     auto& commands = recording.Commands();
     // BeginPass sets viewport 0 and the scissor to the render area. A draw's own replace them inside this pass.
     commands.BeginPass(BeginInfo({ colours.data(), targetCount }, draw.depth ? &depth : nullptr, draw.viewport, draw.debugName));
-    commands.SetPrimitiveTopology(rhi::PrimitiveTopology::TriangleList);
+    commands.SetPrimitiveTopology(topology);
     commands.BindLayout(layout->GetHandle());
     commands.BindPipeline(Pipeline(recording));
     RecordDraw(recording, draw);
@@ -482,7 +483,8 @@ bool RasterProgram::Draw(PassRun& run, const DrawDesc& draw) const {
     } else {
         run.End();
         commands.BeginPass(BeginInfo({ colours.data(), targetCount }, draw.depth ? &depth : nullptr, draw.viewport, draw.debugName));
-        commands.SetPrimitiveTopology(rhi::PrimitiveTopology::TriangleList);
+        commands.SetPrimitiveTopology(topology);
+        run.m_topology = topology;
         run.m_open = true;
         run.m_colours = colours;
         run.m_colourCount = targetCount;
@@ -491,6 +493,10 @@ bool RasterProgram::Draw(PassRun& run, const DrawDesc& draw) const {
         run.m_area = draw.viewport;
         run.m_layout = {};
         run.m_pipeline = {};
+    }
+    if (run.m_topology != topology) {
+        commands.SetPrimitiveTopology(topology);
+        run.m_topology = topology;
     }
     const auto layoutHandle = layout->GetHandle();
     if (layoutHandle.index != run.m_layout.index || layoutHandle.generation != run.m_layout.generation) {

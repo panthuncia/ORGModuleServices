@@ -172,7 +172,7 @@ std::shared_ptr<const ComputeProgram> ComputeProgram::Load(rhi::Device device, c
     constants.visibility = rhi::ShaderStage::Compute;
     constants.num32BitValues = desc.constantWords;
     const auto tables = build::BoundPushTableRanges({ artifact.binary }, desc.constantWords, rhi::ShaderStage::Compute);
-    if (device.CreatePipelineLayout(rhi::PipelineLayoutDesc{ .ranges = { tables.data(), static_cast<std::uint32_t>(tables.size()) }, .pushConstants = { &constants, 1 },
+    if (device.CreatePipelineLayout(rhi::PipelineLayoutDesc{ .ranges = { tables.data(), static_cast<std::uint32_t>(tables.size()) }, .pushConstants = { &constants, desc.constantWords ? 1u : 0u },
             .flags = rhi::PipelineLayoutFlags::PF_None }, program->layout) != rhi::Result::Ok) {
         build::Log(ProgramLogLevel::Error, std::format("{}: the pipeline layout could not be created", desc.source));
         return {};
