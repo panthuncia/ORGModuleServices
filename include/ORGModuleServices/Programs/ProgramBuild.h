@@ -122,6 +122,20 @@ bool BoundPushTables();
 std::vector<rhi::LayoutBindingRange> BoundPushTableRanges(std::initializer_list<std::span<const std::byte>> a_stages, uint32_t a_constantWords,
     rhi::ShaderStage a_visibility);
 
+// What a program's slot holds for each version. A layout names the bound push tables its shaders declare, and a build with other
+// defines can declare others, so a version whose tables differ from the program's own layout brings its own.
+struct ProgramVersion {
+    rhi::PipelineLayoutPtr layout;  // empty: the program's own
+    rhi::PipelinePtr pipeline;      // released before the layout it was made under
+};
+
+// The layout of a program with these push constants and bound push tables.
+rhi::Result CreateProgramLayout(rhi::Device a_device, uint32_t a_constantWords, std::span<const rhi::LayoutBindingRange> a_tables,
+    rhi::ShaderStage a_visibility, rhi::PipelineLayoutPtr& a_layout);
+
+// Whether two layouts bind the same push tables, in any order.
+bool SameTables(std::span<const rhi::LayoutBindingRange> a_left, std::span<const rhi::LayoutBindingRange> a_right);
+
 } // namespace program_build
 
 } // namespace org::services

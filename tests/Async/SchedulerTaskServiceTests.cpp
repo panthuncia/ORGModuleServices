@@ -1,6 +1,7 @@
 // The OpenRenderGraph task service over the scheduler: where each priority runs, scope counting, delays, ParallelFor and
 // the report of a task that throws.
 #include <ORGModuleServices/Async/SchedulerTaskService.h>
+#include <ORGModuleServices/Async/TbbScheduler.h>
 
 #include <algorithm>
 #include <atomic>

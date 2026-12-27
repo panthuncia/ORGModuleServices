@@ -69,6 +69,10 @@ struct LiveBuild {
 struct LiveRebuildRequest {
     uint64_t fingerprint{};  // the slot's payload's
     bool force{};            // build it even when the fingerprint is unchanged
+    // Set once a newer reload replaces this one, whose results are then dropped. A rebuild looks at it before each costly step, and
+    // calls done with any error. Its compile requests take it as their abandoned flag.
+    std::shared_ptr<const std::atomic<bool>> superseded;
+    bool Superseded() const noexcept { return superseded && superseded->load(std::memory_order_acquire); }
 };
 using LiveRebuildDone = std::function<void(LiveBuild)>;
 // Builds the pipeline again from its shader files as they are now. It must not block: it may run on a thread a compile it waits for
@@ -94,7 +98,9 @@ struct LivePipelineDesc {
 // A module registers each pipeline it builds, once, with how to build it again, and gets a slot its consumers hold and bind through.
 // An entry is weak: it dies with its slot's last holder. RequestReload (any thread) asks for the entries of a changed shader file
 // (or all) to be rebuilt; the owner's Service starts them on the registry's executor and, once every rebuild is in, publishes the
-// changed payloads as new versions of their slots at the next Generation. Nothing a holder has changes: a holder binds the version
+// changed payloads as new versions of their slots at the next Generation. A reload asked for while one runs supersedes it: nothing of
+// the older one is published, and the new one rebuilds its entries too, so a Generation's versions are all from the same files and
+// host inputs (SetInputs). Nothing a holder has changes: a holder binds the version
 // its pin names (Pin, LivePipelineSlot::At). Release drops the versions no live pin binds any more; their payloads are held until
 // Retire passes the point they were dropped at. A failed rebuild leaves its slot alone, logged.
 class PipelineRegistry {
@@ -108,10 +114,15 @@ public:
     // every reload is refused. Setup: before the registry is shared with other threads.
     void Configure(ServiceSubmit submit);
 
+    // The revision of what the rebuilds read from the host besides the shader files, its defines say. It moves before a rebuild can read
+    // a new value. A reload whose rebuilds may have read values of two revisions is not published: it starts over. The function is
+    // called under the registry's lock, on the owner thread. Setup.
+    void SetInputs(std::function<uint64_t()> revision);
+
     // Any thread. payload: the pipeline as built, the slot's first version (at the current Generation); fingerprint: what it was
     // built from, which a rebuild compares against; builtFor: SourcesGeneration as it was when its shader files were read. An entry
-    // built for an earlier generation (its build started before a reload began reading the files) is rebuilt by the next Service,
-    // so no pipeline keeps the files of before.
+    // built for an earlier generation (its build started before a reload began reading the files) is rebuilt by the next Service, or
+    // with the running reload before that publishes, so no pipeline keeps the files of before.
     std::shared_ptr<LivePipelineSlot> Register(LivePipelineDesc desc, PipelinePayload payload, uint64_t fingerprint, uint64_t builtFor);
 
     // Any thread: asks for the entries built from changedFile to be rebuilt (empty: every entry). force: each is built and
@@ -121,12 +132,14 @@ public:
     // Any thread: a pin of the current Generation. Each slot keeps the version it binds while the pin lives.
     std::shared_ptr<const PipelinePin> Pin();
 
-    // The owner thread, once a frame (cheap when nothing is asked): finishes the reload whose rebuilds are all in, publishing its
+    // The owner thread, once a frame (cheap when nothing is asked): drops the running reload when a newer one is asked for or the
+    // host's inputs moved (its queued rebuilds never start, and its entries are in the next one), finishes the reload whose rebuilds are all in, publishing its
     // new payloads as versions of the next Generation (LastReload has its counts and errors, for the owner's log line), and starts
     // the one asked for, after moving SourcesGeneration and telling the listeners.
     struct ServiceResult {
         bool finished{};       // a reload finished in this call
         uint32_t published{};  // the new versions it published; Generation moved when nonzero
+        bool superseded{};     // the running reload was dropped, and one that has its entries started
     };
     ServiceResult Service();
 
@@ -177,13 +190,17 @@ private:
         uint64_t point{};
         PipelinePayload payload;
     };
-    void StartBatch();
+    // part: only the stale entries, as one more part of the reload whose parts so far are done (parts_).
+    void StartBatch(bool part);
+    // The running reload answers an older ask, or older inputs, than there are now.
+    bool Outdated() const;
+    void SupersedeBatch();
     uint32_t FinishBatch();
     void Notify();
     void PruneLocked();
     uint64_t OldestPinnedLocked();
 
-    mutable std::mutex mutex_;  // entries_, request_, pins_, listeners_, outcome_, slots' versions
+    mutable std::mutex mutex_;  // entries_, request_, inputs_, pins_, listeners_, outcome_, slots' versions
     ServiceSubmit submit_;
     std::vector<std::shared_ptr<Entry>> entries_;
     size_t pruneAt_{ 64 };
@@ -194,7 +211,9 @@ private:
         std::vector<std::string> files;  // normalized
     } request_;
     std::atomic<bool> asked_{ false };  // request_ or a stale registration
+    std::function<uint64_t()> inputs_;
     std::shared_ptr<Batch> running_;     // the owner's
+    std::vector<std::shared_ptr<Batch>> parts_;  // the running reload's parts that are done, published with the last one (owner)
     std::atomic<bool> batchRunning_{ false };  // running_ is set, for Idle
     std::vector<std::weak_ptr<const PipelinePin>> pins_;
     size_t prunePinsAt_{ 64 };

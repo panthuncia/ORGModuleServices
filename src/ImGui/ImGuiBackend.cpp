@@ -303,8 +303,7 @@ void DestroyTexture(State& state, ImTextureData& texture)
     texture.SetStatus(ImTextureStatus_Destroyed);
 }
 
-// Answers an ImGui texture request. A texture not yet fully uploaded takes no rectangles, since StageWholeTextures restages
-// it whole.
+// Answers an ImGui texture request. A texture not yet fully uploaded is staged whole, not by its changed rectangles.
 void UpdateTexture(State& state, ImTextureData& texture, std::vector<PendingUpload>& uploads)
 {
     if (texture.Status == ImTextureStatus_WantCreate) {
@@ -341,12 +340,15 @@ void UpdateTexture(State& state, ImTextureData& texture, std::vector<PendingUplo
         const auto found = state.textures.find(texture.GetTexID());
         if (found == state.textures.end())
             return;
-        if (found->second->uploaded.load(std::memory_order_acquire)) {
-            PendingUpload upload{ found->second };
+        // Staged here in both cases: a recording worker may mark the texture uploaded before StageWholeTextures looks at it,
+        // which would then leave the new contents out.
+        PendingUpload upload{ found->second, !found->second->uploaded.load(std::memory_order_acquire) };
+        if (upload.whole)
+            upload.regions.push_back(RegionOf(texture, 0, 0, texture.Width, texture.Height));
+        else
             for (const ImTextureRect& r : texture.Updates)
                 upload.regions.push_back(RegionOf(texture, r.x, r.y, r.w, r.h));
-            uploads.push_back(std::move(upload));
-        }
+        uploads.push_back(std::move(upload));
         texture.SetStatus(ImTextureStatus_OK);
     }
     if (texture.Status == ImTextureStatus_WantDestroy && texture.UnusedFrames > 0)
@@ -363,6 +365,8 @@ void StageWholeTextures(State& state, ImDrawData& drawData, std::vector<PendingU
                 continue;
             const auto found = state.textures.find(data->GetTexID());
             if (found == state.textures.end() || found->second->uploaded.load(std::memory_order_acquire))
+                continue;
+            if (std::ranges::any_of(uploads, [&](const PendingUpload& u) { return u.whole && u.texture == found->second; }))
                 continue;
             PendingUpload upload{ found->second, true };
             upload.regions.push_back(RegionOf(*data, 0, 0, data->Width, data->Height));
@@ -559,7 +563,7 @@ public:
         begin.debugName = pass.name ? pass.name->c_str() : "ImGui";
         commands.BeginPass(begin);
         commands.SetPrimitiveTopology(rhi::PrimitiveTopology::TriangleList);
-        commands.BindLayout(frame->program->layout->GetHandle());
+        commands.BindLayout(frame->program->Layout(recording));
         commands.BindPipeline(frame->program->Pipeline(recording));
         DrawConstants constants{};
         constants.geometryIndex = frame->staging->srvIndex;

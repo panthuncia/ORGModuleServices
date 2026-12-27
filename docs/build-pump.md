@@ -4,19 +4,20 @@
 compiles and pipeline builds on a host scheduler's workers without taking the workers the host's other jobs need. It does
 not depend on a particular scheduler: the host gives it a dispatch function and the widths.
 
-Tasks are of three kinds, run in this order whichever runner takes them:
+Tasks are of four kinds, run in this order whichever runner takes them:
 
 1. `Stage`: a shader stage, mostly a disk cache hit of a few milliseconds, else a compile.
 2. `Pipeline`: a pipeline build from ready stages, which can take a hundred milliseconds or more.
-3. `Background`: a build nothing waits for yet, such as a startup step that builds every pipeline a cache may want.
+3. `Reload`: a stage or pipeline that a shader reload builds again. Its old one is still in use.
+4. `Background`: a build nothing waits for yet, such as a startup step that builds every pipeline a cache may want.
 
 A stage behind a queue of builds would hold its pipeline, and what draws with it, for seconds; builds something waits for
-must not queue behind a cold startup's thousand background builds.
+must not queue behind a cold startup's thousand background builds. A reload of every pipeline can queue thousands of compiles
+of seconds each, so a pipeline that is missing goes ahead of them.
 
 ## Runners
 
-There are two runner pools. Foreground runners take stages and pipeline builds; background runners take every kind,
-background builds last. `Host::width(pool)` caps each pool and is read again at each dispatch: a host typically gives the
+There are two runner pools. Foreground runners take every kind but `Background`; background runners take every kind. `Host::width(pool)` caps each pool and is read again at each dispatch: a host typically gives the
 foreground half its preparation workers, and widens the background pool while nothing else needs the workers (no frame
 renders, or foreground builds are queued) and narrows it otherwise. A runner past a narrowed width gives its slot back when
 its task ends.

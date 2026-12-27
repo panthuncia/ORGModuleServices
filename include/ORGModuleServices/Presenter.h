@@ -28,8 +28,10 @@ namespace org::services {
  * - the swap chain and its size, which a present remakes at the window's client size after a mode change or failure;
  * - a present timeline with one value per present slot: a slot is reused once its last copy finished on the GPU;
  * - on D3D12, the wait on the swap chain's frame latency object (Vulkan's Present blocks by itself);
- * - result handling: ModeChanged and other failures remake the swap chain at the next present, a lost, removed or hung device
- *   stops presenting for good (Lost);
+ * - result handling: ModeChanged and other failures remake the swap chain at the next present (unless BasicRHI's Present has
+ *   made it again already), a lost, removed or hung device
+ *   stops presenting for good (Lost), and a swap chain that cannot be remade as it is waits for the host to replace it
+ *   (ColorSpaceLost, SurfaceLost);
  * - an optional GPU timer around each copy.
  *
  * The host adds its own steps through Hooks: logging, fatal errors, timing readouts and its work around the Present call.
@@ -50,8 +52,14 @@ public:
         Done,
         // Nothing to do now: no source, a window without a client area, or a client that no longer submits.
         Skipped,
-        // A resize waits until the window has a client area; the next present remakes the swap chain.
+        // The window can have no swap chain now: it is minimized, or changed while one was made. After Resize the next present remakes
+        // the swap chain. After Replace the caller asks again, at the first present with WindowDrawable().
         Deferred,
+        // The output no longer takes the swap chain's colour space (HDR was switched off, or the HDR monitor is gone). Nothing is
+        // shown until the host replaces the swap chain with one in a colour space the output takes, or the output takes it again.
+        ColorSpaceLost,
+        // The window's surface is lost, and with it the swap chain. Nothing is shown until the host replaces the swap chain.
+        SurfaceLost,
         // The device is lost, or a present's copy never finished: nothing more is shown.
         Lost,
         // The swap chain could not be made.
@@ -122,7 +130,8 @@ public:
      * @brief Copies `source` (`width` by `height`, null: nothing to show) into the current image and presents it. A swap chain
      * whose last present asked for it is remade first. The copy covers the smaller of the source and the images. `vsync` is the
      * caller's; a swap chain made for a presentation layer keeps the vsync it was made with (Replace).
-     * @return Done once presented (a failed Present included: its result is handled); Skipped or Lost when nothing was shown.
+     * @return Done once presented (a failed Present included: its result is handled); Skipped, Lost, ColorSpaceLost or SurfaceLost
+     * when nothing was shown.
      */
     Outcome Present(Resource* source, std::shared_ptr<const void> keepAlive, uint32_t width, uint32_t height, bool vsync);
 
@@ -131,14 +140,19 @@ public:
 
     /**
      * @brief Resizes the swap chain once its images are free: Deferred while the window has no client area (the next present
-     * remakes it), Lost when lost. A swap chain that cannot be resized is fatal (Hooks::fatal).
+     * remakes it), Lost when lost, ColorSpaceLost or SurfaceLost when only Replace can help. Any other failure is fatal
+     * (Hooks::fatal).
      */
     Outcome Resize(uint32_t bufferCount, uint32_t width, uint32_t height);
 
     /**
      * @brief Replaces the swap chain: drops it, runs `tornDown` (a presentation layer's step between the two), and makes one from
      * `desc` (its size, image count and format are the presenter's). `layerVsync`: the vsync a presentation layer was made for,
-     * which its presents keep. Call WaitPresents first. Failed with `created` set when the new one cannot be made.
+     * which its presents keep. Call WaitPresents first.
+     * @return Done, or Lost. Deferred when the window can have no swap chain now: a window that was already minimized keeps the old
+     * one, but one that changed in between has none until a later Replace, and presents show nothing meanwhile. ColorSpaceLost when
+     * the output does not take the colour space asked for: there is no swap chain, so ask again with another. Failed for the rest.
+     * `created` is BasicRHI's result, for the host's message. A later Replace runs `tornDown` again.
      */
     Outcome Replace(const rhi::SwapchainDesc& desc, std::optional<bool> layerVsync, const std::function<void()>& tornDown, rhi::Result* created = nullptr);
 
@@ -152,7 +166,10 @@ public:
     void MarkLost() noexcept { m_lost.store(true, std::memory_order_relaxed); }
     bool Lost() const noexcept { return m_lost.load(std::memory_order_relaxed); }
 
+    /** @brief Null after a Replace that dropped the old swap chain and could not make the new one yet. */
     rhi::SwapchainPtr& Swapchain() noexcept { return m_swapchain; }
+    /** @brief How often the swap chain was resized, remade or replaced: a change means that the output may have changed too. */
+    uint64_t Remakes() const noexcept { return m_remakes; }
     /** @brief The swap chain's size and image count as last made. */
     uint32_t Width() const noexcept { return m_width; }
     uint32_t Height() const noexcept { return m_height; }
@@ -176,7 +193,8 @@ private:
     void BeginTimer(rhi::CommandList& list, uint32_t slot);
     void EndTimer(rhi::CommandList& list, uint32_t slot);
     void ReadTimer(uint32_t slot);
-    void Recreate();
+    Outcome Recreate();
+    Outcome NotMade(rhi::Result result, rhi::SwapchainColorSpace colorSpace) const;
     Outcome Copy(Resource& source, std::shared_ptr<const void> keepAlive, uint32_t width, uint32_t height, uint32_t slot, rhi::ResourceHandle target, bool vsync);
     void Finish(const rhi::TimelinePoint& signal, bool vsync);
 
@@ -187,6 +205,7 @@ private:
     std::optional<bool> m_layerVsync;
     // The next present remakes the swap chain (a mode change, a failed Present, a resize deferred for the window).
     bool m_recreate = false;
+    uint64_t m_remakes = 0;
     std::atomic<bool> m_lost = false;
     rhi::TimelinePtr m_timeline;
     uint64_t m_presentValue = 0;

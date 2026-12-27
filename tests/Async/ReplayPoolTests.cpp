@@ -50,7 +50,9 @@ void TestTakeNearest() {
 void TestSpareRunByOwner() {
     Pool pool;
     pool.Take(kReach);
-    pool.Take(kReach);  // index 1: the pool holds both, nothing else does
+    auto first = pool[0].snapshot;
+    pool.Take(kReach);  // index 1, since index 0 is held
+    first.reset();
     auto source = std::make_shared<Snapshot>(Snapshot{12});
     std::function<void()> parked;
     const auto spare = pool.DispatchSpare(
