@@ -219,6 +219,7 @@ Presenter::Outcome Presenter::Replace(const rhi::SwapchainDesc& desc, std::optio
     made.width = m_width;
     made.height = m_height;
     made.format = m_format;
+    if (desc.bufferCount) m_bufferCount = desc.bufferCount;
     made.bufferCount = m_bufferCount;
     const rhi::Result result = m_desc.device.CreateSwapchain(made, m_swapchain);
     if (created) *created = result;

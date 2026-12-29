@@ -149,7 +149,7 @@ public:
 
     /**
      * @brief Replaces the swap chain: drops it, runs `tornDown` (a presentation layer's step between the two), and makes one from
-     * `desc` (its size, image count and format are the presenter's). `layerVsync`: the vsync a presentation layer was made for,
+     * `desc` (its size and format are the presenter's, and its image count too when `desc` has none). `layerVsync`: the vsync a presentation layer was made for,
      * which its presents keep. Call WaitPresents first.
      * @return Done, or Lost. Deferred when the window can have no swap chain now: a window that was already minimized keeps the old
      * one, but one that changed in between has none until a later Replace, and presents show nothing meanwhile. ColorSpaceLost when
