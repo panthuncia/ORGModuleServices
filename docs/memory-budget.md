@@ -7,6 +7,8 @@ video memory budget alongside OpenRenderGraph's allocator.
 | --------------- | ----------------------------------------------------------------------------------------------------- |
 | `BudgetTarget.h` | The one target every consumer reads: a share of the budget, with hysteresis. std only.               |
 | `BlockTrim.h`   | Gives the allocator's empty blocks back to the driver while use is over the target.                    |
+| `SlabDrain.h`   | Which slabs of a cache get memory, are emptied, and are given back. std only.                           |
+| `SlabPool.h`    | A `SlabBuffer` run by a `SlabDrain`: what a cache holds and updates once a frame.                       |
 | `DeviceHeaps.h` | The driver's budget and use per segment group, the allocator's blocks, and live allocations by owner.  |
 
 ## The target
@@ -44,4 +46,23 @@ use it reports at the budget (past it the real use cannot be read), and the allo
 `ReadAllocationOwners` lists the allocator's live allocations by owner label, with the bytes that asked for video memory and
 were placed in system memory (`SpilledBytes` sums them).
 
-Tests: `tests/Memory` (`ORGBudgetTargetTests`), the target's shares, test budget and hysteresis. CPU only.
+## Slabs of a cache
+
+`SlabDrain` decides for a cache whose memory comes in slabs (OpenRenderGraph's `SlabBuffer`) which slabs get memory, which are
+emptied and when an emptied one may be released. The owner gives it a live count per slab, which the owner or the GPU keeps, so its cost
+follows the slabs and never the entries. The rules:
+
+- A group (a size class, or the whole cache) short of its room gets closing slabs back first, then `missing` says how much to ask for.
+- A group with a slab too many for `settleTicks` closes the emptiest one, unless more than `drainBelow` of it is live. When memory
+  is short, that limit does not count. All slabs with nothing in them close at once, others one at a time.
+- A closed slab is `empty` once counts taken after the closing have shown nothing live for `quietTicks`. The owner then releases it.
+
+The owner hands out nothing in a closed slab, and moves what lives there or lets it go. A cache that could hand out again what a frame
+still reads sets `reopens` to false.
+
+`SlabPool` puts the two together, and is what a cache holds: one `Update` a frame with the room each group should have, then the state of each
+slab, which the cache hands on to whoever gives out places. Slabs a cache needs all the time are its own from the start (`Keep`). `Full` says
+that missing room does not come (the limit, or no memory), so that the cache lets go of more. `Report` makes the log line.
+
+Tests: `tests/Memory`: `ORGBudgetTargetTests` (the target's shares, test budget and hysteresis) and `ORGSlabDrainTests` (the rules, a cache
+with random load and late counts, the cost with ten times the entries), CPU only, and `ORGSlabPoolTests` (memory made up in the test).

@@ -9,3 +9,22 @@ target_compile_features(ORGBudgetTargetTests PRIVATE cxx_std_20)
 target_include_directories(ORGBudgetTargetTests PRIVATE "${_memory_root}/include")
 target_compile_options(ORGBudgetTargetTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
 add_test(NAME ORGBudgetTargetTests COMMAND ORGBudgetTargetTests)
+
+# Which slabs a cache fills, empties and gives back, against a cache made up in the test (CPU only: its source alone).
+add_executable(ORGSlabDrainTests SlabDrainTests.cpp "${_memory_root}/src/Memory/SlabDrain.cpp")
+target_compile_features(ORGSlabDrainTests PRIVATE cxx_std_20)
+target_include_directories(ORGSlabDrainTests PRIVATE "${_memory_root}/include")
+target_compile_options(ORGSlabDrainTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+add_test(NAME ORGSlabDrainTests COMMAND ORGSlabDrainTests)
+
+# The pool that runs a slab buffer by those rules, with memory made up in the test: OpenRenderGraph's bookkeeping, without its device half.
+if(TARGET OpenRenderGraph)
+    get_target_property(_org_source_dir OpenRenderGraph SOURCE_DIR)
+    add_executable(ORGSlabPoolTests SlabPoolTests.cpp "${_memory_root}/src/Memory/SlabDrain.cpp" "${_memory_root}/src/Memory/SlabPool.cpp"
+        "${_org_source_dir}/src/Resources/Buffers/SlabBuffer.cpp")
+    target_compile_features(ORGSlabPoolTests PRIVATE cxx_std_20)
+    target_include_directories(ORGSlabPoolTests PRIVATE "${_memory_root}/include" $<TARGET_PROPERTY:OpenRenderGraph,INTERFACE_INCLUDE_DIRECTORIES>
+        $<TARGET_PROPERTY:BasicRHI,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_compile_options(ORGSlabPoolTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+    add_test(NAME ORGSlabPoolTests COMMAND ORGSlabPoolTests)
+endif()
