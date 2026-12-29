@@ -1,10 +1,16 @@
-// SlabPool with memory made up here: what a cache sees of its slabs, runs of slabs, kept slabs, the limit and failures. No device.
+// SlabPool with memory made up here: what a cache sees of its slabs, runs of slabs, kept slabs, the limit and failures. SlabRanges against
+// a list of what it gave out. No device.
 
 #include <ORGModuleServices/Memory/SlabPool.h>
+#include <ORGModuleServices/Memory/SlabRanges.h>
 
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <map>
 #include <mutex>
+#include <random>
 #include <thread>
 
 // The device half is not in this test.
@@ -43,14 +49,16 @@ public:
 
 constexpr std::uint32_t kSlab = 1u << 20;
 
-void Settle(const memory::SlabPool& a_pool) {
+void Settle(const org::SlabBuffer& a_buffer) {
     const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     for (;;) {
-        const auto figures = a_pool.Buffer().Figures();
+        const auto figures = a_buffer.Figures();
         if ((figures.mappingBytes == 0 && figures.retiringBytes == 0) || std::chrono::steady_clock::now() > end) return;
         std::this_thread::yield();
     }
 }
+
+void Settle(const memory::SlabPool& a_pool) { Settle(a_pool.Buffer()); }
 
 memory::SlabPool::Desc Desc(std::uint32_t a_slabs) {
     memory::SlabPool::Desc desc;
@@ -115,11 +123,68 @@ void RunsAndFailures() {
     CHECK(pool.Buffer().Figures().mappedBytes == 4ull * kSlab);
 }
 
+/** @brief Which slabs have memory, so that a range outside them shows. */
+class WatchedMemory final : public org::SlabMemory {
+public:
+    Given Give(org::SlabRun a_run) override { return here[a_run.first] = true, Given{ true, 0.0, 0.0 }; }
+    void Take(org::SlabRun a_run) override { here[a_run.first] = false; }
+    void AfterEveryQueue(std::function<void()> a_then) override { a_then(); }
+    const std::shared_ptr<org::Buffer>& Resource() const override { return resource; }
+    bool OnDemand() const override { return true; }
+    std::array<std::atomic<bool>, 8> here{};
+    std::shared_ptr<org::Buffer> resource;
+};
+
+void Ranges() {
+    constexpr std::uint32_t kUnit = 1024, kPerSlab = kSlab / kUnit;
+    auto device = std::make_shared<WatchedMemory>();
+    memory::SlabRanges ranges(Desc(8), kUnit, device);
+    std::map<std::uint32_t, std::uint32_t> taken;
+    std::mt19937 random(11);
+    std::uint64_t tick = 0;
+    std::uint32_t used = 0, refused = 0, most = 0;
+    const auto next = [&] { ranges.Update(++tick, false), Settle(ranges.Buffer()); };
+    CHECK(!ranges.Allocate(5) && ranges.Buffer().Figures().mappedBytes == 0);
+    // Fills up, breathes, then empties.
+    for (std::uint32_t step = 0; step < 6000; ++step) {
+        const bool grow = random() % 100 < (step < 2000 ? 70u : step < 4000 ? 50u : 25u);
+        if (grow) {
+            const std::uint32_t units = 1 + random() % (random() % 50 == 0 ? kPerSlab : 60);
+            if (const auto first = ranges.Allocate(units)) {
+                const auto after = taken.lower_bound(*first);
+                CHECK(after == taken.end() || *first + units <= after->first);
+                CHECK(after == taken.begin() || std::prev(after)->first + std::prev(after)->second <= *first);
+                for (std::uint32_t slab = *first / kPerSlab; slab <= (*first + units - 1) / kPerSlab; ++slab) CHECK(device->here[slab]);
+                taken[*first] = units;
+                used += units;
+            } else ++refused;
+        } else if (!taken.empty()) {
+            auto it = std::next(taken.begin(), random() % taken.size());
+            ranges.Free(it->first, it->second);
+            used -= it->second;
+            taken.erase(it);
+        }
+        CHECK(ranges.UsedUnits() == used);
+        most = std::max(most, used);
+        if (step % 4 == 0) next();
+        if (step % 100 == 0) for (const auto& [first, units] : taken) CHECK(device->here[first / kPerSlab] && device->here[(first + units - 1) / kPerSlab]);
+    }
+    CHECK(most > 2 * kPerSlab && refused != 0);
+    for (const auto& [first, units] : taken) ranges.Free(first, units);
+    for (int i = 0; i < 12; ++i) next();
+    CHECK(ranges.UsedUnits() == 0 && ranges.Buffer().Figures().mappedBytes == 0);
+    // It comes back, and the longest range has its place.
+    CHECK(!ranges.Allocate(ranges.MostUnits()));
+    next(), next();
+    CHECK(ranges.Allocate(ranges.MostUnits()) == 0u);
+}
+
 }  // namespace
 
 int main() {
     OneGroup();
     RunsAndFailures();
+    Ranges();
     if (failures == 0) std::printf("SlabPool: all passed\n");
     return failures == 0 ? 0 : 1;
 }

@@ -9,6 +9,7 @@ video memory budget alongside OpenRenderGraph's allocator.
 | `BlockTrim.h`   | Gives the allocator's empty blocks back to the driver while use is over the target.                    |
 | `SlabDrain.h`   | Which slabs of a cache get memory, are emptied, and are given back. std only.                           |
 | `SlabPool.h`    | A `SlabBuffer` run by a `SlabDrain`: what a cache holds and updates once a frame.                       |
+| `SlabRanges.h`  | Ranges of any size in a `SlabPool`, for data the CPU places and frees.                                  |
 | `DeviceHeaps.h` | The driver's budget and use per segment group, the allocator's blocks, and live allocations by owner.  |
 
 ## The target
@@ -63,6 +64,9 @@ still reads sets `reopens` to false.
 `SlabPool` puts the two together, and is what a cache holds: one `Update` a frame with the room each group should have, then the state of each
 slab, which the cache hands on to whoever gives out places. Slabs a cache needs all the time are its own from the start (`Keep`). `Full` says
 that missing room does not come (the limit, or no memory), so that the cache lets go of more. `Report` makes the log line.
+
+`SlabRanges` is for data that the CPU places and frees, in ranges of any size up to a slab. A range that finds no place has a slab asked for, and the
+owner tries again in a later frame. It moves nothing: a slab goes back when its owner has freed all that is in it.
 
 Tests: `tests/Memory`: `ORGBudgetTargetTests` (the target's shares, test budget and hysteresis) and `ORGSlabDrainTests` (the rules, a cache
 with random load and late counts, the cost with ten times the entries), CPU only, and `ORGSlabPoolTests` (memory made up in the test).
