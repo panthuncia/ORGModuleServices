@@ -16,6 +16,7 @@ constexpr double kMiB = 1024.0 * 1024.0;
 // System memory has no target: its empty blocks go at this share of its budget.
 constexpr double kNearSystemBudget = 0.90;
 constexpr auto kInterval = std::chrono::seconds(1);
+constexpr int kWhyIdle = 3;  // the blocks stayed empty (SetReleaseIdleAfter)
 
 const char* GroupName(rhi::MemorySegmentGroup a_group) {
     return a_group == rhi::MemorySegmentGroup::Local ? "video memory" : "system memory";
@@ -32,6 +33,7 @@ void TrimGroup(rhi::MemorySegmentGroup a_group, const rhi::ma::Budget& a_budget,
         static_cast<double>(released.bytes) / kMiB, GroupName(a_group), ms, static_cast<double>(a_budget.usageBytes) / kMiB,
         static_cast<double>(a_budget.budgetBytes) / kMiB,
         a_why == 1 ? ", focus regained" : a_why == 2 ? ", budget changed" :
+        a_why == kWhyIdle ? ", they stayed empty" :
                                                        "");
 }
 
@@ -69,6 +71,18 @@ void BlockTrim::AtFrameEnd() {
             pool->ReleaseKeptPages();
         }
         TrimGroup(rhi::MemorySegmentGroup::Local, local, why);
+        m_emptySince = {};
+    } else if (m_idleAfter.count() > 0) {
+        rhi::ma::BlockCensus census[2]{};
+        const bool empty = org::memory::BlockCensus(census) && census[static_cast<std::size_t>(rhi::MemorySegmentGroup::Local)].emptyBlocks;
+        if (!empty) {
+            m_emptySince = {};
+        } else if (m_emptySince == std::chrono::steady_clock::time_point{}) {
+            m_emptySince = now;
+        } else if (now - m_emptySince >= m_idleAfter) {
+            TrimGroup(rhi::MemorySegmentGroup::Local, local, kWhyIdle);
+            m_emptySince = {};
+        }
     }
     if (system.budgetBytes && static_cast<double>(system.usageBytes) >= kNearSystemBudget * static_cast<double>(system.budgetBytes)) {
         TrimGroup(rhi::MemorySegmentGroup::NonLocal, system, why);

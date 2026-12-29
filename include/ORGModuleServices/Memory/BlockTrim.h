@@ -21,6 +21,9 @@ namespace org::services::memory {
  * empty block holds no allocation, so nothing the GPU uses goes. Nothing moves: free space inside blocks that still hold
  * allocations is the mover's (org::relocation::Mover).
  *
+ * A host can also ask for the reserve blocks to go once they stay empty (SetReleaseIdleAfter), whatever the use. Then a loading
+ * peak's blocks don't stay until memory is short.
+ *
  * Logs what it frees and each crossing of the target through spdlog.
  */
 class BlockTrim {
@@ -38,6 +41,13 @@ public:
 
     /** @brief The frame's end, while the graph's device memory is live. One thread calls it. */
     void AtFrameEnd();
+
+    /**
+     * @brief Frees the empty blocks of video memory also under the target, once some have been empty at every check for this long. 0, the
+     * default, keeps them. The next allocation that finds no room pays for a new block, so a_time should be longer than the pauses
+     * between bursts. The thread that calls AtFrameEnd calls it.
+     */
+    void SetReleaseIdleAfter(std::chrono::seconds a_time) { m_idleAfter = a_time; }
 
     /** @brief The host's window got the focus (true) or lost it. The next AtFrameEnd checks the budget at once. Any thread. */
     void NotifyFocus(bool a_focused);
@@ -57,6 +67,8 @@ private:
     // Why the next frame's end checks at once: 1 the focus came back, 2 a test changed the budget.
     std::atomic<int> m_checkNow{ 0 };
     std::chrono::steady_clock::time_point m_next{};
+    std::chrono::seconds m_idleAfter{ 0 };
+    std::chrono::steady_clock::time_point m_emptySince{};  // when a check first found empty blocks; zero while there are none
 };
 
 }  // namespace org::services::memory
