@@ -278,8 +278,12 @@ Presenter::Outcome Presenter::Present(Resource* source, std::shared_ptr<const vo
                 Log(LogLevel::Warning, std::format("the swap chain's frame latency wait returned {} (logged once)", static_cast<int>(paced)));
         }
     }
+    // The first question about the image finishes its acquire.
+    const auto acquireStart = std::chrono::steady_clock::now();
+    const rhi::Result acquired = m_swapchain->ImageStatus();
+    m_acquire = std::chrono::steady_clock::now() - acquireStart;
     // Out of date at the acquire: there is no image to copy into, and copying into the last one would touch what the display holds.
-    if (m_swapchain->ImageStatus() == rhi::Result::ModeChanged)
+    if (acquired == rhi::Result::ModeChanged)
         if (const auto stop = remade()) return *stop;
     if (const rhi::Result status = m_swapchain->ImageStatus(); status == rhi::Result::ModeChanged || status == rhi::Result::PresentationLost) {
         m_recreate = true;
@@ -352,6 +356,7 @@ void Presenter::Finish(const rhi::TimelinePoint& signal, bool vsync) {
     // A presentation layer keeps the vsync it was made with. A change is a replacement, never a recreate inside the present,
     // which would skip the replacement's torn-down step.
     Presented presented{m_presents};
+    presented.acquire = m_acquire;
     const rhi::ResourceHandle firstImage = m_swapchain->Image(0);
     {
         BT_ZONE_SCOPE("OMS.Present.SwapchainPresent");
