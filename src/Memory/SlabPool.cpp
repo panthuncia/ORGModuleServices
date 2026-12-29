@@ -31,6 +31,12 @@ void SlabPool::Keep(std::uint32_t a_slabs) {
     m_kept = a_slabs;
 }
 
+void SlabPool::Vacate(std::uint32_t a_slab, std::uint64_t a_tick) {
+    m_drain.Vacate(a_slab, a_tick);
+    m_slabs[a_slab].state = State::Closing;
+    ++m_closing;
+}
+
 bool SlabPool::Update(std::span<const std::uint64_t> a_room, std::uint64_t a_tick, std::uint64_t a_countedAt, bool a_memoryShort) {
     if (a_room.size() != m_groups.size()) throw std::invalid_argument("SlabPool: one room per group");
     bool changed = false;

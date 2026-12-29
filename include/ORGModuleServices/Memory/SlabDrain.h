@@ -58,7 +58,7 @@ public:
         std::uint64_t live = 0;         // in open slabs
         std::uint64_t closingLive = 0;  // in closing slabs, still to be moved
         std::uint32_t open = 0;
-        std::uint32_t closing = 0;
+        std::uint32_t closing = 0;      // without the vacated ones
     };
 
     explicit SlabDrain(const Desc& a_desc);
@@ -67,6 +67,11 @@ public:
     void Open(std::uint32_t a_slab, std::uint32_t a_group, std::uint64_t a_capacity);
     /** @brief The owner's count for a slab, as of the tick given to the next Plan. Ignored for a slab that is not here. */
     void SetLive(std::uint32_t a_slab, std::uint64_t a_live);
+    /**
+     * @brief The owner's own choice: an open slab closes now, for another group to have its memory. Its contents go, so they need no
+     * place in the group's other slabs, and it does not open again. It goes once it is empty, like any other.
+     */
+    void Vacate(std::uint32_t a_slab, std::uint64_t a_tick);
 
     /**
      * @brief Once per tick: what to do now. a_countedAt is the tick the live counts were taken at. A count from before a slab was
@@ -88,6 +93,7 @@ private:
         std::uint64_t emptySince = 0;  // tick + 1; 0: not seen empty since it was closed
         std::uint32_t group = 0;
         State state = State::Absent;
+        bool vacated = false;
     };
     struct Group {
         GroupFigures figures;

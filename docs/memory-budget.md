@@ -58,6 +58,9 @@ follows the slabs and never the entries. The rules:
   is short, that limit does not count. All slabs with nothing in them close at once, others one at a time.
 - A closed slab is `empty` once counts taken after the closing have shown nothing live for `quietTicks`. The owner then releases it.
 
+An owner that wants a slab's memory for another group calls `Vacate`: the slab closes at once and does not open again, and its contents need no place in the
+group's other slabs. `SlabPool::Coming` says what a group has asked for that is not here yet.
+
 The owner hands out nothing in a closed slab, and moves what lives there or lets it go. A cache that could hand out again what a frame
 still reads sets `reopens` to false.
 

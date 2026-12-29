@@ -104,6 +104,30 @@ void Groups() {
     CHECK(drain.Figures(1).live == 8 && drain.Figures(0).closing == 1);
 }
 
+// A slab the owner vacates goes when it is empty, whatever its group needs, and what is in it asks for no room elsewhere.
+void Vacated() {
+    memory::SlabDrain drain({ .slabs = 3, .groups = 2, .settleTicks = 0, .quietTicks = 2 });
+    drain.Open(0, 0, 100);
+    drain.Open(1, 0, 100);
+    drain.SetLive(0, 90);
+    drain.SetLive(1, 80);
+    drain.Vacate(1, 5);
+    const Need needs[2] = { { .room = 10 }, { .room = 50 } };
+    const auto quiet = [&](std::uint64_t tick, std::uint64_t counted) {
+        const auto& changes = drain.Plan(needs, tick, counted, false);
+        return changes.closed.empty() && changes.reopened.empty() && changes.missing[0] == 0 ? changes.empty.size() : 99;
+    };
+    CHECK(quiet(6, 6) == 0 && drain.Figures(0).capacity == 100 && drain.Figures(0).closingLive == 0);
+    const Need more[2] = { { .room = 50 }, { .room = 50 } };
+    const auto& changes = drain.Plan(more, 7, 7, false);
+    CHECK(changes.reopened.empty() && changes.missing[0] == 40);
+    drain.SetLive(1, 0);
+    CHECK(quiet(8, 5) == 0);  // counted before it closed
+    CHECK(quiet(9, 9) == 0 && quiet(10, 10) == 0 && quiet(11, 11) == 1);
+    drain.Open(1, 1, 100);  // the other group's now
+    CHECK(quiet(12, 12) == 0 && drain.Figures(1).capacity == 100 && drain.IsOpen(1));
+}
+
 // A cache with random load. entriesPerUnit: how many entries stand behind each unit of the counts. The drain never sees them.
 struct Cache {
     static constexpr std::uint32_t kSlabs = 32, kUnits = 256, kLag = 4, kProtected = 3;
@@ -254,6 +278,7 @@ int main() {
     Shrinking();
     KeepAndReopen();
     Groups();
+    Vacated();
     for (std::uint32_t seed = 1; seed <= 20; ++seed) Model(seed);
     CostFollowsSlabs();
     if (failures == 0) std::printf("SlabDrain: all passed\n");

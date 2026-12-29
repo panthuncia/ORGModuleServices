@@ -51,6 +51,8 @@ public:
     void Keep(std::uint32_t a_slabs);
     /** @brief A slab's live amount, for the next Update. Of a run, the first slab's. */
     void SetLive(std::uint32_t a_slab, std::uint64_t a_live) { m_drain.SetLive(a_slab, a_live); }
+    /** @brief An open slab closes now, to give its memory to another group: see SlabDrain::Vacate. The owner lets go of what is in it. */
+    void Vacate(std::uint32_t a_slab, std::uint64_t a_tick);
     /**
      * @brief Once per tick. a_room: per group, the free room it should have. a_countedAt: the tick the live amounts are from.
      * @return Whether a slab's state changed.
@@ -64,6 +66,8 @@ public:
     /** @brief The limit is reached, or the device had no memory: room that is missing does not come. */
     bool Full() const { return m_full; }
     bool Draining() const { return m_closing != 0; }
+    /** @brief Capacity a group has asked for that is not here yet. */
+    std::uint64_t Coming(std::uint32_t a_group) const { return m_coming[a_group]; }
     const SlabDrain::GroupFigures& Figures(std::uint32_t a_group) const { return m_drain.Figures(a_group); }
     const org::SlabBuffer& Buffer() const { return m_buffer; }
 

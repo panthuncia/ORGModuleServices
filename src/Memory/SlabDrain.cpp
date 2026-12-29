@@ -18,6 +18,15 @@ void SlabDrain::SetLive(std::uint32_t a_slab, std::uint64_t a_live) {
     if (m_slabs[a_slab].state != State::Absent) m_slabs[a_slab].live = a_live;
 }
 
+void SlabDrain::Vacate(std::uint32_t a_slab, std::uint64_t a_tick) {
+    Slab& slab = m_slabs.at(a_slab);
+    if (slab.state != State::Open) throw std::logic_error("SlabDrain: only an open slab can be vacated");
+    slab.state = State::Closing;
+    slab.closedAt = a_tick;
+    slab.emptySince = 0;
+    slab.vacated = true;
+}
+
 void SlabDrain::Close(std::uint32_t a_slab, std::uint64_t a_tick) {
     Slab& slab = m_slabs[a_slab];
     slab.state = State::Closing;
@@ -58,6 +67,7 @@ const SlabDrain::Changes& SlabDrain::Plan(std::span<const Need> a_needs, std::ui
             m_changes.empty.push_back(index);
             continue;
         }
+        if (slab.vacated) continue;
         group.figures.closingLive += slab.live;
         ++group.figures.closing;
     }
@@ -82,7 +92,7 @@ const SlabDrain::Changes& SlabDrain::Plan(std::span<const Need> a_needs, std::ui
             bool found = false;
             for (std::uint32_t index = 0; index < m_slabs.size(); ++index) {
                 const Slab& slab = m_slabs[index];
-                if (slab.state != State::Closing || slab.group != g || (found && slab.live <= m_slabs[most].live)) continue;
+                if (slab.state != State::Closing || slab.vacated || slab.group != g || (found && slab.live <= m_slabs[most].live)) continue;
                 most = index;
                 found = true;
             }

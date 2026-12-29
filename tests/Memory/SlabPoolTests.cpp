@@ -36,7 +36,7 @@ public:
     Given Give(org::SlabRun) override {
         std::scoped_lock lock(mutex);
         if (failures != 0) return --failures, Given{};
-        return { true, 0.1, 0.1 };
+        return { true, 0.1 };
     }
     void Take(org::SlabRun) override {}
     void AfterEveryQueue(std::function<void()> a_then) override { a_then(); }
@@ -126,7 +126,7 @@ void RunsAndFailures() {
 /** @brief Which slabs have memory, so that a range outside them shows. */
 class WatchedMemory final : public org::SlabMemory {
 public:
-    Given Give(org::SlabRun a_run) override { return here[a_run.first] = true, Given{ true, 0.0, 0.0 }; }
+    Given Give(org::SlabRun a_run) override { return here[a_run.first] = true, Given{ true, 0.0 }; }
     void Take(org::SlabRun a_run) override { here[a_run.first] = false; }
     void AfterEveryQueue(std::function<void()> a_then) override { a_then(); }
     const std::shared_ptr<org::Buffer>& Resource() const override { return resource; }
