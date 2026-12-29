@@ -204,22 +204,10 @@ ShaderStoreHash RecordHash(const RecordHeader& header, std::span<const std::byte
     return ToHash(XXH3_128bits_digest(&state));
 }
 
-// One zstd context of each kind per thread, made on first use.
-struct ZstdContexts {
-    ZSTD_CCtx* compress{};
-    ZSTD_DCtx* decompress{};
-    ZstdContexts() = default;
-    ZstdContexts(const ZstdContexts&) = delete;
-    ZstdContexts& operator=(const ZstdContexts&) = delete;
-    ~ZstdContexts() {
-        ZSTD_freeCCtx(compress);
-        ZSTD_freeDCtx(decompress);
-    }
+struct ZstdFree {
+    void operator()(ZSTD_CCtx* context) const noexcept { ZSTD_freeCCtx(context); }
+    void operator()(ZSTD_DCtx* context) const noexcept { ZSTD_freeDCtx(context); }
 };
-ZstdContexts& Zstd() {
-    thread_local ZstdContexts contexts;
-    return contexts;
-}
 
 // Fills header and stored for one artifact: zstd at the given level, or the raw bytes when that is no smaller.
 void EncodeRecord(const ShaderStoreHash& key, uint8_t format, std::span<const std::byte> binary, int level, RecordHeader& header, std::vector<std::byte>& stored) {
@@ -230,13 +218,12 @@ void EncodeRecord(const ShaderStoreHash& key, uint8_t format, std::span<const st
     header.codec = static_cast<uint8_t>(Codec::Raw);
     stored.clear();
     if (level > 0) {
-        auto& contexts = Zstd();
-        if (!contexts.compress) contexts.compress = ZSTD_createCCtx();
-        if (contexts.compress) {
+        // Made for each record: a context takes megabytes, and a compile takes far longer than making one.
+        const std::unique_ptr<ZSTD_CCtx, ZstdFree> context(ZSTD_createCCtx());
+        if (context) {
             stored.resize(ZSTD_compressBound(binary.size()));
-            ZSTD_CCtx_reset(contexts.compress, ZSTD_reset_session_and_parameters);
-            ZSTD_CCtx_setParameter(contexts.compress, ZSTD_c_compressionLevel, level);
-            const size_t size = ZSTD_compress2(contexts.compress, stored.data(), stored.size(), binary.data(), binary.size());
+            ZSTD_CCtx_setParameter(context.get(), ZSTD_c_compressionLevel, level);
+            const size_t size = ZSTD_compress2(context.get(), stored.data(), stored.size(), binary.data(), binary.size());
             if (!ZSTD_isError(size) && size < binary.size()) {
                 stored.resize(size);
                 header.codec = static_cast<uint8_t>(Codec::Zstd);
@@ -258,11 +245,11 @@ bool DecodeRecord(const RecordHeader& header, std::span<const std::byte> stored,
         return true;
     }
     if (header.codec != static_cast<uint8_t>(Codec::Zstd) || header.rawSize == 0) return false;
-    auto& contexts = Zstd();
-    if (!contexts.decompress) contexts.decompress = ZSTD_createDCtx();
-    if (!contexts.decompress) return false;
+    // Kept by each thread: it is small, and reads come by the thousand.
+    thread_local const std::unique_ptr<ZSTD_DCtx, ZstdFree> context(ZSTD_createDCtx());
+    if (!context) return false;
     binary.resize(header.rawSize);
-    const size_t size = ZSTD_decompressDCtx(contexts.decompress, binary.data(), binary.size(), stored.data(), stored.size());
+    const size_t size = ZSTD_decompressDCtx(context.get(), binary.data(), binary.size(), stored.data(), stored.size());
     if (ZSTD_isError(size) || size != header.rawSize) {
         binary.clear();
         return false;
