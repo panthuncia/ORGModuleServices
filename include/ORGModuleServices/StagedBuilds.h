@@ -2,10 +2,9 @@
 
 // A graph host's structural builds, kept off the owner thread.
 //
-// Rebuild requests only mark the epoch on the host. At each frame boundary the owner thread polls, which attaches finished
-// builds and hands the remaining requests to a build lane on the host's scheduler. The old graph runs until the new one is
-// attached. Staged epochs' builds are staged, not attached: the host attaches them later as one set (AttachStaged), with
-// the recordings made on them.
+// Rebuild requests only mark the epoch on the host. At each frame boundary the owner thread polls, which stages finished
+// builds and hands the remaining requests to a build lane on the host's scheduler. The host attaches staged builds later as
+// one set (AttachStaged), with the recordings made on them. The old graph runs until then.
 
 #include <ORGModuleServices/Async/Lanes.h>
 #include <ORGModuleServices/BuildContext.h>
@@ -30,7 +29,6 @@ enum class BuildLogLevel : std::uint8_t { Info, Warning, Error };
 // Where the host refused a build.
 enum class BuildRefusalSite : std::uint8_t {
     Staging,    // a finished build, at its staging
-    Attach,     // a finished build, at its attach
     StagedSet,  // staged graphs, switched in as a set (AttachStaged)
 };
 
@@ -60,11 +58,9 @@ public:
         // Required. Builds run one at a time, in request order, on a lane of this scheduler. It outlives the builds.
         org::async::PoolScheduler* scheduler = nullptr;
         org::async::LaneDesc lane{"graph builds"};
-        // Epochs whose finished builds are staged, not attached. The host attaches them with AttachStaged.
-        std::vector<std::uint32_t> staged;
-        // Staged epochs that the host never builds itself at a submission. Once SetBuildInput gave an input, their first
+        // Epochs that the host never builds itself at a submission. Once SetBuildInput gave an input, their first
         // build runs on the build lane too, and attaches when it is staged, since there is no graph to keep. They form their
-        // own group at each poll, and Settled() reads them. They must be in staged.
+        // own group at each poll, and Settled() reads them.
         std::vector<std::uint32_t> laneOnly;
         // An epoch's name in the log lines. Empty: "epoch <n>".
         std::function<std::string(std::uint32_t)> label;
@@ -121,13 +117,11 @@ public:
     // The input a build made on the calling thread now reads: SetBuildInput's value on the owner thread, else null.
     std::shared_ptr<const void> OwnerInput() const;
 
-    // Owner thread, at a frame boundary. Attaches or stages finished builds and hands every other request to the build
+    // Owner thread, at a frame boundary. Stages finished builds and hands every other request to the build
     // lane. Returns whether a graph was attached or staged. point names the caller to the observer.
     bool Poll(std::string_view point);
     // Owner thread. Whether no lane-only epoch is requested or building, and each has a graph once there is a build input.
     bool Settled() const;
-    // Owner thread. Whether a rebuild was asked for an epoch whose builds attach at once.
-    bool UnstagedRebuildRequested() const;
     // Owner thread, at setup. Builds every request now (GraphHost::BuildIfRequested) before the steady state, else acts as
     // Poll. Returns whether it built at setup.
     bool BuildSetupGraphs(std::string_view caller);

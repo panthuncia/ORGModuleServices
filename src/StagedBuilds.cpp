@@ -77,7 +77,6 @@ struct StagedBuilds::Impl {
     };
 
     Desc desc;
-    std::unordered_set<std::uint32_t> staged;
     std::unordered_set<std::uint32_t> laneOnly;
     // Owner thread. Run by AttachStaged.
     std::unordered_map<std::uint32_t, std::vector<std::function<void()>>> stagedAttach;
@@ -115,7 +114,7 @@ struct StagedBuilds::Impl {
     org::async::JobLane<Job> lane;
 
     explicit Impl(Desc a_desc) :
-        desc(std::move(a_desc)), staged(desc.staged.begin(), desc.staged.end()), laneOnly(desc.laneOnly.begin(), desc.laneOnly.end()),
+        desc(std::move(a_desc)), laneOnly(desc.laneOnly.begin(), desc.laneOnly.end()),
         lane(*desc.scheduler, desc.lane, [this](Job& job) { RunJob(std::move(job)); }) {}
 
     template <class... Args>
@@ -367,53 +366,36 @@ struct StagedBuilds::Impl {
             return false;
         }
         const auto begin = Clock::now();
-        // A staged epoch is recorded by the host's thread first, and AttachStaged attaches it later.
+        // The host's thread records the graph first, and AttachStaged attaches it later.
         // The host attaches an epoch's first build at once, since it has no graph to keep.
-        if (staged.contains(epoch)) {
-            const auto stagedResult = host.StageEpochGraph(done.graph);
-            if (stagedResult.staged) {
-                supersededInARow.erase(epoch);
-                rejectedInARow.erase(epoch);
-                failedAt.erase(epoch);
-                for (auto& fn : done.context.staged)
-                    if (fn)
-                        fn();
-                stagedAttach[epoch] = std::move(done.context.attached);
-                Log(BuildLogLevel::Info,
-                    "[ORG] build manager: {} staged as build {}: built in {:.2f} ms off the render thread, staged in {:.3f} ms, {} frames after "
-                    "it was asked for; it attaches with a frame revision; why: {}",
-                    Label(epoch), stagedResult.generation, buildMs, MillisecondsSince(begin), frames - done.job.frame, done.job.reason);
-                return true;
-            }
-            if (!stagedResult.attached) {
-                ++window.rejected;
-                NoteRefusal(BuildRefusalSite::Staging, stagedResult.refusal);
-                Log(BuildLogLevel::Info, "[ORG] build manager: {}'s build rejected at its staging ({}); built again", Label(epoch),
-                    stagedResult.reason);
-                Rejected(done, stagedResult.refusal, "staging", stagedResult.reason);
-                return false;
-            }
+        const auto stagedResult = host.StageEpochGraph(done.graph);
+        if (stagedResult.staged) {
+            supersededInARow.erase(epoch);
+            rejectedInARow.erase(epoch);
+            failedAt.erase(epoch);
+            for (auto& fn : done.context.staged)
+                if (fn)
+                    fn();
+            stagedAttach[epoch] = std::move(done.context.attached);
+            Log(BuildLogLevel::Info,
+                "[ORG] build manager: {} staged as build {}: built in {:.2f} ms off the render thread, staged in {:.3f} ms, {} frames after "
+                "it was asked for; it attaches with a frame revision; why: {}",
+                Label(epoch), stagedResult.generation, buildMs, MillisecondsSince(begin), frames - done.job.frame, done.job.reason);
+            return true;
         }
-        const auto result = done.graph ? host.AttachEpochGraph(done.graph) : org::GraphHost::AttachResult{true, {}};
-        const double attachMs = MillisecondsSince(begin);
-        if (!result.attached) {
+        if (!stagedResult.attached) {
             ++window.rejected;
-            NoteRefusal(BuildRefusalSite::Attach, result.refusal);
-            // If no other build answered meanwhile, ask again so the next poll builds against the host as it is now.
-            const bool replaced = host.BuildGeneration(epoch) != done.job.generation;
-            Log(BuildLogLevel::Info, "[ORG] build manager: {}'s build rejected at the attach ({}){}", Label(epoch), result.reason,
-                replaced ? "; another build replaced the graph meanwhile" : "; built again");
-            if (replaced)
-                rejectedInARow.erase(epoch);
-            else
-                Rejected(done, result.refusal, "attach", result.reason);
+            NoteRefusal(BuildRefusalSite::Staging, stagedResult.refusal);
+            Log(BuildLogLevel::Info, "[ORG] build manager: {}'s build rejected at its staging ({}); built again", Label(epoch),
+                stagedResult.reason);
+            Rejected(done, stagedResult.refusal, "staging", stagedResult.reason);
             return false;
         }
+        const double attachMs = MillisecondsSince(begin);
         supersededInARow.erase(epoch);
         rejectedInARow.erase(epoch);
         failedAt.erase(epoch);
-        if (done.graph)
-            NoteAttached(epoch);
+        NoteAttached(epoch);
         ++window.attached;
         window.attachMs += attachMs;
         window.attachMaxMs = (std::max)(window.attachMaxMs, attachMs);
@@ -570,9 +552,9 @@ struct StagedBuilds::Impl {
 
 StagedBuilds::StagedBuilds(Desc desc) : impl_(std::make_unique<Impl>(std::move(desc))) {
     impl_->Log(BuildLogLevel::Info,
-        "[ORG] build manager: structural builds run on a lane of their own and are attached at frame boundaries; {} staged and attached "
-        "with a frame revision or a fragment, {} of them never built at a submission",
-        impl_->staged.size(), impl_->laneOnly.size());
+        "[ORG] build manager: structural builds run on a lane of their own, are staged at frame boundaries and attached "
+        "with a frame revision or a fragment; {} epochs are never built at a submission",
+        impl_->laneOnly.size());
 }
 
 StagedBuilds::~StagedBuilds() { Shutdown(); }
@@ -640,14 +622,6 @@ bool StagedBuilds::Poll(std::string_view point) {
 }
 
 bool StagedBuilds::Settled() const { return impl_->Settled(); }
-
-bool StagedBuilds::UnstagedRebuildRequested() const {
-    auto& host = *impl_->desc.host;
-    for (std::size_t i = 0; i < host.GraphCount(); ++i)
-        if (const auto epoch = host.EpochAt(i); host.RebuildRequested(epoch) && !impl_->staged.contains(epoch))
-            return true;
-    return false;
-}
 
 bool StagedBuilds::BuildSetupGraphs(std::string_view caller) {
     auto& m = *impl_;
