@@ -160,7 +160,7 @@ enum class CompareFunc : std::uint8_t {
     Always,
 };
 
-/** @brief A sampler state block, with D3D11's defaults for the keys it does not set. */
+/** @brief A sampler state block. The defaults of this and the other state blocks are those FX11 gives a key a block leaves out. */
 struct SamplerDesc {
     FilterMode minFilter = FilterMode::Linear;
     FilterMode magFilter = FilterMode::Linear;
@@ -173,7 +173,7 @@ struct SamplerDesc {
     float mipLodBias = 0.0f;
     std::uint32_t maxAnisotropy = 16;
     CompareFunc compare = CompareFunc::Never;
-    std::array<float, 4> borderColor{ 1.0f, 1.0f, 1.0f, 1.0f };
+    std::array<float, 4> borderColor{ 0.0f, 0.0f, 0.0f, 0.0f };
     float minLod = -FLT_MAX;
     float maxLod = FLT_MAX;
 };
@@ -220,7 +220,7 @@ struct BlendTarget {
 
 struct BlendDesc {
     bool alphaToCoverage = false;
-    bool independentBlend = false;
+    bool independentBlend = true;  // FX11's default. D3D11's own is false
     std::array<BlendTarget, 8> targets{};
 };
 

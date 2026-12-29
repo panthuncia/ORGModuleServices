@@ -1,10 +1,12 @@
-// The parse and lowering against FX11's rules: shader and state arrays in passes, and the semantics of nested structs. The
+// The parse and lowering against FX11's rules: shader and state arrays in passes, state defaults, and nested structs. The
 // expected signatures are those FXC gives the same structs (vs_5_0's output signature). CPU only.
 
 #include <ORGModuleServices/Fx/FxLower.h>
 #include <ORGModuleServices/Fx/FxParser.h>
 
 #include <algorithm>
+#include <array>
+#include <cfloat>
 #include <cstdio>
 #include <string>
 #include <string_view>
@@ -245,6 +247,56 @@ void TestUnsizedArray() {
     CHECK(after && after->bufferOffset == 40);
 }
 
+/** @brief A state block that leaves its keys out has the values FX11's block constructors give them. */
+void TestStateDefaults() {
+    const auto desc = fx::Parse(R"(
+SamplerState Edge { AddressU = Border; AddressV = Border; };
+SamplerState Set { AddressU = Border; BorderColor = float4(1, 0.5, 0, 1); };
+BlendState Blend { BlendEnable[0] = TRUE; };
+DepthStencilState Depth { StencilEnable = FALSE; };
+RasterizerState Raster { ScissorEnable = FALSE; };
+)");
+    CHECK(FirstError(desc.diagnostics).empty());
+    const auto* edge = desc.FindState("Edge");
+    const auto* set = desc.FindState("Set");
+    const auto* blend = desc.FindState("Blend");
+    const auto* depth = desc.FindState("Depth");
+    const auto* raster = desc.FindState("Raster");
+    CHECK(edge && set && blend && depth && raster);
+    if (!edge || !set || !blend || !depth || !raster) {
+        return;
+    }
+
+    const auto& s = edge->sampler;
+    CHECK(s.addressU == fx::AddressMode::Border && s.addressV == fx::AddressMode::Border && s.addressW == fx::AddressMode::Clamp);
+    CHECK((s.borderColor == std::array<float, 4>{ 0.0f, 0.0f, 0.0f, 0.0f }));
+    CHECK(s.minFilter == fx::FilterMode::Linear && s.magFilter == fx::FilterMode::Linear && s.mipFilter == fx::FilterMode::Linear);
+    CHECK(!s.anisotropic && s.reduction == fx::FilterReduction::Standard && s.maxAnisotropy == 16 && s.mipLodBias == 0.0f);
+    CHECK(s.compare == fx::CompareFunc::Never && s.minLod == -FLT_MAX && s.maxLod == FLT_MAX);
+    CHECK((set->sampler.borderColor == std::array<float, 4>{ 1.0f, 0.5f, 0.0f, 1.0f }));
+
+    CHECK(!blend->blend.alphaToCoverage && blend->blend.independentBlend);
+    CHECK(blend->blend.targets[0].enable && !blend->blend.targets[1].enable);
+    for (const auto& t : blend->blend.targets) {
+        CHECK(t.src == fx::BlendFactor::One && t.dest == fx::BlendFactor::Zero && t.op == fx::BlendOp::Add);
+        CHECK(t.srcAlpha == fx::BlendFactor::One && t.destAlpha == fx::BlendFactor::Zero && t.opAlpha == fx::BlendOp::Add);
+        CHECK(t.writeMask == 0xF);
+    }
+
+    const auto& d = depth->depthStencil;
+    CHECK(d.depthEnable && d.depthWrite && d.depthFunc == fx::CompareFunc::Less);
+    CHECK(!d.stencilEnable && d.stencilReadMask == 0xFF && d.stencilWriteMask == 0xFF);
+    for (const auto* face : { &d.front, &d.back }) {
+        CHECK(face->fail == fx::StencilOp::Keep && face->depthFail == fx::StencilOp::Keep && face->pass == fx::StencilOp::Keep);
+        CHECK(face->func == fx::CompareFunc::Always);
+    }
+
+    const auto& r = raster->rasterizer;
+    CHECK(r.fill == fx::FillMode::Solid && r.cull == fx::CullMode::Back && !r.frontCounterClockwise && r.depthClip);
+    CHECK(r.depthBias == 0 && r.depthBiasClamp == 0.0f && r.slopeScaledDepthBias == 0.0f);
+    CHECK(!r.scissor && !r.multisample && !r.antialiasedLine);
+}
+
 }  // namespace
 
 int main() {
@@ -255,6 +307,7 @@ int main() {
     TestStateArrays();
     TestNestedStructs();
     TestUnsizedArray();
+    TestStateDefaults();
     if (failures) {
         return 1;
     }
