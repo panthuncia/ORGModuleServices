@@ -33,8 +33,8 @@ nothing looks at those blocks again. `BlockTrim::AtFrameEnd` reads the budget on
 video memory block, the reserve included, and the range pool's kept pages; at 90% of the system memory budget it frees the
 empty system memory blocks. An empty block holds no allocation, so nothing the GPU uses goes, and nothing moves.
 
-Its `onBudget` hook gives the host the budget at each check, and says when the pending frees alone push use past the limit,
-so the host's deferred free queue can drain at once. It logs each crossing of the target and each release through spdlog;
+Its `drainPendingFrees` hook tells the host when use is past the limit while released memory still waits in its deferred free
+queue, so the queue can drain at once. `BudgetTarget::DriverBudget()` is the budget the last check read. It logs each crossing of the target and each release through spdlog;
 `LogCensus` logs the allocator's blocks per segment group.
 
 ## Device heaps

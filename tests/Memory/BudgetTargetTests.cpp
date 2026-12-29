@@ -102,8 +102,10 @@ void Wanted() {
 void Follow() {
     memory::BudgetTarget target;
     const std::uint64_t budget = 1000 * kMiB;
+    CHECK(target.DriverBudget() == 0);
     CHECK(!target.Follow(800 * kMiB, budget));  // at the limit is not over
     CHECK(!target.Over());
+    CHECK(target.DriverBudget() == budget);
     CHECK(target.Follow(801 * kMiB, budget));
     CHECK(target.Over());
     // Once over, use stays over until it is down to Aim.

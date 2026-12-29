@@ -86,6 +86,8 @@ public:
     bool Follow(std::uint64_t a_usage, std::uint64_t a_driverBudget);
     /** @brief Follow's last answer. */
     bool Over() const;
+    /** @brief The driver's budget at the last Follow. 0 before the first. */
+    std::uint64_t DriverBudget() const;
 
 private:
     std::uint64_t Share(std::uint64_t a_driverBudget, float a_percent) const;
@@ -99,6 +101,7 @@ private:
     std::atomic<std::int64_t> m_wanted{ 0 };
     std::atomic<std::uint64_t> m_refusedAt{ 0 };
     std::atomic<bool> m_over{ false };
+    std::atomic<std::uint64_t> m_driverBudget{ 0 };
 };
 
 }  // namespace org::services::memory
