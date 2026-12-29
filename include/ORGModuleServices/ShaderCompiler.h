@@ -94,6 +94,7 @@ struct ShaderArtifact {
     std::string warning;
     bool fromCache{};
     ShaderStoreHash variantKey;  // The store's record, whose dependencies are the files this read.
+    ShaderStoreArtifact saved;   // Reads binary from the store again. Names nothing when the store did not save it.
     explicit operator bool() const noexcept { return !binary.empty(); }
 };
 

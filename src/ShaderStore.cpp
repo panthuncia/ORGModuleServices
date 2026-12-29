@@ -1163,7 +1163,8 @@ struct ShaderStore::Impl {
 
     // Appends one whole record (header and stored bytes) and points the key at it. The table changes only after
     // the write, so a reader never finds a record that is still being written.
-    bool Append(const ShaderStoreHash& key, std::span<const std::byte> record) {
+    // saved: names the record, for its writer.
+    bool Append(const ShaderStoreHash& key, std::span<const std::byte> record, ShaderStoreArtifact* saved = nullptr) {
         if (!Writable() || record.size() < sizeof(RecordHeader)) return false;
         RecordHeader header{};
         std::memcpy(&header, record.data(), sizeof(header));
@@ -1178,7 +1179,9 @@ struct ShaderStore::Impl {
         if (!activePack->file->WriteAt(offset, record.data(), record.size())) return false;
         std::unique_lock lock(tableMutex);
         activePack->end = offset + record.size();
-        artifacts.insert_or_assign(key, ArtifactEntry{ activePack->id, offset, header.storedSize, header.rawSize, header.format, header.codec });
+        const ArtifactEntry entry{ activePack->id, offset, header.storedSize, header.rawSize, header.format, header.codec };
+        artifacts.insert_or_assign(key, entry);
+        if (saved) *saved = NameArtifact(activePack, entry, key);
         dirty = true;
         return true;
     }
@@ -1197,21 +1200,33 @@ struct ShaderStore::Impl {
 
     // --- Artifacts ---------------------------------------------------------------------------------------------
 
+    static ShaderStoreArtifact NameArtifact(std::shared_ptr<const Pack> pack, const ArtifactEntry& entry, const ShaderStoreHash& key);
+
+    // Reads and decompresses one record. Nothing on success.
+    static std::optional<ShaderStoreArtifactFault> ReadEntry(const Pack& pack, const ArtifactEntry& entry, const ShaderStoreHash& key, std::vector<std::byte>& binary) {
+        std::vector<std::byte> record;
+        if (!ReadRecord(pack, entry, key, record)) return ShaderStoreArtifactFault::RecordCheck;
+        RecordHeader header{};
+        std::memcpy(&header, record.data(), sizeof(header));
+        if (!DecodeRecord(header, std::span<const std::byte>(record).subspan(sizeof(header)), binary)) return ShaderStoreArtifactFault::Decode;
+        return std::nullopt;
+    }
+
     // True only for a whole artifact with the right key, format and contents.
-    bool ReadArtifact(const ShaderStoreHash& key, uint8_t format, std::vector<std::byte>& binary) const {
-        return !ReadArtifactFault(key, format, binary);
+    bool ReadArtifact(const ShaderStoreHash& key, uint8_t format, std::vector<std::byte>& binary, ShaderStoreArtifact* saved = nullptr) const {
+        return !ReadArtifactFault(key, format, binary, saved);
     }
 
     // Reads one artifact from this store or a shipped one. Nothing on success, else why it could not be read.
-    std::optional<ShaderStoreArtifactFault> ReadArtifactFault(const ShaderStoreHash& key, uint8_t format, std::vector<std::byte>& binary) const {
-        const auto fault = ReadOwnArtifact(key, format, binary);
+    std::optional<ShaderStoreArtifactFault> ReadArtifactFault(const ShaderStoreHash& key, uint8_t format, std::vector<std::byte>& binary, ShaderStoreArtifact* saved = nullptr) const {
+        const auto fault = ReadOwnArtifact(key, format, binary, saved);
         if (fault)
             for (const auto& store : shipped)
-                if (!store->ReadOwnArtifact(key, format, binary)) return std::nullopt;
+                if (!store->ReadOwnArtifact(key, format, binary, saved)) return std::nullopt;
         return fault;
     }
 
-    std::optional<ShaderStoreArtifactFault> ReadOwnArtifact(const ShaderStoreHash& key, uint8_t format, std::vector<std::byte>& binary) const {
+    std::optional<ShaderStoreArtifactFault> ReadOwnArtifact(const ShaderStoreHash& key, uint8_t format, std::vector<std::byte>& binary, ShaderStoreArtifact* saved = nullptr) const {
         if (!options.persistent) return ShaderStoreArtifactFault::NoEntry;
         ArtifactEntry entry;
         std::shared_ptr<const Pack> pack;
@@ -1226,16 +1241,13 @@ struct ShaderStore::Impl {
             // The pointer keeps the file open even if Clear drops the pack meanwhile.
             pack = owner->second;
         }
-        std::vector<std::byte> record;
-        if (!ReadRecord(*pack, entry, key, record)) return ShaderStoreArtifactFault::RecordCheck;
-        RecordHeader header{};
-        std::memcpy(&header, record.data(), sizeof(header));
-        if (!DecodeRecord(header, std::span<const std::byte>(record).subspan(sizeof(header)), binary)) return ShaderStoreArtifactFault::Decode;
-        return std::nullopt;
+        const auto fault = ReadEntry(*pack, entry, key, binary);
+        if (!fault && saved) *saved = NameArtifact(std::move(pack), entry, key);
+        return fault;
     }
 
     // Compresses outside any lock, then appends. A record never names an artifact that was not written.
-    bool WriteArtifact(const ShaderStoreHash& key, uint8_t format, std::span<const std::byte> binary) {
+    bool WriteArtifact(const ShaderStoreHash& key, uint8_t format, std::span<const std::byte> binary, ShaderStoreArtifact* saved = nullptr) {
         if (!options.persistent) return true;
         if (!Writable() || binary.empty() || binary.size() > std::numeric_limits<uint32_t>::max()) return false;
         RecordHeader header{};
@@ -1244,7 +1256,7 @@ struct ShaderStore::Impl {
         std::vector<std::byte> record(sizeof(header) + stored.size());
         std::memcpy(record.data(), &header, sizeof(header));
         std::memcpy(record.data() + sizeof(header), stored.data(), stored.size());
-        return Append(key, record);
+        return Append(key, record, saved);
     }
 
     // Runs once at startup, before any request. Drops entries from the table; Compact then frees their bytes.
@@ -1391,7 +1403,7 @@ struct ShaderStore::Impl {
                 return false;
             compileKey = found->second.compileKey;
         }
-        if (ReadOwnArtifact(compileKey, request.format, result.binary)) return false;
+        if (ReadOwnArtifact(compileKey, request.format, result.binary, &result.saved)) return false;
         result.compileKey = compileKey;
         return true;
     }
@@ -1483,7 +1495,7 @@ struct ShaderStore::Impl {
                 return result;
             }
             if (compileKey) {
-                const auto fault = ReadArtifactFault(*compileKey, request.format, result.binary);
+                const auto fault = ReadArtifactFault(*compileKey, request.format, result.binary, &result.saved);
                 if (!fault) {
                     result.outcome = ShaderStoreOutcome::Hit;
                     result.miss = ShaderStoreMiss::None;
@@ -1531,14 +1543,14 @@ struct ShaderStore::Impl {
         }
         result.compileKey = keyBuilder.Finish();
 
-        if (ReadArtifact(result.compileKey, request.format, result.binary)) {
+        if (ReadArtifact(result.compileKey, request.format, result.binary, &result.saved)) {
             RecordAbsorbed(request, rootHash, tracker, result);
             return result;
         }
 
         CompileGate gate(*this, result.compileKey);
         // Another thread may have finished this text while this one waited.
-        if (ReadArtifact(result.compileKey, request.format, result.binary)) {
+        if (ReadArtifact(result.compileKey, request.format, result.binary, &result.saved)) {
             RecordAbsorbed(request, rootHash, tracker, result);
             return result;
         }
@@ -1556,7 +1568,7 @@ struct ShaderStore::Impl {
         result.outcome = ShaderStoreOutcome::Compiled;
         if (options.persistent) {
             // Write the artifact before the record, so a record never names an artifact that was never written.
-            if (!WriteArtifact(result.compileKey, request.format, result.binary)) {
+            if (!WriteArtifact(result.compileKey, request.format, result.binary, &result.saved)) {
                 std::scoped_lock lock(statsMutex);
                 ++stats.notSaved;
             }
@@ -1721,6 +1733,22 @@ ShaderStore::ArtifactUsage ShaderStore::MeasureArtifacts() const {
     usage.count = impl_->artifacts.size();
     for (const auto& [id, pack] : impl_->packs) usage.bytes += pack->file ? pack->file->Size().value_or(pack->end) : 0;
     return usage;
+}
+
+struct ShaderStoreArtifact::Record {
+    std::shared_ptr<const Pack> pack;
+    ArtifactEntry entry;
+    ShaderStoreHash key;
+};
+
+ShaderStoreArtifact ShaderStore::Impl::NameArtifact(std::shared_ptr<const Pack> pack, const ArtifactEntry& entry, const ShaderStoreHash& key) {
+    ShaderStoreArtifact artifact;
+    artifact.record_ = std::make_shared<const ShaderStoreArtifact::Record>(std::move(pack), entry, key);
+    return artifact;
+}
+
+bool ShaderStoreArtifact::Read(std::vector<std::byte>& binary) const {
+    return record_ && !ShaderStore::Impl::ReadEntry(*record_->pack, record_->entry, record_->key, binary);
 }
 
 bool ShaderStore::ReadArtifact(const ShaderStoreHash& compileKey, uint8_t format, std::vector<std::byte>& binary) const {

@@ -481,6 +481,7 @@ public:
         result.diagnostics = std::move(resolved.diagnostics);
         if (resolved.outcome == ShaderStoreOutcome::Failed) return result;
         result.binary = std::move(resolved.binary);
+        result.saved = std::move(resolved.saved);
         result.fromCache = resolved.outcome != ShaderStoreOutcome::Compiled;
         if (!result.fromCache && request.format == ShaderBinaryFormat::Dxil && request.target.starts_with(L"cs_")) {
             std::string entry;  // HLSL names are ASCII.
