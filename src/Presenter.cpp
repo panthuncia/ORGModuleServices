@@ -236,6 +236,18 @@ Presenter::Outcome Presenter::Replace(const rhi::SwapchainDesc& desc, std::optio
 
 Presenter::Outcome Presenter::Present(Resource* source, std::shared_ptr<const void> keepAlive, uint32_t width, uint32_t height, bool vsync) {
     if (Lost()) return Outcome::Lost;
+    const Outcome outcome = Show(source, std::move(keepAlive), width, height, vsync);
+    if (outcome != Outcome::Done) Hold();
+    return outcome;
+}
+
+void Presenter::Hold() {
+    if (Lost()) return;
+    const rhi::TimelinePoint signal{m_timeline->GetHandle(), m_presentValue + 1};
+    if (m_desc.submit && m_desc.submit({}, [](rhi::CommandList&) {}, {}, {&signal, 1})) ++m_presentValue;
+}
+
+Presenter::Outcome Presenter::Show(Resource* source, std::shared_ptr<const void> keepAlive, uint32_t width, uint32_t height, bool vsync) {
     // A minimized window shows nothing. A pending recreate stays pending until the window has a client area again.
     if (!WindowDrawable()) return Outcome::Skipped;
     // No swap chain: Replace has yet to make one.

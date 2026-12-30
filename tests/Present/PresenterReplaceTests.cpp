@@ -263,6 +263,18 @@ void RemadeInPresent() {
     assert(rig.Show() == Outcome::Done && g_fake.resizes == 1);
 }
 
+// Every present signals one value, also one that shows nothing, so a host can pace on them.
+void PacedValues() {
+    Rig rig;
+    assert(rig.presenter->PaceValue(0) == 0);
+    assert(rig.Show() == Outcome::Done && rig.Present() == Outcome::Skipped);
+    rig.presenter->Hold();
+    assert(rig.presenter->PresentValue() == 3 && rig.presenter->Presents() == 1);
+    assert(rig.presenter->PaceValue(0) == 3 && rig.presenter->PaceValue(2) == 1 && rig.presenter->PaceValue(3) == 0);
+    rig.presenter->MarkLost();
+    assert(rig.Present() == Outcome::Lost && rig.presenter->PresentValue() == 3);
+}
+
 // SDR that a drawable window refuses is a real failure.
 void RealFailure() {
     Rig rig;
@@ -283,6 +295,7 @@ int main() {
     SurfaceLost();
     ChangedAtFirstAcquire();
     RemadeInPresent();
+    PacedValues();
     RealFailure();
     std::puts("PresenterReplaceTests passed");
     return 0;
