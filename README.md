@@ -28,7 +28,7 @@ Provided services:
 - A video memory budget (`Memory/`, [docs/memory-budget.md](docs/memory-budget.md)): one target every consumer of the budget reads, with hysteresis (`BudgetTarget`), a trim that gives OpenRenderGraph's allocator's empty blocks back while use is over it (`BlockTrim`), and the device's heaps and live allocations by owner (`DeviceHeaps`). Tests: `tests/Memory`.
 - A present tail (`Presenter.h`): copies a graph resource into the swap chain's current image through an external client and presents it, with present slots on a timeline, D3D12's frame latency wait, mode-change and device-lost handling, HDR10 selection and an optional GPU timer around the copy. The host's own steps go in as hooks.
 - Pipeline cache saves while the process runs (`PipelineCacheSaver.h`, [docs/pipeline-cache-saver.md](docs/pipeline-cache-saver.md)): BasicRHI's on-disk cache, saved when pipelines stop coming, during long bursts and on request. Tests: `tests/Services`.
-- Graph host services (`Host/`, target `ORGModuleServices::Host`), reached through the host application's `HostHooks` (its graph host, render owner, fatal and log): resources published to every epoch's graph (`PublishedGraphResources`), one live graph resource per image (`ImageRegistry`), build requests kept to the frame's adoption point (`BuildRequests`), external work submitted in order behind the queued epochs (`InOrderSubmit`) and GPU timings per Present (`PresentTimings`). Tests: `tests/Host`.
+- Graph host services (`Host/`, target `ORGModuleServices::Host`), reached through the host application's `HostHooks` (its graph host, render owner, fatal and log): resources published to every epoch's graph (`PublishedGraphResources`), one live graph resource per image (`ImageRegistry`), build requests kept to the frame's adoption point (`BuildRequests`), GPU work outside the graphs, submitted now or in order behind the queued epochs (`ExternalWork`) and GPU timings per Present (`PresentTimings`). Tests: `tests/Host`.
 - Texel encoding for textures born with a value (`TexelEncoding.h`), and buffer chains that build a host's per-publication buffers as `VersionedBufferBuild` versions (`BufferChains.h`).
 - Shared graph contracts: classified scheduler dispatch/cancellation, immutable artifact payloads and leases, readiness milestones, backend-opaque GPU submission prerequisites, and host-defined artifact policy.
 - Host-kind-parameterized artifact identities, exact dependency recipes, snapshots and typed handles; validated host-provided scheduler queue layouts.
@@ -284,8 +284,9 @@ per-frame payloads, and growable-set growth uses it too; BasicRenderer uses it t
 
 - **`RetirementClock`** (`BackingPool.h`; shared_ptr, lock-free, any thread): a host's monotonic completed point (a host frame, a
   renderer frame count). `Advance(completed)` publishes it atomically and runs the waiters it reached (a Treiber stack);
-  `Completed()`, `Reached(point)`; `Subscribe(point, wake)` is a one-shot wake. One clock per host (advanced, for example, from the
-  graph host's completed-frame callback; BasicRenderer: one per renderer). It replaces BasicRenderer's process-global
+  `Completed()`, `Reached(point)`; `Subscribe(point, wake)` is a one-shot wake. One clock per host. With a graph host, a point is its
+  `SubmissionsMade()` and the retired callback advances the clock. Its frame numbers don't serve: an async epoch's ticket is
+  numbered when prepared, not when submitted. BasicRenderer has one clock per renderer. It replaces BasicRenderer's process-global
   `NotifyVersionedGpuBufferFrameRetirement`.
 - **`Backing`**: fixed `buffer`, `generation`, `capacityClass`, `byteCapacity`, `address`, `srvIndex`, `stride`, flags and
   compatibility; atomics `contentEpoch` (the write position its contents hold; 0: nothing), `safeAt`, `leases`, `retired`,
@@ -313,14 +314,6 @@ per-frame payloads, and growable-set growth uses it too; BasicRenderer uses it t
 - **`BackingLease`**: copyable (each copy counts); the last one released, on any thread, returns the backing lock-free through a
   Treiber return stack the acquirer drains. `Bind(safeAt)` (any thread, max-merged): not reused before the clock reaches `safeAt`,
   so a frame binds the point that retires with it and the backing stays immutable for the GPU after the last lease goes.
-- **`RetirementJoin`** (`RetirementJoin.h`; std and ORG's `EventQueue` only): one `RetirementClock` over two sources, a graph
-  host's submissions and a CPU pipeline's frame timeline, read through a `Source` interface. `SubmittedPoint()` (submitting thread)
-  notes a point that counts both; it retires once both passed it. The host calls `NoteGraphSubmissionsRetired` (its retired
-  callback), `NoteCpuFrameOpened`/`NoteCpuFrameSignalled`/`SealCpuFrames` (the CPU frames) and `Poll` (any thread, one run at a
-  time, nobody waits). Before the first CPU frame the points are the host's submission counts.
-- **`GraphHostRetirement`** (`GraphHostRetirement.h`): the join with a graph host as its source (`GraphHostAccess`, a callback that
-  returns the host or null), the host's chosen CPU frame timeline (`SetCpuFrameTimeline`), and the GPU points behind the points:
-  `SubmittedGpuPoint`, `SealedGpuPoint` and `Sealed(point)`.
 - **`GraphHostBackings.h`**: default pool hooks for a graph host (`GraphHostBackingHooks`: allocate without an ECS entity, retire on
   the host's cleanup lane) and the pool defaults `PerFrameSpares(framesInFlight)`, `PerFrameCopies(asked, framesInFlight)` and
   `BackingShrinkPolicy(BackingShrink)`.
@@ -350,7 +343,7 @@ per-frame payloads, and growable-set growth uses it too; BasicRenderer uses it t
   handles read from the descriptor heap (`ORG_BINDLESS`). Its C++ side is OpenRenderGraph's `Render/ShaderBindings.h`.
 
 The buffer tests are in `tests/Buffers`. `ORGBufferPoolTests` needs only these headers (the clock and pool, and the public
-headers' self-containment). `ORGRetirementTests` (the join, the recording pools and the pool defaults) also needs
+headers' self-containment). `ORGRetirementTests` (the recording pools and the pool defaults) also needs
 OpenRenderGraph's header-only `EventQueue.h` (`ORG_RETIREMENT_TEST_ORG_INCLUDE`). `ORGBufferBuildTests` (`BuildVersionedBuffer` through a recording upload service) also needs
 OpenRenderGraph's third-party headers (e.g. a host's vcpkg tree) and the Vulkan SDK; it is skipped without them.
 

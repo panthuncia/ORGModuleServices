@@ -36,7 +36,6 @@ add_library(ORGModuleServices STATIC
     src/ContentOwners.cpp
     src/GraphJob.cpp
     src/GraphHostBackings.cpp
-    src/GraphHostRetirement.cpp
     src/GrowableBufferSet.cpp
     src/JournaledBufferSet.cpp
     src/Passes/GenerateMipsPass.cpp
@@ -53,7 +52,6 @@ add_library(ORGModuleServices STATIC
     src/Programs/ProgramService.cpp
     src/Programs/RasterProgram.cpp
     src/RecordingPools.cpp
-    src/RetirementJoin.cpp
     src/SecondaryListPool.cpp
     src/StagedBuilds.cpp
     src/TexelEncoding.cpp
@@ -401,13 +399,13 @@ if(TARGET ORGShaderSlots AND ORG_MODULE_SERVICES_DXC_INCLUDE_DIR)
 endif()
 
 # ORGModuleServices::Host (Host/): the services a graph host application builds on, reached through HostHooks: published graph
-# resources, the image registry, build requests kept to the adoption point, in-order external submission and per-Present GPU
+# resources, the image registry, build requests kept to the adoption point, GPU work outside the graphs and per-Present GPU
 # timings. ORG and std only.
 add_library(ORGModuleHost STATIC
     src/Host/BuildRequests.cpp
+    src/Host/ExternalWork.cpp
     src/Host/HostHooks.cpp
     src/Host/ImageRegistry.cpp
-    src/Host/InOrderSubmit.cpp
     src/Host/PresentTimings.cpp
     src/Host/PublishedGraphResources.cpp)
 add_library(ORGModuleServices::Host ALIAS ORGModuleHost)

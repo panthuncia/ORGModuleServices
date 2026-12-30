@@ -1,18 +1,14 @@
-// RetirementJoin, the recording pools and the graph host pool defaults, standalone (std and header-only ORG containers only).
+// The recording pools and the graph host pool defaults, standalone (std and header-only ORG containers only).
 #include <ORGModuleServices/GraphHostBackings.h>
 #include <ORGModuleServices/RecordingPools.h>
-#include <ORGModuleServices/RetirementJoin.h>
 
-#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <memory>
-#include <optional>
 #include <source_location>
 #include <stdexcept>
-#include <thread>
 #include <vector>
 
 using namespace org::services;
@@ -24,115 +20,6 @@ void Check(bool condition, const std::source_location location = std::source_loc
     std::fprintf(stderr, "check failed at %s:%u\n", location.file_name(), static_cast<unsigned>(location.line()));
     std::fflush(stderr);
     std::abort();
-}
-
-struct FakeSource final : RetirementJoin::Source {
-    std::atomic<bool> live{true};
-    std::atomic<std::uint64_t> made{0};
-    std::atomic<std::uint64_t> cpuDone{0};
-
-    std::optional<std::uint64_t> SubmissionsMade() const override {
-        if (!live.load()) return std::nullopt;
-        return made.load();
-    }
-    std::uint64_t CpuFramesCompleted() const override { return cpuDone.load(); }
-};
-
-void TestJoinWithoutGraph() {
-    auto source = std::make_shared<FakeSource>();
-    source->live = false;
-    RetirementJoin join(source);
-    Check(join.SubmittedPoint() == 0);
-    join.Poll();
-    Check(join.Clock()->Completed() == 0);
-}
-
-void TestJoinHostThenCpu() {
-    auto source = std::make_shared<FakeSource>();
-    auto clock = std::make_shared<RetirementClock>();
-    RetirementJoin join(source, clock);
-    Check(join.Clock() == clock);
-
-    // Before any CPU frame the points are the host's counts.
-    source->made = 3;
-    Check(join.SubmittedPoint() == 3);
-    join.NoteGraphSubmissionsRetired(2);
-    Check(clock->Completed() == 2);
-    join.NoteGraphSubmissionsRetired(3);
-    Check(clock->Completed() == 3);
-
-    // A point taken inside a CPU frame includes the frame's end signal.
-    join.NoteCpuFrameOpened(1);
-    source->made = 5;
-    Check(join.SubmittedPoint() == 6);
-    Check(join.SubmittedPoint() == 6);  // the same point is noted once
-    join.NoteGraphSubmissionsRetired(5);
-    Check(clock->Completed() == 3);  // the CPU frame is not done
-    source->cpuDone = 1;
-    join.Poll();
-    Check(clock->Completed() == 6);
-
-    // Points retire in order, each once both counts passed it.
-    join.NoteCpuFrameSignalled(1);
-    join.NoteCpuFrameOpened(2);
-    source->made = 7;
-    Check(join.SubmittedPoint() == 9);
-    source->made = 8;
-    Check(join.SubmittedPoint() == 10);
-    join.NoteGraphSubmissionsRetired(7);
-    Check(clock->Completed() == 6);
-    source->cpuDone = 2;
-    join.Poll();
-    Check(clock->Completed() == 9);
-    join.NoteGraphSubmissionsRetired(8);
-    Check(clock->Completed() == 10);
-    Check(!join.StateText().empty());
-}
-
-void TestJoinSeal() {
-    auto source = std::make_shared<FakeSource>();
-    RetirementJoin join(source);
-    Check(join.CpuFramesSignalled() == 0 && join.CpuFramesSealed() == 0);
-    join.NoteCpuFrameSignalled(1);
-    join.SealCpuFrames();
-    join.NoteCpuFrameSignalled(2);
-    Check(join.CpuFramesSignalled() == 2 && join.CpuFramesSealed() == 1);
-    join.SealCpuFrames();
-    Check(join.CpuFramesSealed() == 2);
-}
-
-void TestJoinNeedsSource() {
-    bool threw = false;
-    try {
-        RetirementJoin join(nullptr);
-    } catch (const std::invalid_argument&) {
-        threw = true;
-    }
-    Check(threw);
-}
-
-void TestJoinConcurrentRetire() {
-    auto source = std::make_shared<FakeSource>();
-    RetirementJoin join(source);
-    constexpr std::uint64_t kSubmissions = 20000;
-    std::atomic<bool> done{false};
-    std::thread retirer([&] {
-        // Retires what was made, from another thread, while points are taken.
-        while (!done.load()) join.NoteGraphSubmissionsRetired(source->made.load());
-    });
-    std::thread poller([&] {
-        while (!done.load()) join.Poll();
-    });
-    std::uint64_t last = 0;
-    for (std::uint64_t i = 1; i <= kSubmissions; ++i) {
-        source->made = i;
-        last = join.SubmittedPoint();
-    }
-    done = true;
-    retirer.join();
-    poller.join();
-    join.NoteGraphSubmissionsRetired(kSubmissions);
-    Check(last == kSubmissions && join.Clock()->Completed() == kSubmissions);
 }
 
 void TestBumpArena() {
@@ -250,11 +137,6 @@ void TestPoolDefaults() {
 } // namespace
 
 int main() {
-    TestJoinWithoutGraph();
-    TestJoinHostThenCpu();
-    TestJoinSeal();
-    TestJoinNeedsSource();
-    TestJoinConcurrentRetire();
     TestBumpArena();
     TestResetPools();
     TestRecordingSlot();
