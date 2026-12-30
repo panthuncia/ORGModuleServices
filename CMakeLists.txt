@@ -43,6 +43,7 @@ add_library(ORGModuleServices STATIC
     src/Passes/PrefixSumPass.cpp
     src/Passes/ResolveMultisamplePass.cpp
     src/Passes/UavClearPass.cpp
+    src/KeyList.cpp
     src/PipelineCensus.cpp
     src/PipelinePins.cpp
     src/Presenter.cpp

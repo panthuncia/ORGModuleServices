@@ -41,3 +41,10 @@ target_compile_features(ORGPipelineCacheSaveTimerTests PRIVATE cxx_std_20)
 target_include_directories(ORGPipelineCacheSaveTimerTests PRIVATE "${_services_root}/include")
 target_compile_options(ORGPipelineCacheSaveTimerTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
 add_test(NAME ORGPipelineCacheSaveTimerTests COMMAND ORGPipelineCacheSaveTimerTests)
+
+# The key list's file (CPU only).
+add_executable(ORGKeyListTests KeyListTests.cpp "${_services_root}/src/KeyList.cpp")
+target_compile_features(ORGKeyListTests PRIVATE cxx_std_20)
+target_include_directories(ORGKeyListTests PRIVATE "${_services_root}/include")
+target_compile_options(ORGKeyListTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+add_test(NAME ORGKeyListTests COMMAND ORGKeyListTests)
