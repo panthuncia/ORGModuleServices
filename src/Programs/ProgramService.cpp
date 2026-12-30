@@ -25,8 +25,16 @@ std::string DefinesLabel(const ProgramDefines& defines) {
     return text;
 }
 
-// On the pool. Writes the result, then done, and wakes the setup join.
-void RunSlot(ProgramSlot& slot) {
+// Ends slot with the program or the error it holds, and wakes the setup join.
+void Finish(ProgramSlot& slot, std::atomic<std::uint32_t>& pending) {
+    slot.build = {};
+    pending.fetch_sub(1, std::memory_order_relaxed);
+    slot.done.store(true, std::memory_order_release);
+    slot.done.notify_all();
+}
+
+// On the pool.
+void RunSlot(ProgramSlot& slot, std::atomic<std::uint32_t>& pending) {
     try {
         slot.program = slot.build();
         if (!slot.program)
@@ -36,9 +44,7 @@ void RunSlot(ProgramSlot& slot) {
     } catch (...) {
         slot.error = "its build threw something other than a std::exception";
     }
-    slot.build = {};
-    slot.done.store(true, std::memory_order_release);
-    slot.done.notify_all();
+    Finish(slot, pending);
 }
 
 } // namespace
@@ -202,9 +208,7 @@ void ProgramService::Stop() {
             continue;
         slot->error = "the programs pool stopped before it was built";
         slot->reported = true;
-        slot->build = {};
-        slot->done.store(true, std::memory_order_release);
-        slot->done.notify_all();
+        Finish(*slot, pendingCount);
     }
 }
 
@@ -222,12 +226,11 @@ std::shared_ptr<ProgramSlot> ProgramService::Queue(std::string label, std::funct
     slot->build = std::move(buildFunction);
     slot->service = this;
     inFlight.push_back(slot);
-    if (!Post([slot] { RunSlot(*slot); })) {
+    pendingCount.fetch_add(1, std::memory_order_relaxed);
+    if (!Post([this, slot] { RunSlot(*slot, pendingCount); })) {
         slot->error = "the programs pool refused it";
         slot->reported = true;
-        slot->build = {};
-        slot->done.store(true, std::memory_order_release);
-        slot->done.notify_all();
+        Finish(*slot, pendingCount);
         ReportError(std::format("the programs pool refused the build of {}", slot->label));
     }
     return slot;
