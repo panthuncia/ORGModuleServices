@@ -1,3 +1,4 @@
+#include <ORGModuleServices/Async/CountedSet.h>
 #include <ORGModuleServices/Async/KeptState.h>
 #include <ORGModuleServices/Async/SlotTable.h>
 
@@ -471,9 +472,55 @@ void TestAdoptedAndWhole() {
     assert(&(*view.elements)[0] != whole.Get().data() && (*view.elements)[9999] == 3 && whole.Get()[9999] == 4);
     assert(whole.CopyStats().bytesCopied == 10000 * sizeof(std::uint32_t));
 }
+
+void TestCountedSet() {
+    org::async::CountedSet<int> set;
+    using Changes = std::set<std::pair<int, bool>>;
+    const auto take = [&] {
+        Changes changes;
+        const bool any = set.Take([&](int a_key, bool a_present) { assert(changes.emplace(a_key, a_present).second); });
+        assert(any == !changes.empty());
+        return changes;
+    };
+    const auto keys = [&] {
+        std::set<int> present;
+        set.ForEach([&](int a_key) { assert(present.insert(a_key).second); });
+        return present;
+    };
+    set.Add(1);
+    set.Add(1);
+    set.Add(2);
+    assert((take() == Changes{{1, true}, {2, true}}) && (keys() == std::set<int>{1, 2}));
+    // A key stays while anyone names it.
+    set.Release(1);
+    assert(take().empty() && (keys() == std::set<int>{1, 2}));
+    set.Release(1);
+    set.Release(7);  // never added
+    assert((take() == Changes{{1, false}}) && (keys() == std::set<int>{2}));
+    // Between two takes only the difference counts.
+    set.Release(2);
+    set.Add(2);
+    set.Add(3);
+    set.Release(3);
+    assert(take().empty() && (keys() == std::set<int>{2}));
+    set.ReleaseAll();
+    set.Add(4);
+    set.Add(2);
+    assert((take() == Changes{{4, true}}) && (keys() == std::set<int>{2, 4}));
+    set.ReleaseAll();
+    assert((take() == Changes{{2, false}, {4, false}}) && keys().empty());
+    // After a reset the same keys come anew.
+    set.Add(5);
+    assert((take() == Changes{{5, true}}));
+    set.Reset();
+    assert(take().empty() && keys().empty());
+    set.Add(5);
+    assert((take() == Changes{{5, true}}));
+}
 }  // namespace
 
 int main() {
+    TestCountedSet();
     TestUploadedEpochs<org::async::kKeptChunkBySize>();
     TestUploadedEpochs<kSmallChunk>();
     TestUploadedEpochs<org::async::kKeptWhole>();
