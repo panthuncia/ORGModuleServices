@@ -30,12 +30,6 @@ taken is never left without a runner.
 A task that throws is ignored: tasks report failures through their own results. `Submitter(kind)` adapts the pump to
 services that take a submit function.
 
-## Background builds
-
-`BackgroundSubmitter(pump, handle)` queues its task as a background build. `BackgroundBuild::Promote` queues it again as a
-pipeline build, for when something asks for it; whichever queue reaches it first runs it, and the other finds it taken. A
-promotion before the submit makes the submit queue a pipeline build.
-
 ## Progress and stats
 
 `Progress()` counts the current batch of foreground builds (every kind but `Background`): a batch starts when one is

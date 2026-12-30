@@ -142,37 +142,6 @@ void Progress() {
     manual.Drain();
 }
 
-void Background() {
-    Manual manual;
-    manual.backgroundWidth = 0;  // background builds wait
-    BuildPump pump(manual.Host());
-    int ran = 0;
-    // Promoted after it was queued: it runs as a pipeline build, once.
-    auto handle = std::make_shared<BackgroundBuild>();
-    BackgroundSubmitter(pump, handle)([&] { ++ran; });
-    manual.Drain();
-    CHECK(ran == 0);
-    handle->Promote();
-    handle->Promote();
-    manual.Drain();
-    CHECK(ran == 1);
-    manual.backgroundWidth = 1;
-    pump.Submit(BuildKind::Background, [] {});  // a runner for the stale background entry
-    manual.Drain();
-    CHECK(ran == 1);
-    // Promoted before it was queued: the submitter queues it as a pipeline build.
-    manual.backgroundWidth = 0;
-    auto early = std::make_shared<BackgroundBuild>();
-    auto submit = BackgroundSubmitter(pump, early);
-    early->Promote();
-    submit([&] { ++ran; });
-    manual.Drain();
-    CHECK(ran == 2);
-    // A promotion with no pump handle is ignored.
-    BackgroundBuild none;
-    none.Promote();
-}
-
 void Throws() {
     Manual manual;
     BuildPump pump(manual.Host());
@@ -237,7 +206,6 @@ int main() {
     ForegroundSkipsBackground();
     Widths();
     Progress();
-    Background();
     Throws();
     Threads();
     if (failures) {

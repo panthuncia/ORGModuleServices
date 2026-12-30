@@ -19,7 +19,7 @@ enum class BuildKind : std::uint8_t {
     Stage,       // a shader stage: a disk cache lookup, else a compile
     Pipeline,    // a pipeline build from ready stages
     Reload,      // a stage or pipeline built again by a shader reload, whose old one is still in use
-    Background,  // a build nothing waits for yet (BackgroundBuild)
+    Background,  // a build nothing waits for yet
 };
 inline constexpr std::size_t kBuildKinds = 4;
 
@@ -145,22 +145,5 @@ private:
     std::array<std::vector<float>, kBuildKinds> m_waits, m_runs;
     std::int64_t m_deepest = 0;
 };
-
-/**
- * @brief A build queued as BuildKind::Background. Promote queues it again as BuildKind::Pipeline, for when something asks for it. It
- * runs once, from whichever queue reaches it first. Any thread.
- */
-class BackgroundBuild {
-public:
-    void Promote();
-
-private:
-    friend std::function<bool(std::function<void()>)> BackgroundSubmitter(BuildPump& a_pump, std::shared_ptr<BackgroundBuild> a_handle);
-    struct State;
-    std::shared_ptr<State> state;
-};
-
-/** @brief A submitter on a_pump whose task queues as BuildKind::Background, or as BuildKind::Pipeline once a_handle was promoted. */
-std::function<bool(std::function<void()>)> BackgroundSubmitter(BuildPump& a_pump, std::shared_ptr<BackgroundBuild> a_handle);
 
 }  // namespace org::async
