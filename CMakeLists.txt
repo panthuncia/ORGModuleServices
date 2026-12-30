@@ -399,13 +399,13 @@ if(TARGET ORGShaderSlots AND ORG_MODULE_SERVICES_DXC_INCLUDE_DIR)
 endif()
 
 # ORGModuleServices::Host (Host/): the services a graph host application builds on, reached through HostHooks: published graph
-# resources, the image registry, build requests kept to the adoption point, in-order external submission and per-Present GPU
+# resources, the image registry, build requests kept to the adoption point, GPU work outside the graphs and per-Present GPU
 # timings. ORG and std only.
 add_library(ORGModuleHost STATIC
     src/Host/BuildRequests.cpp
+    src/Host/ExternalWork.cpp
     src/Host/HostHooks.cpp
     src/Host/ImageRegistry.cpp
-    src/Host/InOrderSubmit.cpp
     src/Host/PresentTimings.cpp
     src/Host/PublishedGraphResources.cpp)
 add_library(ORGModuleServices::Host ALIAS ORGModuleHost)
