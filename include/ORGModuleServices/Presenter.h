@@ -90,9 +90,7 @@ public:
         std::function<void(const std::string&)> fatal;
         // The present's own waits are over (its slot, the frame latency wait): the copy is recorded next.
         std::function<void()> waitsDone;
-        // Just before the swap chain's Present, with the count it will be.
-        std::function<void(uint64_t presents)> beforePresent;
-        // Just after it, before its result is handled.
+        // Just after the swap chain's Present, before its result is handled.
         std::function<void(const Presented&)> afterPresent;
         // A copy's GPU time, read when its slot comes round again (Desc::timeCopies).
         std::function<void(uint64_t beginTick, uint64_t endTick, double ms)> copyTimed;
@@ -117,9 +115,6 @@ public:
         CopySubmit submit;
         Hooks hooks;
     };
-
-    /** @brief A CopySubmit through `client` on queue slot `slot`. */
-    static CopySubmit SubmitThrough(std::shared_ptr<ExternalClient> client, uint32_t slot = 0);
 
     /** @brief Null, logged, when the present timeline cannot be made. A timer that cannot be made leaves copies untimed (logged). */
     static std::unique_ptr<Presenter> Create(Desc desc);
@@ -176,8 +171,6 @@ public:
     uint32_t Width() const noexcept { return m_width; }
     uint32_t Height() const noexcept { return m_height; }
     uint32_t BufferCount() const noexcept { return m_bufferCount; }
-    /** @brief With a presentation layer, the vsync its swap chain was made for. */
-    std::optional<bool> LayerVsync() const noexcept { return m_layerVsync; }
 
     /** @brief The copies' timeline, and the value the newest copy signals (0 before the first). */
     rhi::TimelinePtr& Timeline() noexcept { return m_timeline; }

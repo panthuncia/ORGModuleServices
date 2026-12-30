@@ -38,15 +38,6 @@ bool ClientSize(void* window, uint32_t& width, uint32_t& height) {
 
 } // namespace
 
-Presenter::CopySubmit Presenter::SubmitThrough(std::shared_ptr<ExternalClient> client, uint32_t slot) {
-    return [client = std::move(client), slot](std::span<const ExternalClient::Access> accesses, const std::function<void(rhi::CommandList&)>& record,
-               std::shared_ptr<const void> keepAlive, std::span<const rhi::TimelinePoint> signals) {
-        if (!client) return false;
-        (void)client->Submit(slot, accesses, record, signals, std::move(keepAlive));
-        return true;
-    };
-}
-
 Presenter::Presenter(Desc desc)
     : m_desc(std::move(desc)), m_swapchain(std::move(m_desc.swapchain)), m_width(m_desc.width), m_height(m_desc.height),
       m_bufferCount(m_desc.bufferCount), m_format(m_desc.format) {}
@@ -350,7 +341,6 @@ Presenter::Outcome Presenter::Copy(Resource& source, std::shared_ptr<const void>
 
 void Presenter::Finish(const rhi::TimelinePoint& signal, bool vsync) {
     ++m_presents;
-    if (m_desc.hooks.beforePresent) m_desc.hooks.beforePresent(m_presents);
     rhi::PresentSyncDesc sync{};
     sync.queue = m_desc.queue;
     sync.wait = signal;
