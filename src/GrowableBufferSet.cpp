@@ -148,6 +148,15 @@ std::uint64_t GrowableBufferSet::Build::Asked(GrowableHandle handle) const {
     return std::max(required, inFlight);
 }
 
+std::uint64_t GrowableBufferSet::Build::BytesAfter(GrowableHandle handle) const {
+    if (handle.index >= m_set->m_slots.size() || !m_set->m_slots[handle.index].registration) return 0;
+    const auto& slot = m_set->m_slots[handle.index];
+    const auto& registration = *slot.registration;
+    const std::uint64_t units =
+        handle.index < m_required.size() ? m_required[handle.index].GrowTo(registration.policy, slot.current.units) : slot.current.units;
+    return units == slot.current.units ? slot.current.bytes : registration.extent.BytesFor(units);
+}
+
 std::uint64_t GrowableBufferSet::Build::Serial(GrowableHandle handle) const {
     return handle.index < m_set->m_slots.size() ? m_set->m_slots[handle.index].current.serial : 0;
 }
@@ -258,6 +267,10 @@ void GrowableBufferSet::RequireNewer(Build& build, const std::shared_ptr<Version
 
 std::uint64_t GrowableBufferSet::Units(const Build& build, const std::shared_ptr<VersionedBuffer>& buffer) {
     return buffer ? build.Units(HandleOf(*buffer)) : 0;
+}
+
+std::uint64_t GrowableBufferSet::BytesAfter(const Build& build, const std::shared_ptr<VersionedBuffer>& buffer) {
+    return buffer ? build.BytesAfter(HandleOf(*buffer)) : 0;
 }
 
 std::uint64_t GrowableBufferSet::MostAsked(const Build& build, const std::shared_ptr<VersionedBuffer>& buffer) {

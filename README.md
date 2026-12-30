@@ -209,7 +209,8 @@ state-graph work -> the next sealed set. A recording made against a sealed set b
   mode. `LatchRegistration` is an `org::LatchBlock` with its frame slots and a policy. The handle is valid at once.
 - **Build and Seal** (the producer's alone, one thread). `Begin()` takes in registrations and a settled batch; the `Build` collects
   requirements: `Require(handle, units)` (max-merged), `RequireNewer(handle, serial)` (a relayout at the same size) and
-  `Require(latch, bytes, layoutKey)`, with `Units`, `Asked` and `Serial` to read what the set holds. `Seal(build)` names the newest
+  `Require(latch, bytes, layoutKey)`, with `Units`, `Asked` and `Serial` to read what the set holds, and `BytesAfter` for a buffer
+  sized from others (what they hold once this build's growth is ready). `Seal(build)` names the newest
   ready versions when they meet every requirement; while nothing changed it returns the very same `NamedVersions` (shared pointer,
   `Serial()` and `RevisionFragment`), so recordings stay reused. Otherwise it posts one batch for every unmet buffer through the
   hooks' `post` and is pending until the batch settles (the hooks' `wake`). A requirement it cannot meet is never sealed: no caps,
