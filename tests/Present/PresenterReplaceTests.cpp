@@ -24,6 +24,8 @@ struct Fake {
     bool presentRemakes = false;
     // The first acquires of the next images that are out of date.
     int outOfDate = 0;
+    // The output takes HDR10.
+    bool hdr10 = false;
     rhi::Result imageStatus = rhi::Result::Ok;
     uint32_t generation = 1;
     int creates = 0, resizes = 0, presents = 0, alive = 0;
@@ -63,6 +65,7 @@ const rhi::SwapchainVTable& SwapchainTable() {
             return g_fake.resize;
         };
         t.colorSpace = [](rhi::Swapchain*) noexcept { return g_fake.colorSpace; };
+        t.isColorSpaceSupported = [](rhi::Swapchain*, rhi::SwapchainColorSpace) noexcept { return g_fake.hdr10; };
         t.extent = [](rhi::Swapchain*, uint32_t* width, uint32_t* height) noexcept {
             *width = g_fake.width;
             *height = g_fake.height;
@@ -136,6 +139,7 @@ struct Rig {
         desc.window = window;
         desc.width = 64;
         desc.height = 32;
+        desc.format = rhi::Format::R10G10B10A2_UNorm;
         rhi::SwapchainDesc first{};
         first.width = 64;
         first.height = 32;
@@ -187,7 +191,6 @@ void ChangedDuring(rhi::Result result) {
     assert(rig.Replace(rhi::SwapchainColorSpace::SrgbNonlinear, &created) == Outcome::Deferred);
     assert(created == result && !rig.presenter->Swapchain() && rig.tornDown == 1);
     assert(rig.Present() == Outcome::Skipped);
-    assert(!rig.presenter->Hdr10Usable(true));
     rig.Size(100, 50);
     assert(rig.presenter->Resize(2, 100, 50) == Outcome::Deferred);
     g_fake.create = rhi::Result::Ok;
@@ -213,6 +216,25 @@ void HdrLost() {
     assert(rig.presenter->Resize(2, 64, 32) == Outcome::ColorSpaceLost);
     assert(rig.Replace() == Outcome::Done);
     assert(rig.Present() == Outcome::Skipped);
+}
+
+// Whether the output takes HDR10 follows its changes and each new swap chain, and a refusal holds until the output changes.
+void TakesHdr10() {
+    constexpr auto kHdr = rhi::SwapchainColorSpace::Hdr10St2084;
+    Rig rig;
+    assert(!rig.presenter->TakesHdr10());
+    g_fake.hdr10 = true;
+    assert(rig.Present() == Outcome::Skipped && !rig.presenter->TakesHdr10());
+    rig.presenter->NoteOutputChanged();
+    assert(rig.Present() == Outcome::Skipped && rig.presenter->TakesHdr10());
+    g_fake.create = rhi::Result::Unsupported;
+    assert(rig.Replace(kHdr) == Outcome::ColorSpaceLost && !rig.presenter->TakesHdr10());
+    g_fake.create = rhi::Result::Ok;
+    assert(rig.Replace() == Outcome::Done && !rig.presenter->TakesHdr10());
+    rig.presenter->NoteOutputChanged();
+    assert(rig.Show() == Outcome::Done && rig.presenter->TakesHdr10());
+    g_fake.hdr10 = false;
+    assert(rig.presenter->Resize(2, 64, 32) == Outcome::Done && !rig.presenter->TakesHdr10());
 }
 
 void SurfaceLost() {
@@ -263,6 +285,18 @@ void RemadeInPresent() {
     assert(rig.Show() == Outcome::Done && g_fake.resizes == 1);
 }
 
+// Every present signals one value, also one that shows nothing, so a host can pace on them.
+void PacedValues() {
+    Rig rig;
+    assert(rig.presenter->PaceValue(0) == 0);
+    assert(rig.Show() == Outcome::Done && rig.Present() == Outcome::Skipped);
+    rig.presenter->Hold();
+    assert(rig.presenter->PresentValue() == 3 && rig.presenter->Presents() == 1);
+    assert(rig.presenter->PaceValue(0) == 3 && rig.presenter->PaceValue(2) == 1 && rig.presenter->PaceValue(3) == 0);
+    rig.presenter->MarkLost();
+    assert(rig.Present() == Outcome::Lost && rig.presenter->PresentValue() == 3);
+}
+
 // SDR that a drawable window refuses is a real failure.
 void RealFailure() {
     Rig rig;
@@ -280,9 +314,11 @@ int main() {
     ChangedDuring(rhi::Result::ModeChanged);
     ChangedDuring(rhi::Result::PresentationLost);
     HdrLost();
+    TakesHdr10();
     SurfaceLost();
     ChangedAtFirstAcquire();
     RemadeInPresent();
+    PacedValues();
     RealFailure();
     std::puts("PresenterReplaceTests passed");
     return 0;
