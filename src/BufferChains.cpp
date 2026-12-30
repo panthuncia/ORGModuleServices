@@ -169,7 +169,7 @@ bool BufferChains::Post(const std::shared_ptr<const BufferChainSource>& source, 
         input.emitDelta = [view, k, from, version = held.version, previousVersion = previous.version](const ChainDeltaWrite& write) {
             view->EmitDelta(k, from, version, previousVersion, write);
         };
-        BufferChainBuilt built = [pool = chain.pool.get(), versions, shared = &m_shared[k]](const PublishedBufferVersion&) {
+        input.built = [pool = chain.pool.get(), versions, shared = &m_shared[k]](const PublishedBufferVersion&) {
             PublishFloor(*pool, *versions, *shared);
         };
 
@@ -178,7 +178,7 @@ bool BufferChains::Post(const std::shared_ptr<const BufferChainSource>& source, 
         pending->units = units;
         pending->serial = serial;
         // The producer picks up the result in its next Settle.
-        const bool accepted = m_desc.post(std::move(input), std::move(built),
+        const bool accepted = m_desc.post(std::move(input),
             [pending, wake = m_desc.wake](std::shared_ptr<const PublishedBufferVersion> version, std::string error) {
                 pending->version = std::move(version);
                 pending->error = std::move(error);

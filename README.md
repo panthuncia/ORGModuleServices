@@ -332,6 +332,8 @@ per-frame payloads, and growable-set growth uses it too; BasicRenderer uses it t
   runs `BuildVersionedBuffer` as graph work (modelled on `RegisterVersionGrowthProducer`): ready with its uploads, suspended
   (`Capacity`) until the pool's availability wakes the graph. Hooks: `decorate` (seeds `hostState` before the version is frozen)
   and `wrap` (the artifact payload; BasicRenderer: a `RendererStateFragmentArtifact`).
+- **`Async/ArtifactPosts.h`**: one poster's requests that are each made once, at an address of their own. `PostVersionGrowth` and
+  `PostVersionedBuffer` post through it.
 - **`Async/VersionedBufferPosts.h`**: `PostVersionedBuffer` posts one version of that producer (lock-free, without a `wrap` hook) at
   an address of its own, and runs the poster's `done` on its lane at GPU readiness with the version or why there is none.
 - **`Async/WindowGates.h`**: a resource's window made as graph work, a newer revision replacing an unstarted one, and gates that run a

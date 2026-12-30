@@ -65,6 +65,7 @@ void RegisterVersionedBufferProducer(async::StateGraph<Binding>& graph, std::spa
         }
         if (!outcome.version) return Result::Failure("versioned buffer build produced no version");
         try {
+            if (input->built) input->built(*outcome.version);
             if (hooks.decorate) hooks.decorate(*outcome.version, *input);
             std::shared_ptr<const PublishedBufferVersion> version = std::move(outcome.version);
             auto payload = hooks.wrap ? hooks.wrap(version, *input, context) : async::ArtifactPayload::Make(version);

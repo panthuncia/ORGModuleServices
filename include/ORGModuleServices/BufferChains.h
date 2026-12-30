@@ -68,8 +68,6 @@ public:
         const ChainDeltaWrite& write) const = 0;
 };
 
-/** @brief Build thread, once the version is made and before it is frozen. Must not throw. */
-using BufferChainBuilt = std::function<void(const PublishedBufferVersion& version)>;
 /** @brief A build's outcome, run once: the GPU-ready version, or null and why. */
 using BufferChainDone = std::function<void(std::shared_ptr<const PublishedBufferVersion> version, std::string error)>;
 
@@ -81,9 +79,8 @@ struct BufferChainsDesc {
     std::function<std::shared_ptr<BackingPool>(std::size_t chain, std::function<void(BackingPoolEvent, std::string_view, std::uint64_t)> telemetry)>
         makePool;
     // Producer thread: posts one build as graph work (BuildVersionedBuffer, as RegisterVersionedBufferProducer runs it). The host
-    // runs `built` on the build's thread once the version is made, before it is frozen, and `done` once at the end. False when
-    // refused, and then `done` never runs.
-    std::function<bool(VersionedBufferBuildInput input, BufferChainBuilt built, BufferChainDone done)> post;
+    // runs `done` once at the end. False when refused, and then `done` never runs.
+    std::function<bool(VersionedBufferBuildInput input, BufferChainDone done)> post;
     // Any thread, optional: a posted build finished (after `done`'s outcome is stored). The producer may settle again.
     std::function<void()> wake;
     // Producer thread, optional: a build failed (Settle). The chain keeps its last version and the next source builds it again.
