@@ -51,6 +51,7 @@ add_library(ORGModuleServices STATIC
     src/Programs/ProgramBuild.cpp
     src/Programs/ProgramService.cpp
     src/Programs/RasterProgram.cpp
+    src/PublishedWords.cpp
     src/RecordingPools.cpp
     src/SecondaryListPool.cpp
     src/StagedBuilds.cpp
