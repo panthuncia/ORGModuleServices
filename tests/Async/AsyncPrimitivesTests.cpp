@@ -4,6 +4,7 @@
 #include <ORGModuleServices/Async/InboxQueue.h>
 #include <ORGModuleServices/Async/ArtifactResources.h>
 #include <ORGModuleServices/Async/LeasedArraySlots.h>
+#include <ORGModuleServices/Async/OnceGate.h>
 #include <ORGModuleServices/Async/PublicationExchange.h>
 #include <ORGModuleServices/Async/RevisionAssembly.h>
 #include <ORGModuleServices/Async/SerializedTaskPump.h>
@@ -738,6 +739,39 @@ void TestInboxQueue() {
     assert(!queue.TryPop(extra));
 }
 
+// What waits runs in the order it came, once, and at once when the gate is open. A gate freed closed frees what waits.
+void TestOnceGate() {
+    std::vector<int> ran;
+    org::async::OnceGate gate;
+    gate.Then([&] { ran.push_back(1); });
+    gate.Then([&] { ran.push_back(2); });
+    assert(!gate.IsOpen() && ran.empty());
+    gate.Open();
+    assert(gate.IsOpen() && (ran == std::vector<int>{ 1, 2 }));
+    gate.Then([&] { ran.push_back(3); });
+    assert((ran == std::vector<int>{ 1, 2, 3 }));
+
+    const auto kept = std::make_shared<int>(0);
+    {
+        org::async::OnceGate closed;
+        closed.Then([kept] {});
+        assert(kept.use_count() == 2);
+    }
+    assert(kept.use_count() == 1);
+
+    // Each waiter runs once, whether it came before or after the opening.
+    org::async::OnceGate shared;
+    std::atomic<int> count{ 0 };
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t)
+        threads.emplace_back([&] {
+            for (int i = 0; i < 1000; ++i) shared.Then([&] { count.fetch_add(1); });
+        });
+    shared.Open();
+    for (auto& thread : threads) thread.join();
+    assert(count.load() == 4000);
+}
+
 int main() {
     TestArtifactBuildContracts();
     TestArtifactRegistrations();
@@ -753,4 +787,5 @@ int main() {
     TestPump();
     TestConcurrentPump();
     TestInboxQueue();
+    TestOnceGate();
 }
