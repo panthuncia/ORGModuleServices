@@ -58,13 +58,6 @@ public:
     void SetTestBudget(std::uint64_t a_mib);
 
     /**
-     * @brief Memory that one consumer is about to free, until it is measured. The others leave it out of the excess they act on,
-     * or they would give up detail for an excess that is already being dealt with.
-     */
-    void SetReleasing(std::uint64_t a_bytes);
-    std::uint64_t Releasing() const;
-
-    /**
      * @brief Video memory already released and waiting in a deferred free queue. The driver still counts it as used until it is
      * freed, soon, so consumers leave it out of the use they compare with the target.
      */
@@ -96,7 +89,6 @@ private:
 
     std::atomic<float> m_percent{ kDefaultPercent };
     std::atomic<std::uint64_t> m_testBudget{ 0 };
-    std::atomic<std::uint64_t> m_releasing{ 0 };
     std::atomic<std::uint64_t> m_pendingFrees{ 0 };
     std::atomic<std::int64_t> m_wanted{ 0 };
     std::atomic<std::uint64_t> m_refusedAt{ 0 };
