@@ -78,6 +78,8 @@ public:
         uint64_t presents = 0;
         rhi::Result result = rhi::Result::Ok;
         std::chrono::steady_clock::duration call{};
+        // How long the present waited for the image to copy into. Vulkan acquires it no later than here.
+        std::chrono::steady_clock::duration acquire{};
     };
 
     struct Hooks {
@@ -147,7 +149,7 @@ public:
 
     /**
      * @brief Replaces the swap chain: drops it, runs `tornDown` (a presentation layer's step between the two), and makes one from
-     * `desc` (its size, image count and format are the presenter's). `layerVsync`: the vsync a presentation layer was made for,
+     * `desc` (its size and format are the presenter's, and its image count too when `desc` has none). `layerVsync`: the vsync a presentation layer was made for,
      * which its presents keep. Call WaitPresents first.
      * @return Done, or Lost. Deferred when the window can have no swap chain now: a window that was already minimized keeps the old
      * one, but one that changed in between has none until a later Replace, and presents show nothing meanwhile. ColorSpaceLost when
@@ -197,6 +199,9 @@ private:
     Outcome NotMade(rhi::Result result, rhi::SwapchainColorSpace colorSpace) const;
     Outcome Copy(Resource& source, std::shared_ptr<const void> keepAlive, uint32_t width, uint32_t height, uint32_t slot, rhi::ResourceHandle target, bool vsync);
     void Finish(const rhi::TimelinePoint& signal, bool vsync);
+
+    // The current present's wait for its image.
+    std::chrono::steady_clock::duration m_acquire{};
 
     Desc m_desc;
     rhi::SwapchainPtr m_swapchain;
