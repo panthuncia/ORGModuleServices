@@ -123,6 +123,24 @@ void RunsAndFailures() {
     CHECK(pool.Buffer().Figures().mappedBytes == 4ull * kSlab);
 }
 
+/** @brief Short runs at the end leave the long ones their place, and get theirs when no long one fits any more. */
+void TwoLengths() {
+    auto desc = Desc(8);
+    desc.groups = { { 4, 1, { .every = 4 } }, { 1, 10, { .atTheEnd = true } } };
+    memory::SlabPool pool(desc, std::make_shared<FakeMemory>());
+    std::uint64_t room[2] = { 1, 10 }, tick = 0;
+    const auto next = [&] { pool.Update(room, ++tick, 0, false), Settle(pool), pool.Update(room, ++tick, 0, false); };
+    next();
+    CHECK(pool.StateOf(0) == State::Open && pool.StateOf(7) == State::Open && pool.GroupOf(7) == 1);
+    CHECK(!pool.CanGet(0) && pool.CanGet(1) && !pool.Full());
+    room[0] = 2, room[1] = 20;
+    next();
+    CHECK(pool.Full() && pool.StateOf(6) == State::Open && pool.StateOf(4) == State::None);
+    room[1] = 40;
+    next();
+    CHECK(pool.StateOf(4) == State::Open && !pool.CanGet(1));
+}
+
 /** @brief Which slabs have memory, so that a range outside them shows. */
 class WatchedMemory final : public org::SlabMemory {
 public:
@@ -184,6 +202,7 @@ void Ranges() {
 int main() {
     OneGroup();
     RunsAndFailures();
+    TwoLengths();
     Ranges();
     if (failures == 0) std::printf("SlabPool: all passed\n");
     return failures == 0 ? 0 : 1;

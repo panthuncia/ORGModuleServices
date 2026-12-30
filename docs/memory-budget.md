@@ -87,6 +87,9 @@ still reads sets `reopens` to false.
 slab, which the cache hands on to whoever gives out places. Slabs a cache needs all the time are its own from the start (`Keep`). `Full` says
 that missing room does not come (the limit, or no memory), so that the cache lets go of more. `Report` makes the log line.
 
+A cache with large and small slabs has groups whose runs are of two lengths, in one buffer. The small ones go to its end (`Group::place.atTheEnd`) and the large ones start at multiples of their
+length (`place.every`), so small slabs spoil few places for large ones. `CanGet` says for a group whether a run of its length has a place.
+
 `SlabRanges` is for data that the CPU places and frees, in ranges of any size up to a slab. A range that finds no place has a slab asked for, and the
 owner tries again in a later frame. It moves nothing: a slab goes back when its owner has freed all that is in it.
 

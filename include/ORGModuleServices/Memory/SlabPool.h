@@ -29,6 +29,8 @@ public:
         std::uint32_t slabsPerRun = 1;
         /** @brief What a run holds, in the owner's unit. */
         std::uint64_t capacity = 0;
+        /** @brief Where its runs go. */
+        org::SlabPlace place = {};
     };
     struct Desc {
         org::SlabBufferDesc buffer;
@@ -65,6 +67,8 @@ public:
     std::uint32_t GroupOf(std::uint32_t a_slab) const { return m_slabs[a_slab].group; }
     /** @brief The limit is reached, or the device had no memory: room that is missing does not come. */
     bool Full() const { return m_full; }
+    /** @brief A run that the group asks for now would get a place, and the last failure is long enough ago. */
+    bool CanGet(std::uint32_t a_group) const { return !m_waiting && m_buffer.Fits(m_groups[a_group].slabsPerRun, m_groups[a_group].place); }
     bool Draining() const { return m_closing != 0; }
     /** @brief Capacity a group has asked for that is not here yet. */
     std::uint64_t Coming(std::uint32_t a_group) const { return m_coming[a_group]; }
@@ -92,6 +96,7 @@ private:
     std::uint32_t m_closing = 0;
     std::uint64_t m_retryAt = 0;
     bool m_full = false;
+    bool m_waiting = false;  // after a slab got no memory
     std::uint64_t m_reportedChanges = 0;
     double m_reportedAt = -1.0e9;
 };

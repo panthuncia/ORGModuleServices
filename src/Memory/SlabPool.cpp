@@ -79,11 +79,12 @@ bool SlabPool::Update(std::span<const std::uint64_t> a_room, std::uint64_t a_tic
         --m_closing;
         m_buffer.Release({ slab, m_groups[m_slabs[slab].group].slabsPerRun });
     }
-    m_full = a_tick < m_retryAt;
-    for (std::size_t group = 0; group < m_groups.size() && !m_full; ++group) {
+    m_full = m_waiting = a_tick < m_retryAt;
+    // A group whose runs find no place does not keep shorter ones from theirs.
+    for (std::size_t group = 0; group < m_groups.size() && !m_waiting; ++group) {
         const std::uint64_t capacity = m_groups[group].capacity;
         for (std::uint64_t missing = changes.missing[group]; missing != 0 && capacity != 0; missing -= std::min(missing, capacity)) {
-            const auto run = m_buffer.Acquire(m_groups[group].slabsPerRun);
+            const auto run = m_buffer.Acquire(m_groups[group].slabsPerRun, m_groups[group].place);
             if (!run) {
                 m_full = true;
                 break;
