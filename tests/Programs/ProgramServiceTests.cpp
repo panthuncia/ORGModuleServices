@@ -1,5 +1,6 @@
 // The program service without a device: slots, the setup join, Collect's gating and failures, fixed handles, and the
 // environment's defines and fingerprints.
+#include <ORGModuleServices/Async/TbbScheduler.h>
 #include <ORGModuleServices/Programs/ProgramBuild.h>
 #include <ORGModuleServices/Programs/ProgramService.h>
 
