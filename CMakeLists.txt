@@ -154,6 +154,10 @@ if(ORG_MODULE_SERVICES_BUILD_TESTS)
     add_executable(ORGBucketsTests tests/Passes/BucketsTests.cpp)
     target_link_libraries(ORGBucketsTests PRIVATE ORGModuleServices::ORGModuleServices)
     add_test(NAME ORGBucketsTests COMMAND ORGBucketsTests)
+    # Where a described dispatch puts its views in the constants. CPU only.
+    add_executable(ORGDispatchPassTests tests/Passes/DispatchPassTests.cpp)
+    target_link_libraries(ORGDispatchPassTests PRIVATE ORGModuleServices::ORGModuleServices)
+    add_test(NAME ORGDispatchPassTests COMMAND ORGDispatchPassTests)
     # The ImGui backend's device-free parts, when it is built with an ImGui target to link.
     if(TARGET ORGModuleServices::ImGui AND TARGET ${ORG_MODULE_SERVICES_IMGUI_TARGET})
         add_executable(ORGImGuiBackendTests tests/ImGui/ImGuiBackendTests.cpp)
