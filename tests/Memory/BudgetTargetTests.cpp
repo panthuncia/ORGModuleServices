@@ -117,12 +117,10 @@ void Follow() {
     CHECK(!target.Follow(5000 * kMiB, 0));
 }
 
-void Counters() {
+void PendingFrees() {
     memory::BudgetTarget target;
-    CHECK(target.Releasing() == 0 && target.PendingFrees() == 0);
-    target.SetReleasing(7);
+    CHECK(target.PendingFrees() == 0);
     target.SetPendingFrees(9);
-    CHECK(target.Releasing() == 7);
     CHECK(target.PendingFrees() == 9);
 }
 
@@ -134,7 +132,7 @@ int main() {
     Reserve();
     Wanted();
     Follow();
-    Counters();
+    PendingFrees();
     if (failures) {
         std::printf("%d failure(s)\n", failures);
         return 1;

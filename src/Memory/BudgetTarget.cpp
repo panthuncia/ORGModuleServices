@@ -59,14 +59,6 @@ void BudgetTarget::SetTestBudget(std::uint64_t a_mib) {
     m_testBudget.store(a_mib << 20, std::memory_order_relaxed);
 }
 
-void BudgetTarget::SetReleasing(std::uint64_t a_bytes) {
-    m_releasing.store(a_bytes, std::memory_order_relaxed);
-}
-
-std::uint64_t BudgetTarget::Releasing() const {
-    return m_releasing.load(std::memory_order_relaxed);
-}
-
 void BudgetTarget::SetPendingFrees(std::uint64_t a_bytes) {
     m_pendingFrees.store(a_bytes, std::memory_order_relaxed);
 }

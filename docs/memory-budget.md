@@ -19,8 +19,8 @@ would do all the work, and the others would fill their room up to their own shar
 - `Aim(budget)` is two points lower. Once over, use stays over until it is down to `Aim`, so use that sits at the target
   does not start and stop the consumers. `Follow(usage, budget)` applies that rule; `Over()` is its last answer.
 - `Highest(budget)` is the 92% share: past it, what a frame allocates next no longer fits.
-- `SetReleasing` is memory one consumer is about to free, and `SetPendingFrees` memory waiting in a deferred free queue,
-  which the driver still counts. The others leave both out of the excess they act on.
+- `SetPendingFrees` is memory waiting in a deferred free queue, which the driver still counts. The consumers leave it out of
+  the excess they act on.
 - A test budget (`SetTestBudget`, or the constructor's argument) lowers the driver's budget for every reader, so a run that
   uses little memory still reaches the target.
 
