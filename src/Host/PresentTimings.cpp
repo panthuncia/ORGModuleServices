@@ -1,103 +1,106 @@
 #include <ORGModuleServices/Host/PresentTimings.h>
 
-#include <Render/Runtime/IStatisticsService.h>
-
 #include <algorithm>
+#include <iterator>
 #include <utility>
 
 namespace org::services::host {
 
-PresentTimings::PresentTimings() : PresentTimings(Desc{}) {}
-
-PresentTimings::PresentTimings(Desc desc) : m_desc(desc), m_epochs((std::max<std::size_t>)(1, desc.epochRing)) {}
-
-void PresentTimings::OnEpochSubmitted(std::uint64_t hostFrame, const char* stage, std::int64_t submitTime) {
-    std::lock_guard lock(m_mutex);
-    m_epochs[hostFrame % m_epochs.size()] = {hostFrame, m_present, submitTime, stage};
-    auto& pending = m_pending[m_present];
-    pending.frame.present = m_present;
-    pending.frame.window = m_window;
-    ++pending.frame.epochs;
-    for (auto& range : m_external)
-        pending.frame.ranges.push_back(std::move(range));
-    m_external.clear();
+bool Frame::Timed() const {
+    return std::ranges::any_of(epochs, [](const Epoch& epoch) { return !epoch.ranges.empty(); });
 }
 
-void PresentTimings::AddExternalRange(Range range) {
-    std::lock_guard lock(m_mutex);
-    if (!m_pending.empty()) {
-        m_pending.rbegin()->second.frame.ranges.push_back(std::move(range));
-        return;
-    }
-    // Bounded, in case no epoch is submitted for a while.
-    if (m_external.size() < m_desc.heldExternalRanges)
-        m_external.push_back(std::move(range));
+void PresentTimings::OnEpochSubmitted(std::uint64_t hostFrame, std::uint32_t id, std::uint64_t ownerFrame) {
+    m_submitted.push_back({.hostFrame = hostFrame, .id = id, .ownerFrame = ownerFrame});
 }
 
 void PresentTimings::OnCompletedFrame(std::uint64_t hostFrame, const org::runtime::IStatisticsService& stats) {
-    std::vector<Range> ranges;
     const auto& timestamps = stats.GetCompletedTimestamps();
+    std::vector<Range> ranges;
     ranges.reserve(timestamps.size());
-    for (const auto& timestamp : timestamps) {
-        Range range;
-        range.name = std::string(timestamp.name);
-        range.queue = timestamp.queueKind == rhi::QueueKind::Graphics  ? Queue::Graphics
-                      : timestamp.queueKind == rhi::QueueKind::Compute ? Queue::Compute
-                                                                       : Queue::Copy;
-        range.kind = timestamp.kind == org::runtime::TimestampRangeKind::Barrier ? RangeKind::Barrier
-                     : timestamp.kind == org::runtime::TimestampRangeKind::Sub   ? RangeKind::Sub
-                                                                                 : RangeKind::Pass;
-        range.beginTick = timestamp.beginTick;
-        range.endTick = timestamp.endTick;
-        range.ms = timestamp.milliseconds;
-        ranges.push_back(std::move(range));
-    }
-    std::lock_guard lock(m_mutex);
-    auto& slot = m_epochs[hostFrame % m_epochs.size()];
-    // Not one of the host's epochs, or its Present was given up.
-    if (slot.hostFrame != hostFrame)
-        return;
-    slot.hostFrame = ~0ull;
-    const auto pending = m_pending.find(slot.present);
-    if (pending == m_pending.end())
-        return;
-    auto& frame = pending->second.frame;
-    frame.graphicsMsPerTick = stats.GetGpuTicksToMilliseconds();
-    for (auto& range : ranges) {
-        range.submitQpc = slot.time;
-        range.stage = slot.stage;
-        frame.ranges.push_back(std::move(range));
-    }
-    ++pending->second.completed;
+    for (const auto& timestamp : timestamps)
+        ranges.push_back({.name = std::string(timestamp.name),
+            .queue = timestamp.queueKind,
+            .kind = timestamp.kind,
+            .replayed = timestamp.replayed,
+            .occurrence = timestamp.occurrence,
+            .beginTick = timestamp.beginTick,
+            .endTick = timestamp.endTick,
+            .ms = timestamp.milliseconds});
+    OnCompletedFrame(hostFrame, std::move(ranges), stats.GetGpuTicksToMilliseconds());
 }
 
-std::uint64_t PresentTimings::OnPresent(std::vector<Frame>& completed) {
-    completed.clear();
-    std::uint64_t dropped = 0;
-    std::lock_guard lock(m_mutex);
-    ++m_present;
-    for (auto it = m_pending.begin(); it != m_pending.end() && it->first < m_present;) {
-        if (it->second.completed >= it->second.frame.epochs) {
-            completed.push_back(std::move(it->second.frame));
-        } else if (it->first + m_desc.patiencePresents < m_present) {
-            ++dropped;
-        } else {
+void PresentTimings::OnCompletedFrame(std::uint64_t hostFrame, std::vector<Range> ranges, double msPerTick) {
+    m_completions.Push({hostFrame, msPerTick, std::move(ranges)});
+}
+
+void PresentTimings::AddExternalRange(Range range) {
+    Completion completion;
+    completion.ranges.push_back(std::move(range));
+    m_completions.Push(std::move(completion));
+}
+
+void PresentTimings::Take(Completion&& completion) {
+    const auto append = [&](std::vector<Range>& to) {
+        to.insert(to.end(), std::make_move_iterator(completion.ranges.begin()), std::make_move_iterator(completion.ranges.end()));
+    };
+    if (completion.hostFrame == kExternal) {
+        if (!m_pending.empty())
+            append(m_pending.back().external);
+        else if (m_external.size() < m_desc.heldExternalRanges)
+            append(m_external);
+        return;
+    }
+    for (auto& frame : m_pending) {
+        const auto epoch = std::ranges::find(frame.epochs, completion.hostFrame, &Epoch::hostFrame);
+        if (epoch == frame.epochs.end())
+            continue;
+        epoch->completed = true;
+        frame.msPerTick = completion.msPerTick;
+        append(epoch->ranges);
+        return;
+    }
+    // Its Present was handed on already.
+}
+
+std::vector<Frame> PresentTimings::OnPresent() {
+    if (!m_submitted.empty())
+        m_pending.push_back({.present = m_presents, .epochs = std::exchange(m_submitted, {}), .external = std::exchange(m_external, {})});
+    ++m_presents;
+    m_completions.Drain([this](Completion&& completion) { Take(std::move(completion)); });
+    std::vector<Frame> done;
+    while (!m_pending.empty()) {
+        auto& frame = m_pending.front();
+        frame.complete = std::ranges::all_of(frame.epochs, &Epoch::completed);
+        if (!frame.complete && frame.present + m_desc.patiencePresents >= m_presents)
             break;
-        }
-        it = m_pending.erase(it);
+        done.push_back(std::move(frame));
+        m_pending.pop_front();
     }
-    m_dropped += dropped;
-    return dropped;
+    return done;
 }
 
-void PresentTimings::SetWindow(std::uint32_t window) {
-    std::lock_guard lock(m_mutex);
-    m_window = window;
-}
-
-std::uint64_t PresentTimings::Dropped() {
-    std::lock_guard lock(m_mutex);
-    return m_dropped;
+QueueTimes TimesOf(std::span<const Epoch> epochs, Queue queue, std::initializer_list<RangeKind> kinds, double msPerTick) {
+    QueueTimes times;
+    for (const auto& epoch : epochs)
+        for (const auto& range : epoch.ranges)
+            if (range.queue == queue && range.Timed() && std::ranges::find(kinds, range.kind) != kinds.end())
+                times.items.push_back({&range, &epoch});
+    if (times.items.empty())
+        return times;
+    std::ranges::sort(times.items, {}, [](const QueueTimes::Item& item) { return item.range->beginTick; });
+    const std::uint64_t begin = times.items.front().range->beginTick;
+    std::uint64_t end = begin;
+    for (auto& item : times.items) {
+        const auto& range = *item.range;
+        const std::uint64_t from = (std::max)(end, range.beginTick);
+        if (range.endTick > from)
+            item.selfMs = range.ms * (static_cast<double>(range.endTick - from) / static_cast<double>(range.endTick - range.beginTick));
+        times.busyMs += item.selfMs;
+        end = (std::max)(end, range.endTick);
+    }
+    times.spanMs = static_cast<double>(end - begin) * msPerTick;
+    return times;
 }
 
 }  // namespace org::services::host

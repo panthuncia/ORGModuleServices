@@ -1,5 +1,5 @@
-// The host services' device-free parts: the image registry, build requests without staged builds, and Present timings
-// without statistics. Resources are stand-ins: the registry never touches them, so a shared_ptr that aliases an owner and
+// The host services' device-free parts: the image registry, build requests without staged builds, and Present
+// timings. Resources are stand-ins: the registry never touches them, so a shared_ptr that aliases an owner and
 // a distinct address is enough.
 
 #include <ORGModuleServices/Host/BuildRequests.h>
@@ -124,22 +124,42 @@ void TestBuildRequests() {
 
 void TestPresentTimings() {
     host::PresentTimings timings({.patiencePresents = 2});
-    std::vector<host::Frame> completed;
 
     // A range before any epoch joins the next Present that submits one.
     timings.AddExternalRange({.name = "copy", .kind = host::RangeKind::Sub});
-    timings.OnEpochSubmitted(7, "stage", 100);
-    assert(timings.OnPresent(completed) == 0 && completed.empty());
+    assert(timings.OnPresent().empty());
 
-    // The epoch never completes: given up once patience runs out.
-    std::uint64_t dropped = 0;
-    for (int i = 0; i < 4; ++i)
-        dropped += timings.OnPresent(completed);
-    assert(dropped == 1 && timings.Dropped() == 1 && completed.empty());
+    // Completions may come in any order, more than once an epoch, and before their Present.
+    timings.OnEpochSubmitted(7, 1, 100);
+    timings.OnEpochSubmitted(8, 2, 100);
+    timings.OnCompletedFrame(8, {{.name = "b", .beginTick = 30, .endTick = 40, .ms = 1.0}}, 0.1);
+    assert(timings.OnPresent().empty());
+    timings.OnCompletedFrame(7, {{.name = "a", .beginTick = 10, .endTick = 20, .ms = 1.0}}, 0.1);
+    timings.OnCompletedFrame(7, {{.name = "c", .beginTick = 15, .endTick = 25, .ms = 1.0}}, 0.1);
+    auto done = timings.OnPresent();
+    assert(done.size() == 1 && done[0].present == 1 && done[0].complete && done[0].Timed());
+    assert(done[0].external.size() == 1 && done[0].external[0].name == "copy");
+    assert(done[0].epochs.size() == 2 && done[0].epochs[0].id == 1 && done[0].epochs[0].ownerFrame == 100);
+    assert(done[0].epochs[0].ranges.size() == 2 && done[0].epochs[1].ranges.size() == 1);
 
-    // A Present with no epoch hands nothing on.
-    timings.SetWindow(3);
-    assert(timings.OnPresent(completed) == 0 && completed.empty());
+    // Overlapping ranges are counted once, and the span covers the gap.
+    const auto times = host::TimesOf(done[0].epochs, host::Queue::Graphics, {host::RangeKind::Pass}, done[0].msPerTick);
+    const auto equal = [](double a, double b) { return a - b < 1e-9 && b - a < 1e-9; };
+    assert(times.items.size() == 3 && times.items[1].range->name == "c" && equal(times.items[1].selfMs, 0.5));
+    assert(equal(times.busyMs, 2.5) && equal(times.spanMs, 3.0));
+
+    // An epoch that never completes: its Present is handed on once patience runs out, and the ones behind it wait for it.
+    timings.OnEpochSubmitted(9, 1, 101);
+    assert(timings.OnPresent().empty());
+    timings.OnEpochSubmitted(10, 1, 102);
+    timings.OnCompletedFrame(10, {}, 0.1);
+    assert(timings.OnPresent().empty());
+    done = timings.OnPresent();
+    assert(done.size() == 2 && !done[0].complete && done[1].complete && !done[1].Timed());
+
+    // A late completion changes nothing.
+    timings.OnCompletedFrame(9, {}, 0.1);
+    assert(timings.OnPresent().empty());
 }
 }  // namespace
 
