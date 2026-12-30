@@ -37,6 +37,11 @@ target_link_libraries(ORGLatestSlotTests PRIVATE Threads::Threads ORGModuleServi
 target_compile_options(ORGLatestSlotTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
 add_test(NAME ORGLatestSlotTests COMMAND ORGLatestSlotTests)
 
+add_executable(ORGTripleSlotsTests TripleSlotsTests.cpp)
+target_link_libraries(ORGTripleSlotsTests PRIVATE Threads::Threads ORGModuleServices::AsyncPrimitives)
+target_compile_options(ORGTripleSlotsTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+add_test(NAME ORGTripleSlotsTests COMMAND ORGTripleSlotsTests)
+
 # Versions that readers pin, paged arrays and the one-consumer inbox (header-only, CPU only).
 add_executable(ORGPinnedVersionsTests PinnedVersionsTests.cpp)
 target_link_libraries(ORGPinnedVersionsTests PRIVATE Threads::Threads ORGModuleServices::AsyncPrimitives)
