@@ -17,6 +17,13 @@ target_include_directories(ORGSlabDrainTests PRIVATE "${_memory_root}/include")
 target_compile_options(ORGSlabDrainTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
 add_test(NAME ORGSlabDrainTests COMMAND ORGSlabDrainTests)
 
+# Who gives back memory first, with clients made up in the test (CPU only: its sources alone).
+add_executable(ORGMemorySharesTests MemorySharesTests.cpp "${_memory_root}/src/Memory/MemoryShares.cpp" "${_memory_root}/src/Memory/BudgetTarget.cpp")
+target_compile_features(ORGMemorySharesTests PRIVATE cxx_std_20)
+target_include_directories(ORGMemorySharesTests PRIVATE "${_memory_root}/include")
+target_compile_options(ORGMemorySharesTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+add_test(NAME ORGMemorySharesTests COMMAND ORGMemorySharesTests)
+
 # The pool that runs a slab buffer by those rules, and ranges placed in one, with memory made up in the test: OpenRenderGraph's bookkeeping, without its device half.
 if(TARGET OpenRenderGraph)
     get_target_property(_org_source_dir OpenRenderGraph SOURCE_DIR)

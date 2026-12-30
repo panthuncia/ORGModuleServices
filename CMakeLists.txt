@@ -64,6 +64,7 @@ add_library(ORGModuleServices STATIC
     src/FrameTransients.cpp
     src/Memory/BlockTrim.cpp
     src/Memory/BudgetTarget.cpp
+    src/Memory/MemoryShares.cpp
     src/Memory/SlabDrain.cpp
     src/Memory/SlabPool.cpp
     src/Memory/SlabRanges.cpp

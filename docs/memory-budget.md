@@ -6,6 +6,7 @@ video memory budget alongside OpenRenderGraph's allocator.
 | File            | What                                                                                                  |
 | --------------- | ----------------------------------------------------------------------------------------------------- |
 | `BudgetTarget.h` | The one target every consumer reads: a share of the budget, with hysteresis. std only.               |
+| `MemoryShares.h` | Who holds how much, and who gives back first when memory is short. std only.                          |
 | `BlockTrim.h`   | Gives the allocator's empty blocks back to the driver while use is over the target.                    |
 | `SlabDrain.h`   | Which slabs of a cache get memory, are emptied, and are given back. std only.                           |
 | `SlabPool.h`    | A `SlabBuffer` run by a `SlabDrain`: what a cache holds and updates once a frame.                       |
@@ -26,6 +27,24 @@ would do all the work, and the others would fill their room up to their own shar
   which the driver still counts. The others leave both out of the excess they act on.
 - A test budget (`SetTestBudget`, or the constructor's argument) lowers the driver's budget for every reader, so a run that
   uses little memory still reaches the target.
+
+## Who gives back first
+
+Large holders register with `MemoryShares` and report what they hold, what of it is leaving or idle, and what they would take if there
+were room. The host calls `Update` with the process's use and the driver's budget. Memory is short when use, with what is missing and
+without what is leaving, goes over `Limit`, until it is down to `Aim`. Then, in this order:
+
+1. What is empty goes by itself and counts as gone.
+2. Caches let go of idle contents. There is one age for all of them, `IdleMs()`, so the longest idle goes first whoever has it. It halves
+   every half second, from 60 s to 5 s at the least (some contents are needed every few seconds only), but not while a cache is still busy with the last step (for 3 s at most).
+3. The flexible client, texture streaming, fits what it holds to `Allowance()`: the limit less what others hold, where idle and leaving
+   memory does not count as held. So it gives up nothing while others have idle contents, and it never gets less than its minimum share.
+
+The age doubles again after 10 s in which memory was not short, if twice the idle memory would still fit. That keeps memory from being
+given back and taken again in turns.
+
+Clients are polled, not called: they report, and read the age and the allowance, each on its own thread. A cache does not ask before it
+takes memory. When memory is short, the falling age makes it use its own old contents first.
 
 ## The empty-block trim
 
@@ -71,5 +90,6 @@ that missing room does not come (the limit, or no memory), so that the cache let
 `SlabRanges` is for data that the CPU places and frees, in ranges of any size up to a slab. A range that finds no place has a slab asked for, and the
 owner tries again in a later frame. It moves nothing: a slab goes back when its owner has freed all that is in it.
 
-Tests: `tests/Memory`: `ORGBudgetTargetTests` (the target's shares, test budget and hysteresis) and `ORGSlabDrainTests` (the rules, a cache
+Tests: `tests/Memory`: `ORGMemorySharesTests` (pretend caches and textures under a falling budget: order, one step at a time, no swinging,
+the minimum share, recovery), `ORGBudgetTargetTests` (the target's shares, test budget and hysteresis) and `ORGSlabDrainTests` (the rules, a cache
 with random load and late counts, the cost with ten times the entries), CPU only, and `ORGSlabPoolTests` (memory made up in the test).
