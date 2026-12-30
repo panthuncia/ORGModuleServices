@@ -284,8 +284,9 @@ per-frame payloads, and growable-set growth uses it too; BasicRenderer uses it t
 
 - **`RetirementClock`** (`BackingPool.h`; shared_ptr, lock-free, any thread): a host's monotonic completed point (a host frame, a
   renderer frame count). `Advance(completed)` publishes it atomically and runs the waiters it reached (a Treiber stack);
-  `Completed()`, `Reached(point)`; `Subscribe(point, wake)` is a one-shot wake. One clock per host (advanced, for example, from the
-  graph host's completed-frame callback; BasicRenderer: one per renderer). It replaces BasicRenderer's process-global
+  `Completed()`, `Reached(point)`; `Subscribe(point, wake)` is a one-shot wake. One clock per host. With a graph host, a point is its
+  `SubmissionsMade()` and the retired callback advances the clock. Its frame numbers don't serve: an async epoch's ticket is
+  numbered when prepared, not when submitted. BasicRenderer has one clock per renderer. It replaces BasicRenderer's process-global
   `NotifyVersionedGpuBufferFrameRetirement`.
 - **`Backing`**: fixed `buffer`, `generation`, `capacityClass`, `byteCapacity`, `address`, `srvIndex`, `stride`, flags and
   compatibility; atomics `contentEpoch` (the write position its contents hold; 0: nothing), `safeAt`, `leases`, `retired`,
@@ -313,14 +314,6 @@ per-frame payloads, and growable-set growth uses it too; BasicRenderer uses it t
 - **`BackingLease`**: copyable (each copy counts); the last one released, on any thread, returns the backing lock-free through a
   Treiber return stack the acquirer drains. `Bind(safeAt)` (any thread, max-merged): not reused before the clock reaches `safeAt`,
   so a frame binds the point that retires with it and the backing stays immutable for the GPU after the last lease goes.
-- **`RetirementJoin`** (`RetirementJoin.h`; std and ORG's `EventQueue` only): one `RetirementClock` over two sources, a graph
-  host's submissions and a CPU pipeline's frame timeline, read through a `Source` interface. `SubmittedPoint()` (submitting thread)
-  notes a point that counts both; it retires once both passed it. The host calls `NoteGraphSubmissionsRetired` (its retired
-  callback), `NoteCpuFrameOpened`/`NoteCpuFrameSignalled`/`SealCpuFrames` (the CPU frames) and `Poll` (any thread, one run at a
-  time, nobody waits). Before the first CPU frame the points are the host's submission counts.
-- **`GraphHostRetirement`** (`GraphHostRetirement.h`): the join with a graph host as its source (`GraphHostAccess`, a callback that
-  returns the host or null), the host's chosen CPU frame timeline (`SetCpuFrameTimeline`), and the GPU points behind the points:
-  `SubmittedGpuPoint`, `SealedGpuPoint` and `Sealed(point)`.
 - **`GraphHostBackings.h`**: default pool hooks for a graph host (`GraphHostBackingHooks`: allocate without an ECS entity, retire on
   the host's cleanup lane) and the pool defaults `PerFrameSpares(framesInFlight)`, `PerFrameCopies(asked, framesInFlight)` and
   `BackingShrinkPolicy(BackingShrink)`.
@@ -350,7 +343,7 @@ per-frame payloads, and growable-set growth uses it too; BasicRenderer uses it t
   handles read from the descriptor heap (`ORG_BINDLESS`). Its C++ side is OpenRenderGraph's `Render/ShaderBindings.h`.
 
 The buffer tests are in `tests/Buffers`. `ORGBufferPoolTests` needs only these headers (the clock and pool, and the public
-headers' self-containment). `ORGRetirementTests` (the join, the recording pools and the pool defaults) also needs
+headers' self-containment). `ORGRetirementTests` (the recording pools and the pool defaults) also needs
 OpenRenderGraph's header-only `EventQueue.h` (`ORG_RETIREMENT_TEST_ORG_INCLUDE`). `ORGBufferBuildTests` (`BuildVersionedBuffer` through a recording upload service) also needs
 OpenRenderGraph's third-party headers (e.g. a host's vcpkg tree) and the Vulkan SDK; it is skipped without them.
 

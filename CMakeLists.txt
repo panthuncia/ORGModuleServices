@@ -36,7 +36,6 @@ add_library(ORGModuleServices STATIC
     src/ContentOwners.cpp
     src/GraphJob.cpp
     src/GraphHostBackings.cpp
-    src/GraphHostRetirement.cpp
     src/GrowableBufferSet.cpp
     src/JournaledBufferSet.cpp
     src/Passes/GenerateMipsPass.cpp
@@ -53,7 +52,6 @@ add_library(ORGModuleServices STATIC
     src/Programs/ProgramService.cpp
     src/Programs/RasterProgram.cpp
     src/RecordingPools.cpp
-    src/RetirementJoin.cpp
     src/SecondaryListPool.cpp
     src/StagedBuilds.cpp
     src/TexelEncoding.cpp
