@@ -1,7 +1,7 @@
 #pragma once
 
 #include <ORGModuleServices/Async/ArtifactResources.h>
-#include <ORGModuleServices/Async/RevisionAssembly.h>
+#include <ORGModuleServices/Async/RevisionFragment.h>
 #include <ORGModuleServices/Async/VersionGrowthArtifact.h>
 #include <ORGModuleServices/GrowableBufferSet.h>
 #include <ORGModuleServices/TexelEncoding.h>

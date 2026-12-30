@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ORGModuleServices/Async/RevisionAssembly.h>
+#include <ORGModuleServices/Async/RevisionFragment.h>
 #include <ORGModuleServices/Async/VersionGrowthArtifact.h>
 #include <ORGModuleServices/ElasticCapacity.h>
 #include <ORGModuleServices/GrowableBufferTypes.h>

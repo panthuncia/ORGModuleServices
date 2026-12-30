@@ -226,8 +226,8 @@ state-graph work -> the next sealed set. A recording made against a sealed set b
   version it did not fill is written whole (or from the Capture stamp), then recorded. No adoption callback resets anything.
 - **With the graph.** `Async/VersionGrowthArtifact.h`: `RegisterVersionGrowthProducer` registers the host's version-growth artifact
   kind; `PostVersionGrowth` posts a batch (lock-free) as an exact request whose producer makes the versions and queues their fills on
-  the dedicated uploader (`GrowVersions`), ready once those copies completed. A sealed set's `RevisionFragment` goes in a
-  `RevisionAssembler` slot, so a revision's recordings require exactly the set they were made against.
+  the dedicated uploader (`GrowVersions`), ready once those copies completed. A revision's recordings belong to exactly the sealed set they were
+  made against.
 - **Pooled versions.** Growth allocates from a `BackingPool` (below): `GrowableRegistration::pool`, else the set's
   `GrowableBufferSetHooks::pool` (Register throws when both are null: no fresh buffers). `VersionedBufferGrowth` leases a backing of
   the policy's class (`BufferExtent::CapacityClassFor`, made like the registration's buffer through `BackingRequest::like`), wraps it
