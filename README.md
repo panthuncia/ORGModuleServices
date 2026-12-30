@@ -314,6 +314,8 @@ per-frame payloads, and growable-set growth uses it too; BasicRenderer uses it t
 - **`BackingLease`**: copyable (each copy counts); the last one released, on any thread, returns the backing lock-free through a
   Treiber return stack the acquirer drains. `Bind(safeAt)` (any thread, max-merged): not reused before the clock reaches `safeAt`,
   so a frame binds the point that retires with it and the backing stays immutable for the GPU after the last lease goes.
+- **`PublishedWords.h`**: a structured buffer of words published whole when they change, each version in a pooled backing of its own.
+  `Publish(uploads, words)` returns the version to hold and its SRV index. Several may share a pool.
 - **`GraphHostBackings.h`**: default pool hooks for a graph host (`GraphHostBackingHooks`: allocate without an ECS entity, retire on
   the host's cleanup lane) and the pool defaults `PerFrameSpares(framesInFlight)`, `PerFrameCopies(asked, framesInFlight)` and
   `BackingShrinkPolicy(BackingShrink)`.
