@@ -31,6 +31,12 @@ target_link_libraries(ORGKeptStateTests PRIVATE Threads::Threads ORGModuleServic
 target_compile_options(ORGKeptStateTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
 add_test(NAME ORGKeptStateTests COMMAND ORGKeptStateTests)
 
+# The mailboxes (header-only, CPU only).
+add_executable(ORGLatestSlotTests LatestSlotTests.cpp)
+target_link_libraries(ORGLatestSlotTests PRIVATE Threads::Threads ORGModuleServices::AsyncPrimitives)
+target_compile_options(ORGLatestSlotTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+add_test(NAME ORGLatestSlotTests COMMAND ORGLatestSlotTests)
+
 # Versions that readers pin, paged arrays and the one-consumer inbox (header-only, CPU only).
 add_executable(ORGPinnedVersionsTests PinnedVersionsTests.cpp)
 target_link_libraries(ORGPinnedVersionsTests PRIVATE Threads::Threads ORGModuleServices::AsyncPrimitives)
