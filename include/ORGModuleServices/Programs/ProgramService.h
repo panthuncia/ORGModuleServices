@@ -84,7 +84,8 @@ private:
 // another thread owns. When the compiles run in the pool's own domain, the pool takes at most half of that domain's workers
 // (org::async::PlanWaitingPool), so such a compile always has a thread.
 //
-// Owner thread: Queue, Collect, Pending, JoinSetup, Stop. Post and the slots' reads are for any thread.
+// Owner thread: Queue, Collect, Pending, JoinSetup, Stop. Post, PendingCount and the slots' reads are for
+// any thread.
 class ProgramService {
 public:
     struct Desc {
@@ -143,6 +144,9 @@ public:
     // Owner thread. Whether a build is in flight, gating or not.
     bool Pending() const;
 
+    // Any thread, for a progress display. How many queued builds are not done.
+    std::uint32_t PendingCount() const { return pendingCount.load(std::memory_order_relaxed); }
+
     // Owner thread, once at the end of setup, before any frame runs. Waits for every slot in flight and collects them.
     // point names the setup step in the log.
     void JoinSetup(std::string_view point);
@@ -159,6 +163,7 @@ private:
     std::unique_ptr<Pool> ownedPool;
     std::mutex poolMutex;
     std::vector<std::shared_ptr<ProgramSlot>> inFlight;  // owner thread: the slots no Collect has seen done
+    std::atomic<std::uint32_t> pendingCount{ 0 };
 };
 
 } // namespace org::services
