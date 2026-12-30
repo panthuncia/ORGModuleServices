@@ -1,60 +1,43 @@
-#include <ORGModuleServices/Async/JoiningSlot.h>
+#include <ORGModuleServices/Async/LatestSlot.h>
 
 #include <cassert>
 #include <memory>
 #include <thread>
-#include <vector>
 
 namespace {
-using Steps = std::vector<int>;
-constexpr auto kInFront = [](const Steps& a_older, Steps& a_newer) { a_newer.insert(a_newer.begin(), a_older.begin(), a_older.end()); };
-using JoinedSlot = org::async::JoiningSlot<Steps, kInFront>;
-
-std::unique_ptr<Steps> Of(int a_step) { return std::make_unique<Steps>(Steps{a_step}); }
-
-void Joins() {
-    JoinedSlot slot;
-    slot.Post(Of(1));
-    slot.Post(Of(2));
-    slot.Post(Of(3));
-    const auto all = slot.Take();
-    assert(all && *all == (Steps{1, 2, 3}));  // Values nobody took join, older before newer
-    assert(!slot.Take());  // A take empties the slot
-    slot.Post(Of(4));
-    Steps held{0};
-    assert(slot.TakeInto(held) && held == Steps{4});  // After a take the next value stands alone
-    assert(!slot.TakeInto(held) && held == Steps{4});  // An empty slot leaves the held value
-}
+using Slot = org::async::LatestSlot<int>;
 
 void Replaces() {
-    org::async::LatestSlot<Steps> slot;
-    slot.Post(Of(1));
-    slot.Post(Of(2));
+    Slot slot;
+    slot.Post(std::make_unique<int>(1));
+    slot.Post(std::make_unique<int>(2));
     const auto newest = slot.Take();
-    assert(newest && *newest == Steps{2});  // A value value replaces the one before
+    assert(newest && *newest == 2);  // A value replaces the one before
+    assert(!slot.Take());            // A take empties the slot
+    int held = 0;
+    slot.Post(std::make_unique<int>(3));
+    assert(slot.TakeInto(held) && held == 3);
+    assert(!slot.TakeInto(held) && held == 3);  // An empty slot leaves the held value
 }
 
 void Threads() {
     constexpr int kCount = 20000;
-    JoinedSlot slot;
+    Slot slot;
     std::thread poster([&] {
-        for (int step = 0; step < kCount; ++step)
-            slot.Post(Of(step));
+        for (int step = 1; step <= kCount; ++step)
+            slot.Post(std::make_unique<int>(step));
     });
-    Steps seen;
-    while (seen.size() < kCount)
-        if (const auto some = slot.Take())
-            seen.insert(seen.end(), some->begin(), some->end());
+    int seen = 0;
+    while (seen < kCount)
+        if (const auto some = slot.Take()) {
+            assert(*some > seen);  // A consumer beside the poster never goes back, and gets the last value
+            seen = *some;
+        }
     poster.join();
-    bool inOrder = seen.size() == kCount;
-    for (int step = 0; inOrder && step < kCount; ++step)
-        inOrder = seen[step] == step;
-    assert(inOrder);  // A consumer beside the poster gets every step once, in order
 }
 } // namespace
 
 int main() {
-    Joins();
     Replaces();
     Threads();
     return 0;

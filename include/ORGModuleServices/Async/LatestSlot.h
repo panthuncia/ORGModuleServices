@@ -6,8 +6,8 @@
 namespace org::async {
 
 /**
- * @brief A lock-free mailbox that keeps only the newest value: Post replaces what is there, Take empties it. If each value holds what
- * changed since the one before, use JoiningSlot (JoiningSlot.h). MSVC's std::atomic<std::shared_ptr> is not lock-free.
+ * @brief A lock-free mailbox that keeps only the newest value: Post replaces what is there, Take empties it. Values that hold what changed
+ * since the one before need a queue instead. MSVC's std::atomic<std::shared_ptr> is not lock-free.
  * A value nobody took is freed by the next Post or the slot's end, on that thread.
  * So never post a value here bare if it must be dropped on a given thread, such as an engine reference.
  * Any number of threads may Post. One consumer Takes. Compare PublicationExchange.h: one producer and one consumer over three
