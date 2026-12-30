@@ -54,8 +54,8 @@ void BlockTrim::AtFrameEnd() {
     // Memory waiting in the deferred free queue is still counted by the driver. It goes soon, so it does not make use over the
     // target; but when it alone pushes use past the limit, the host frees it all.
     const std::uint64_t pending = m_target.PendingFrees();
-    if (m_hooks.onBudget) {
-        m_hooks.onBudget(local.budgetBytes, pending && local.usageBytes > m_target.Limit(local.budgetBytes));
+    if (m_hooks.drainPendingFrees && pending && local.usageBytes > m_target.Limit(local.budgetBytes)) {
+        m_hooks.drainPendingFrees();
     }
     const bool was = m_target.Over();
     const bool over = m_target.Follow(local.usageBytes > pending ? local.usageBytes - pending : 0, local.budgetBytes);

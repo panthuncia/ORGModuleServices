@@ -78,11 +78,16 @@ std::uint64_t BudgetTarget::PendingFrees() const {
 bool BudgetTarget::Follow(std::uint64_t a_usage, std::uint64_t a_driverBudget) {
     const bool over = a_driverBudget && a_usage > (Over() ? Aim(a_driverBudget) : Limit(a_driverBudget));
     m_over.store(over, std::memory_order_relaxed);
+    m_driverBudget.store(a_driverBudget, std::memory_order_relaxed);
     return over;
 }
 
 bool BudgetTarget::Over() const {
     return m_over.load(std::memory_order_relaxed);
+}
+
+std::uint64_t BudgetTarget::DriverBudget() const {
+    return m_driverBudget.load(std::memory_order_relaxed);
 }
 
 }  // namespace org::services::memory

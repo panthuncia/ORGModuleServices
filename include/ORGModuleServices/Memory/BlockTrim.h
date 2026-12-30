@@ -29,11 +29,10 @@ class BlockTrim {
 public:
     struct Hooks {
         /**
-         * @brief Called at each budget check with the video memory budget, before the target follows the use. a_drainPending is true
-         * when memory waiting in the deferred free queue (BudgetTarget::PendingFrees) alone pushes use past the limit: the host
-         * should free it all now.
+         * @brief Called at a budget check that finds use past the limit while memory waits in the deferred free queue
+         * (BudgetTarget::PendingFrees): the host should free it all now.
          */
-        std::function<void(std::uint64_t a_budgetBytes, bool a_drainPending)> onBudget;
+        std::function<void()> drainPendingFrees;
     };
 
     BlockTrim(BudgetTarget& a_target, Hooks a_hooks = {}) : m_target(a_target), m_hooks(std::move(a_hooks)) {}
