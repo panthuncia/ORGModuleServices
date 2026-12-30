@@ -90,6 +90,8 @@ bool ExternalWork::Submit(std::string_view label, std::span<const Access> access
 bool ExternalWork::SubmitInOrder(org::GraphHost& host, std::string_view label, std::span<const Access> accesses, const Record& record,
                                  std::shared_ptr<const void> keepAlive, std::span<const rhi::TimelinePoint> signals, std::span<const rhi::TimelinePoint> waits) {
     std::shared_ptr<org::ExternalClient::Recorded> recorded;
+    // Open until the work is submitted, so that what is released meanwhile waits for it.
+    std::shared_ptr<org::Runtime::AssignmentScope> assigned;
     UploadBatches uploads;
     {
         std::lock_guard guard(m_lock);
@@ -97,6 +99,7 @@ bool ExternalWork::SubmitInOrder(org::GraphHost& host, std::string_view label, s
             return false;
         if (!m_client)
             Fail("record", label, "it was not started");
+        assigned = std::make_shared<org::Runtime::AssignmentScope>(*m_runtime);
         uploads = TakeQueuedUploads();
         try {
             recorded = m_client->Record(0, accesses, record, signals, std::move(keepAlive), waits);
@@ -105,7 +108,8 @@ bool ExternalWork::SubmitInOrder(org::GraphHost& host, std::string_view label, s
         }
     }
     // Queued after the lock goes: a pass recorded on the submission thread may submit through this client meanwhile.
-    host.EnqueueOnSubmitThread([this, recorded = std::move(recorded), uploads = std::move(uploads), label = std::string(label)]() mutable {
+    host.EnqueueOnSubmitThread([this, recorded = std::move(recorded), uploads = std::move(uploads), assigned = std::move(assigned),
+                                label = std::string(label)]() mutable {
         std::lock_guard guard(m_lock);
         if (m_shutDown)
             return;
@@ -116,6 +120,7 @@ bool ExternalWork::SubmitInOrder(org::GraphHost& host, std::string_view label, s
             Fail("submit", label, e.what());
         }
         ++m_submissions;
+        assigned->Close();
     });
     return true;
 }
