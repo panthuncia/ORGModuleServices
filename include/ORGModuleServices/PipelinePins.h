@@ -29,8 +29,8 @@ PipelineVersionPtr VersionFor(const LivePipelineSlot& slot, const org::Recording
 //
 // Attach adds an extension to the host that every graph build makes. It takes a pin of the registry (Desc::pin), tags the
 // graph with it (PipelinePinTag), and adds no passes. A build counts once it is staged or attached; a dropped build never
-// does. BuildPin and EveryEpochAt read what each epoch's attached and staged builds pin, so a host can wait for every graph
-// to bind a reload's versions before it switches to them.
+// does. EveryEpochAt reads what each epoch's attached and staged builds pin, so a host can wait for every graph to bind a
+// reload's versions before it switches to them.
 class PipelinePins {
 public:
     // Called from the extension's build, on the building thread. When the build is handed to a host lane that stages it
@@ -54,9 +54,6 @@ public:
     // Graph host setup, before any graph is built: every graph build pins the registry generation it is made at. id names
     // the extension (GraphHost::AddExtension). The pins outlive the host.
     void Attach(org::GraphHost& host, std::string id);
-
-    // Owner thread. The registry generation epoch's build `build` pins, attached or staged. 0 when it is neither.
-    uint64_t BuildPin(org::GraphHost& host, uint32_t epoch, uint64_t build);
 
     // Owner thread. Whether every epoch with a graph runs, or has staged, a build that pins generation or newer. why names
     // one that does not.
