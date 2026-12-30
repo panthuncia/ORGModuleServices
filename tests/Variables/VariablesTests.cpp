@@ -225,6 +225,12 @@ void TestRequireSizes() {
     assert(Throws<std::invalid_argument>([&] { RequireSizes(*snapshot, bad, "Texture"); }));
     const std::array undeclared{ VariableIndex{ 9 } };
     assert(Throws<std::invalid_argument>([&] { RequireSizes(*snapshot, undeclared, "Texture"); }));
+    // The set answers without a snapshot.
+    RequireSizes(set, ok, "Texture");
+    assert(Throws<std::invalid_argument>([&] { RequireSizes(set, bad, "Texture"); }));
+    assert(Throws<std::invalid_argument>([&] { RequireSizes(set, undeclared, "Texture"); }));
+    assert(set.Name(render.index) == "RenderSize" && !set.Traits(render.index).sizes);
+    assert(Throws<std::out_of_range>([&] { (void)set.Name(VariableIndex{ 9 }); }));
 }
 
 // Several writers hammer several variables while the consumer takes snapshots and another thread declares.
