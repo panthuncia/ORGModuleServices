@@ -285,6 +285,53 @@ struct Signal {
     std::string interpolation;
 };
 
+/**
+ * @brief The registers that carry vertex outputs to the pixel entry. Small outputs share one, as FXC packs them: an effect may write
+ * more outputs than there are Vulkan locations, and a driver's compiler can abort on a location past the last one.
+ */
+class VaryingRegisters {
+public:
+    // D3D has 32, and the position takes one.
+    static constexpr std::size_t kMost = 31;
+
+    /** @brief Room for one value of a_output: "OrgFxReg2.xy". */
+    std::string Place(const Signal& a_output) {
+        const std::uint32_t cols = a_output.type.cols;
+        // The values in one register must agree in these.
+        const auto shares = [&](const Register& r) {
+            return r.used + cols <= 4 && r.scalar == a_output.type.scalar && r.interpolation == a_output.interpolation;
+        };
+        auto it = std::ranges::find_if(registers_, shares);
+        if (it == registers_.end()) {
+            it = registers_.insert(it, { a_output.type.scalar, a_output.interpolation });
+        }
+        const auto components = std::string_view("xyzw").substr(it->used, cols);
+        it->used += cols;
+        return std::format("OrgFxReg{}.{}", it - registers_.begin(), components);
+    }
+
+    /** @brief The parameters that declare them. a_direction: "out " or empty. */
+    std::string Parameters(std::string_view a_direction) const {
+        std::string out;
+        for (std::size_t i = 0; i < registers_.size(); ++i) {
+            const auto& r = registers_[i];
+            out += std::format(", [[vk::location({})]] {}{}{}{} OrgFxReg{} : ORGFX{}", i, a_direction, r.interpolation, r.interpolation.empty() ? "" : " ",
+                NumericName(r.scalar, r.used), i, i);
+        }
+        return out;
+    }
+
+    std::size_t Count() const { return registers_.size(); }
+
+private:
+    struct Register {
+        Scalar scalar = Scalar::None;
+        std::string interpolation;
+        std::uint32_t used = 0;  // components
+    };
+    std::vector<Register> registers_;
+};
+
 /** @brief The semantic a struct gives its members: its name, and the index the next one takes. */
 struct StructSemantic {
     std::string base;
@@ -716,29 +763,25 @@ LoweredPass LowerPass(const LoweredEffect& a_effect, const EffectDesc& a_fx, std
         return fail(vsFn.line, std::format("vertex entry '{}': {}", vsFn.name, error));
     }
 
-    // A vertex output: its semantic's name and first index, how many indices (and locations) it covers, its location.
+    // A vertex output: its semantic's name and first index, and where each index it covers is.
     struct Varying {
         std::string base;
         std::uint32_t index = 0;
-        std::uint32_t count = 1;
         Type type;
-        std::uint32_t location = 0;
-        std::string interpolation;
-        std::string semantic;
+        std::vector<std::string> places;
     };
-    // Both stages declare the same signature: the position first, then every vertex output in location order. Vulkan links the
+    // Both stages declare the same signature: the position first, then the registers in order. Vulkan links the
     // stages by location, but D3D12 links them by register, and DXC gives registers in declaration order. A vertex entry with
     // out parameters before its returned struct, such as enblens.fx's VS_BloomPostPass, would otherwise not link.
     std::vector<Varying> varyings;
-    std::uint32_t nextLocation = 0;
+    VaryingRegisters registers;
     std::string vsParams = "uint OrgFxVertexId : SV_VertexID";
     // SV_Position is the position when both are written; POSITION is then an output like any other.
     const bool systemPosition = std::ranges::any_of(vsOutputs, [](const Signal& o) { return o.semantic == "SV_POSITION0" && !o.arraySize; });
-    std::string vsPosition, vsVaryings;
+    std::string vsPosition;
     std::string vsCopy;
     for (std::size_t i = 0; i < vsOutputs.size(); ++i) {
         const auto& o = vsOutputs[i];
-        const auto arraySuffix = o.arraySize ? std::format("[{}]", o.arraySize) : std::string{};
         if ((o.semantic == "SV_POSITION0" || (o.semantic == "POSITION0" && !systemPosition)) && !o.arraySize) {
             vsPosition = std::format(", out float4 OrgFxOut{} : SV_Position", i);
             vsCopy += std::format("\tOrgFxOut{} = {};\n", i, o.path);
@@ -751,14 +794,17 @@ LoweredPass LowerPass(const LoweredEffect& a_effect, const EffectDesc& a_fx, std
             return fail(vsFn.line, std::format("vertex output '{}' is a matrix", o.path));
         }
         const auto [base, index] = SplitSemantic(o.semantic);
-        const std::uint32_t count = std::max(o.arraySize, 1u);
-        varyings.push_back({ base, index, count, o.type, nextLocation, o.interpolation, o.semantic });
-        vsVaryings += std::format(", [[vk::location({})]] out {}{}{} OrgFxOut{}{} : {}", nextLocation, o.interpolation, o.interpolation.empty() ? "" : " ", TypeText(o.type), i, arraySuffix,
-            o.semantic);
-        vsCopy += std::format("\tOrgFxOut{} = {};\n", i, o.path);
-        nextLocation += count;
+        auto& varying = varyings.emplace_back(base, index, o.type);
+        for (std::uint32_t e = 0; e < std::max(o.arraySize, 1u); ++e) {
+            const auto& place = varying.places.emplace_back(registers.Place(o));
+            const auto element = o.arraySize ? std::format("[{}]", e) : std::string{};
+            vsCopy += std::format("\t{} = {}{};  // {}{}{} {}{}\n", place, o.path, element, o.interpolation, o.interpolation.empty() ? "" : " ", TypeText(o.type), base, index + e);
+        }
     }
-    vsParams += vsPosition + vsVaryings;
+    if (registers.Count() > VaryingRegisters::kMost) {
+        return fail(vsFn.line, std::format("vertex entry '{}' writes {} registers beside the position, more than {}", vsFn.name, registers.Count(), VaryingRegisters::kMost));
+    }
+    vsParams += vsPosition + registers.Parameters("out ");
     wrappers += std::format("void {}({})\n{{\n", kVertexEntry, vsParams);
     wrappers += "\tstatic const float2 OrgFxCorners[6] = { float2(-1, -1), float2(-1, 1), float2(1, -1), float2(1, -1), float2(-1, 1), float2(1, 1) };\n";
     wrappers += "\tconst float2 OrgFxCorner = OrgFxCorners[OrgFxVertexId];\n";
@@ -773,12 +819,7 @@ LoweredPass LowerPass(const LoweredEffect& a_effect, const EffectDesc& a_fx, std
     // Pixel wrapper. POSITION reads the fragment's position unless the vertex entry writes it beside SV_Position.
     const bool positionVarying = std::ranges::any_of(varyings, [](const Varying& v) { return v.base == "POSITION" && v.index == 0; });
     std::vector<Signal> psInputs;
-    std::string psLocals, psAssign, psParams = "float4 OrgFxFragCoord : SV_Position";
-    for (std::size_t v = 0; v < varyings.size(); ++v) {
-        const auto& varying = varyings[v];
-        psParams += std::format(", [[vk::location({})]] {}{}{} OrgFxVarying{}{} : {}", varying.location, varying.interpolation, varying.interpolation.empty() ? "" : " ",
-            TypeText(varying.type), v, varying.count > 1 ? std::format("[{}]", varying.count) : std::string{}, varying.semantic);
-    }
+    std::string psLocals, psAssign, psParams = "float4 OrgFxFragCoord : SV_Position" + registers.Parameters("");
     for (std::size_t i = 0; i < psFn.parameters.size(); ++i) {
         const auto& p = psFn.parameters[i];
         if (p.uniform) {
@@ -823,17 +864,14 @@ LoweredPass LowerPass(const LoweredEffect& a_effect, const EffectDesc& a_fx, std
         const auto [base, index] = SplitSemantic(in.semantic);
         const std::uint32_t count = std::max(in.arraySize, 1u);
         const auto it = std::find_if(varyings.begin(), varyings.end(), [&](const Varying& v) {
-            return v.base == base && index >= v.index && index + count <= v.index + v.count;
+            return v.base == base && index >= v.index && index + count <= v.index + v.places.size();
         });
         if (it == varyings.end()) {
             out.diagnostics.push_back({ Severity::Warning, psFn.line, std::format("pixel input '{}' ({}) is not written by '{}'; it reads zero", in.path, in.semantic, vsFn.name) });
             continue;
         }
         // The element of the declared vertex output that this input's first index names.
-        const auto varying = std::format("OrgFxVarying{}", it - varyings.begin());
-        const auto element = [&](std::uint32_t a_offset) {
-            return it->count > 1 ? std::format("{}[{}]", varying, index - it->index + a_offset) : varying;
-        };
+        const auto element = [&](std::uint32_t a_offset) -> const std::string& { return it->places[index - it->index + a_offset]; };
         if (in.arraySize) {
             // An array takes the vertex output's element type; the elements must match it.
             if (TypeText(in.type) != TypeText(it->type)) {

@@ -185,27 +185,52 @@ void Flattens(const std::string& a_members, const std::vector<std::pair<std::str
     }
     Check(std::none_of(pass.diagnostics.begin(), pass.diagnostics.end(), [](const fx::Diagnostic& d) { return d.severity == fx::Severity::Warning; }),
         "every pixel input is linked: " + a_members, a_line);
-    // The outputs without the position, in order: "out <declaration> : <semantic>" and the copy of the member.
-    std::size_t at = 0;
-    // An array covers one location per element.
-    std::size_t location = 0;
-    for (std::size_t i = 0; i < a_expected.size(); ++i) {
-        const auto& [path, declaration] = a_expected[i];
-        const auto found = pass.source.find("[[vk::location(" + std::to_string(location) + ")]] out ", at);
-        const auto end = found == std::string::npos ? found : pass.source.find_first_of(",)", pass.source.find(" : ", found));
-        const auto actual = found == std::string::npos ? std::string{} : pass.source.substr(found, end - found);
-        const auto name = actual.find("OrgFxOut");
-        const auto semantic = actual.find(" : ");
-        const auto type = actual.find("out ");
-        const auto flat = name == std::string::npos ? actual : actual.substr(type + 4, name - type - 4) + actual.substr(semantic + 3);
-        Check(flat == declaration, "'" + path + "' is '" + declaration + "', not '" + flat + "'", a_line);
-        Check(pass.source.find(" = OrgFxResult." + path + ";") != std::string::npos, "the vertex wrapper copies " + path, a_line);
-        Check(pass.source.find("OrgFxArg0." + path) != std::string::npos, "the pixel wrapper fills " + path, a_line);
-        at = end == std::string::npos ? at : end;
-        const auto elements = name == std::string::npos ? name : actual.find('[', name);
-        location += elements != std::string::npos && elements < semantic ? std::stoul(actual.substr(elements + 1)) : 1;
+    // The vertex wrapper's copies of the outputs without the position, in order: "<register> = <member>;  // <declaration>".
+    std::size_t at = pass.source.find("OrgFxResult = ");
+    for (const auto& [path, declaration] : a_expected) {
+        const auto found = pass.source.find("\tOrgFxReg", at);
+        const auto end = pass.source.find('\n', found);
+        const auto copy = found == std::string::npos ? std::string{} : pass.source.substr(found + 1, end - found - 1);
+        const auto expected = " = OrgFxResult." + path + ";  // " + declaration;
+        Check(copy.ends_with(expected), "'" + path + "' is '" + declaration + "': '" + copy + "'", a_line);
+        // The pixel wrapper reads the member from the same place.
+        const auto fill = pass.source.find("OrgFxArg0." + path + " = ");
+        const auto line = fill == std::string::npos ? std::string{} : pass.source.substr(fill, pass.source.find('\n', fill) - fill);
+        Check(!copy.empty() && line.find(copy.substr(0, copy.find(' '))) != std::string::npos, "the pixel wrapper fills " + path + ": '" + line + "'", a_line);
+        at = end;
     }
-    Check(pass.source.find("[[vk::location(" + std::to_string(location) + ")]] out ") == std::string::npos, "no more outputs: " + a_members, a_line);
+    Check(pass.source.find("\tOrgFxReg", at) == std::string::npos, "no more outputs: " + a_members, a_line);
+}
+
+/** @brief A vertex entry that writes a_count outputs of a_type, all read by the pixel entry. */
+fx::LoweredPass LowerOutputs(const std::string& a_type, int a_count) {
+    std::string members;
+    for (int i = 0; i < a_count; ++i) {
+        members += a_type + " m" + std::to_string(i) + " : TEXCOORD" + std::to_string(i) + "; ";
+    }
+    const auto text = "struct O { float4 pos : SV_POSITION; " + members +
+                      "};\nO VS(float4 p : POSITION) { O o = (O)p.x; return o; }\nfloat4 PS(O i) : SV_Target { return i.m0.xxxx; }\n"
+                      "technique11 T { pass P { SetVertexShader(CompileShader(vs_5_0, VS())); SetPixelShader(CompileShader(ps_5_0, PS())); } }";
+    const auto desc = fx::Parse(text);
+    return fx::LowerPass(fx::LowerEffect(text, desc), desc, 0, 0);
+}
+
+void TestPackedOutputs() {
+    const auto count = [](const std::string& a_text, const std::string& a_part) {
+        int found = 0;
+        for (auto at = a_text.find(a_part); at != std::string::npos; at = a_text.find(a_part, at + 1)) {
+            ++found;
+        }
+        return found;
+    };
+    const auto small = LowerOutputs("float", 51);
+    Check(small.ok, "51 float outputs lower: " + FirstError(small.diagnostics), __LINE__);
+    // The last register is in the vertex and the pixel signature.
+    Check(count(small.source, "float3 OrgFxReg12 : ORGFX12") == 2, "51 float outputs take 13 registers", __LINE__);
+    Check(small.source.find("OrgFxReg13") == std::string::npos, "no 14th register", __LINE__);
+    Check(LowerOutputs("float3", 3).source.find("float3 OrgFxReg2 : ORGFX2") != std::string::npos, "two float3 do not share a register", __LINE__);
+    Check(LowerOutputs("float4", 31).ok, "31 float4 outputs lower", __LINE__);
+    Check(!LowerOutputs("float4", 32).ok, "32 float4 outputs are refused", __LINE__);
 }
 
 #define FLATTENS(members, ...) Flattens((members), __VA_ARGS__, __LINE__)
@@ -306,6 +331,7 @@ int main() {
     TestUniformIndex();
     TestStateArrays();
     TestNestedStructs();
+    TestPackedOutputs();
     TestUnsizedArray();
     TestStateDefaults();
     if (failures) {
