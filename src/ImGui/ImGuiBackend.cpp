@@ -62,44 +62,32 @@ constexpr std::uint32_t kConstantWords = sizeof(DrawConstants) / sizeof(std::uin
 
 std::uint64_t AlignUp(std::uint64_t value, std::uint64_t alignment) { return (value + alignment - 1) / alignment * alignment; }
 
-}
-
-class Texture {
-public:
-    std::shared_ptr<const void> storage;      // the host's, kept with the texture
-    std::shared_ptr<Resource> resource;       // the image, kept by the views and the frames
-    std::shared_ptr<PixelBuffer> image;       // the same resource, as a texture
-    std::uint32_t width = 0, height = 0, mips = 1;
-    // MakeTexture's exempt immutable class, never declared. Set before the texture is shared.
-    bool exempt = false;
+// One of ImGui's textures, or a page's placeholder.
+struct Texture {
+    std::shared_ptr<const void> storage;  // the host's, kept with the texture
+    std::shared_ptr<PixelBuffer> image;
     // The atlas page it is a version of, kAtlasPages for none. Set before the texture is shared.
     std::size_t page = kAtlasPages;
-    // Exempt reads. views[0] covers every level, views[1 + m] level m alone.
-    std::vector<OwnedDescriptorBinding> views;
-    std::vector<std::vector<std::byte>> pixels;  // render thread: MakeTexture's levels, until uploaded
-    std::atomic<bool> uploaded{ false };         // a recorded upload pass copied its whole contents
+    std::atomic<bool> uploaded{ false };  // a recorded upload pass copied its whole contents
 };
 
-namespace {
-
-// One copy into a texture: a rectangle of a level, from the frame's staging buffer.
+// One copy into a texture: a rectangle, from the frame's staging buffer.
 struct Region {
-    std::uint32_t mip = 0, x = 0, y = 0, width = 0, height = 0;
+    std::uint32_t x = 0, y = 0, width = 0, height = 0;
     std::uint64_t offset = 0;
     std::uint32_t rowPitch = 0;
 };
 
 struct Upload {
     std::shared_ptr<Texture> texture;
-    bool whole = false;  // every level's whole contents: the texture counts as uploaded once a recorded pass copied them
+    bool whole = false;  // the whole contents: the texture counts as uploaded once a recorded pass copied them
     std::vector<Region> regions;
 };
 
 struct Draw {
     rhi::ScissorRect scissor;
     std::uint32_t texture = kNoIndex;  // a descriptor index, when own is null
-    const Texture* own = nullptr;      // one of the backend's textures (kept by the frame's owners): exempt, or an atlas page
-    int mip = -1;
+    const Texture* own = nullptr;      // one of the backend's textures (kept by the frame's owners)
     int input = -1;  // set: one of the pass's inputs
     bool premultiplied = false;
     std::uint32_t indexCount = 0;
@@ -159,7 +147,6 @@ struct State {
     bool installed = false;
     bool callbackLogged = false;
     std::unordered_map<std::uint64_t, std::shared_ptr<Texture>> textures;  // ImGui's, by ImTextureID
-    std::vector<std::weak_ptr<Texture>> made;                              // MakeTexture's, until uploaded
     std::array<std::shared_ptr<Texture>, kAtlasPages> pages;               // the ImGui texture each page holds, adopted or pending
     bool pagesLogged = false;
     OwnedDescriptorBinding sampler;
@@ -211,40 +198,21 @@ Staging AcquireStaging(std::uint64_t bytes)
 
 std::uint64_t IdOf(const Texture* texture) { return kOwnTag | reinterpret_cast<std::uintptr_t>(texture); }
 
-// A persistent graph-only RGBA8 texture. withViews adds the views the exempt class reads through.
-std::shared_ptr<Texture> CreateTexture(State& state, std::uint32_t width, std::uint32_t height, std::uint32_t mips, const std::string& name,
-    bool withViews)
+// A persistent graph-only RGBA8 texture.
+std::shared_ptr<Texture> CreateTexture(State& state, std::uint32_t width, std::uint32_t height, const std::string& name)
 {
     if (!width || !height)
         return nullptr;
     auto texture = std::make_shared<Texture>();
-    texture->width = width;
-    texture->height = height;
-    texture->mips = mips;
     TextureStorage storage;
     if (state.host.createTexture)
-        storage = state.host.createTexture(width, height, mips, name);
+        storage = state.host.createTexture(width, height, name);
     texture->storage = std::move(storage.owner);
     if (!storage.image) {
         Log(LogLevel::Error, std::format("ImGui: the texture {} ({}x{}) could not be created", name, width, height));
         return nullptr;
     }
-    texture->resource = storage.image;
     texture->image = std::move(storage.image);
-    const std::uint32_t viewCount = withViews ? (mips > 1 ? mips + 1 : 1) : 0;
-    for (std::uint32_t v = 0; v < viewCount; ++v) {
-        rhi::SrvDesc srv{};
-        srv.dimension = rhi::SrvDim::Texture2D;
-        srv.formatOverride = rhi::Format::R8G8B8A8_UNorm;
-        srv.tex2D.mostDetailedMip = v == 0 ? 0 : v - 1;
-        srv.tex2D.mipLevels = v == 0 ? mips : 1;
-        OwnedDescriptorBinding view;
-        if (state.host.createShaderResourceView)
-            view = state.host.createShaderResourceView(texture->image->GetAPIResource(), texture->resource, srv);
-        if (!view)
-            return nullptr;
-        texture->views.push_back(std::move(view));
-    }
     return texture;
 }
 
@@ -256,7 +224,7 @@ bool EnsureAtlas(State& state)
     auto atlas = std::make_shared<Atlas>();
     try {
         for (std::size_t page = 0; page < kAtlasPages; ++page) {
-            atlas->placeholders[page] = CreateTexture(state, 1, 1, 1, std::format("ImGui::AtlasPage {} placeholder", page), false);
+            atlas->placeholders[page] = CreateTexture(state, 1, 1, std::format("ImGui::AtlasPage {} placeholder", page));
             if (!atlas->placeholders[page])
                 return false;
             atlas->pages[page] = VersionedTexture::Create(atlas->placeholders[page]->image, atlas->placeholders[page]);
@@ -286,7 +254,7 @@ void SetPage(State& state, std::size_t page, const std::shared_ptr<Texture>& tex
 PendingRegion RegionOf(ImTextureData& texture, int x, int y, int width, int height)
 {
     PendingRegion region;
-    region.region = { 0, static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(y), static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height) };
+    region.region = { static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(y), static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height) };
     region.source = static_cast<const std::byte*>(texture.GetPixelsAt(x, y));
     region.sourcePitch = static_cast<std::uint32_t>(texture.GetPitch());
     return region;
@@ -325,8 +293,8 @@ void UpdateTexture(State& state, ImTextureData& texture, std::vector<PendingUplo
                     texture.UniqueID, kAtlasPages));
             return;  // asked for again next frame
         }
-        auto created = CreateTexture(state, static_cast<std::uint32_t>(texture.Width), static_cast<std::uint32_t>(texture.Height), 1,
-            std::format("ImGui::Texture {}", texture.UniqueID), false);
+        auto created = CreateTexture(state, static_cast<std::uint32_t>(texture.Width), static_cast<std::uint32_t>(texture.Height),
+            std::format("ImGui::Texture {}", texture.UniqueID));
         if (!created)
             return;  // asked for again next frame
         created->page = page;
@@ -374,24 +342,6 @@ void StageWholeTextures(State& state, ImDrawData& drawData, std::vector<PendingU
             upload.regions.push_back(RegionOf(*data, 0, 0, data->Width, data->Height));
             uploads.push_back(std::move(upload));
         }
-    std::erase_if(state.made, [&](const std::weak_ptr<Texture>& weak) {
-        const auto texture = weak.lock();
-        if (!texture)
-            return true;
-        if (texture->uploaded.load(std::memory_order_acquire)) {
-            // In the shader-read state from now on, and never written again.
-            texture->pixels.clear();
-            texture->pixels.shrink_to_fit();
-            return true;
-        }
-        PendingUpload upload{ texture, true };
-        for (std::uint32_t m = 0; m < texture->pixels.size(); ++m) {
-            const std::uint32_t width = std::max(1u, texture->width >> m), height = std::max(1u, texture->height >> m);
-            upload.regions.push_back({ { m, 0, 0, width, height }, texture->pixels[m].data(), width * 4 });
-        }
-        uploads.push_back(std::move(upload));
-        return false;
-    });
 }
 
 // Whether a run bound texture to its page: the handle its page's declaration resolves to is the texture's.
@@ -406,35 +356,12 @@ struct PassFrame {
     std::shared_ptr<const std::string> name;  // the draw pass's debug label
 };
 
-// An exempt texture's barrier into a copy destination, or from there into the shader-read state it rests in.
-rhi::TextureBarrier ExemptBarrier(const Texture& texture, bool toCopy)
-{
-    rhi::TextureBarrier barrier{};
-    barrier.texture = texture.image->GetAPIResource().GetHandle();
-    barrier.range = { 0, texture.mips, 0, 1, 0, 1 };
-    if (toCopy) {
-        barrier.afterSync = rhi::ResourceSyncState::Copy;
-        barrier.afterAccess = rhi::ResourceAccessType::CopyDest;
-        barrier.afterLayout = rhi::ResourceLayout::CopyDest;
-        barrier.discard = true;
-    } else {
-        barrier.beforeSync = rhi::ResourceSyncState::Copy;
-        barrier.beforeAccess = rhi::ResourceAccessType::CopyDest;
-        barrier.beforeLayout = rhi::ResourceLayout::CopyDest;
-        barrier.afterSync = rhi::ResourceSyncState::All;
-        barrier.afterAccess = rhi::ResourceAccessType::ShaderResource;
-        barrier.afterLayout = rhi::ResourceLayout::ShaderResource;
-    }
-    return barrier;
-}
-
 struct UploadBindings {
     std::vector<ResourceBindingToken> pages;  // by page
 };
 
 // The frame's texture copies. It declares every atlas page as a copy destination and skips copies into a page bound to
-// another version. Exempt textures are copied between their own barriers. Both passes declare every page, so draws follow
-// the copies.
+// another version. Both passes declare every page, so draws follow the copies.
 class UploadPass final : public TypedRenderGraphPass<UploadPass, PassFrame, UploadBindings> {
 public:
     UploadPass(std::shared_ptr<const Shared> shared, std::shared_ptr<const Atlas> atlas) :
@@ -469,34 +396,22 @@ public:
         auto& commands = recording.Commands();
         const auto staging = frame->staging->buffer->GetAPIResource().GetHandle();
         for (const auto& upload : frame->uploads) {
-            const bool exempt = upload.texture->exempt;
-            rhi::ResourceHandle texture{};
-            if (exempt) {
-                const auto barrier = ExemptBarrier(*upload.texture, true);
-                commands.Barriers(rhi::BarrierBatch{ { &barrier, 1 }, {}, {} });
-                texture = barrier.texture;
-            } else {
-                const std::size_t page = upload.texture->page;
-                if (page >= bindings.pages.size())
-                    continue;
-                texture = recording.Resolve(bindings.pages[page]).GetHandle();
-                if (!Bound(texture, *upload.texture))
-                    continue;
-            }
+            const std::size_t page = upload.texture->page;
+            if (page >= bindings.pages.size())
+                continue;
+            const auto texture = recording.Resolve(bindings.pages[page]).GetHandle();
+            if (!Bound(texture, *upload.texture))
+                continue;
             for (const auto& region : upload.regions) {
                 rhi::BufferTextureCopyFootprint copy{};
                 copy.texture = texture;
                 copy.buffer = staging;
-                copy.mip = region.mip;
+                copy.mip = 0;
                 copy.arraySlice = 0;
                 copy.x = region.x;
                 copy.y = region.y;
                 copy.footprint = { frame->staging->offset + region.offset, region.rowPitch, region.width, region.height, 1 };
                 commands.CopyBufferToTexture(copy);
-            }
-            if (exempt) {
-                const auto barrier = ExemptBarrier(*upload.texture, false);
-                commands.Barriers(rhi::BarrierBatch{ { &barrier, 1 }, {}, {} });
             }
             if (upload.whole)
                 upload.texture->uploaded.store(true, std::memory_order_release);
@@ -515,7 +430,6 @@ struct DrawBindings {
 };
 
 // The frame's draws. It reads atlas pages and inputs through its declarations and skips a texture its page does not bind this run.
-// Exempt textures are read through their own views once their upload was recorded.
 class OverlayPass final : public TypedRenderGraphPass<OverlayPass, PassFrame, DrawBindings> {
 public:
     OverlayPass(DrawTarget target, std::vector<DrawTarget> inputs, std::shared_ptr<const Shared> shared, std::shared_ptr<const Atlas> atlas,
@@ -579,11 +493,7 @@ public:
             bound[page] = recording.Resolve(bindings.pages[page]).GetHandle();
         for (const auto& draw : frame->draws) {
             std::uint32_t textureIndex = draw.texture;
-            if (draw.own && draw.own->exempt) {
-                const auto& views = draw.own->views;
-                const std::size_t view = draw.mip < 0 || views.size() == 1 ? 0 : std::min<std::size_t>(std::size_t(draw.mip) + 1, views.size() - 1);
-                textureIndex = views[view].Index();
-            } else if (draw.own) {
+            if (draw.own) {
                 const std::size_t page = draw.own->page;
                 if (page >= bindings.pages.size() || !Bound(bound[page], *draw.own))
                     continue;
@@ -667,7 +577,6 @@ void Shutdown()
     if (!state.installed)
         return;
     InvalidateTextures();
-    state.made.clear();
     state.sampler = {};
     state.shared = std::make_shared<Shared>();
     state.pages = {};
@@ -682,40 +591,6 @@ void Shutdown()
 bool Installed() { return Backend().installed; }
 
 bool IsOwnTexture(std::uint64_t texture) { return (texture & kOwnTag) != 0; }
-
-std::shared_ptr<Texture> MakeTexture(std::uint32_t width, std::uint32_t height, std::span<const std::span<const std::byte>> levels, const char* name)
-{
-    auto& state = Backend();
-    if (levels.empty())
-        return nullptr;
-    for (std::uint32_t m = 0; m < levels.size(); ++m) {
-        const std::uint32_t levelWidth = std::max(1u, width >> m), levelHeight = std::max(1u, height >> m);
-        if (levels[m].size() < std::size_t(levelWidth) * levelHeight * 4) {
-            Log(LogLevel::Error, std::format("ImGui: {} level {} has {} bytes, not {}", name, m, levels[m].size(), std::size_t(levelWidth) * levelHeight * 4));
-            return nullptr;
-        }
-    }
-    auto texture = CreateTexture(state, width, height, static_cast<std::uint32_t>(levels.size()), name, true);
-    if (!texture)
-        return nullptr;
-    // Uploaded once by the upload pass between its own barriers, then only read: the exempt class, never declared.
-    texture->exempt = true;
-    texture->resource->SetGraphOwnership(Resource::GraphOwnership::ExternalImmutableShaderResource);
-    if (state.host.noteImmutable)
-        state.host.noteImmutable(texture->resource);
-    for (const auto& level : levels)
-        texture->pixels.emplace_back(level.begin(), level.end());
-    state.made.push_back(texture);
-    return texture;
-}
-
-Binding BindingOf(const std::shared_ptr<Texture>& texture, int mip)
-{
-    // An exempt texture is read through its own views; ImGui's are read through the passes' declarations.
-    if (!texture || (texture->exempt && texture->views.empty()))
-        return {};
-    return { kNoIndex, texture, texture, mip };
-}
 
 bool Commit(ImDrawData* drawData, const Target& target, const Resolver& resolve)
 {
@@ -743,11 +618,9 @@ bool Commit(ImDrawData* drawData, const Target& target, const Resolver& resolve)
                 UpdateTexture(state, *texture, pending);
 
     auto frame = std::make_shared<Frame>();
-    // Resolve every texture the draws name first, since the resolver may make textures whose first upload is this frame's.
     struct Resolved {
         std::uint32_t index = kNoIndex;
         const Texture* own = nullptr;
-        int mip = -1;
         int input = -1;
         bool premultiplied = false;
     };
@@ -759,18 +632,20 @@ bool Commit(ImDrawData* drawData, const Target& target, const Resolver& resolve)
             const std::uint64_t id = command.GetTexID();
             if (resolved.contains(id))
                 continue;
-            Binding binding;
+            Resolved& entry = resolved[id];
             if (IsOwnTexture(id)) {
-                if (const auto texture = state.textures.find(id); texture != state.textures.end())
-                    binding = BindingOf(texture->second, -1);
+                if (const auto texture = state.textures.find(id); texture != state.textures.end()) {
+                    entry.own = texture->second.get();
+                    frame->owners.push_back(texture->second);
+                }
             } else if (resolve) {
-                binding = resolve(id);
+                auto binding = resolve(id);
+                entry = { .index = binding.index, .input = binding.input, .premultiplied = binding.premultiplied };
+                if (binding.owner)
+                    frame->owners.push_back(std::move(binding.owner));
             }
-            resolved.emplace(id, Resolved{ binding.index, binding.texture.get(), binding.mip, binding.input, binding.premultiplied });
-            if (binding.owner)
-                frame->owners.push_back(std::move(binding.owner));
         }
-    // The whole contents of the textures not copied yet (MakeTexture's included).
+    // The whole contents of the textures not copied yet.
     StageWholeTextures(state, *drawData, pending);
     // Draws may read only textures already uploaded, or uploaded by this run's pass.
     std::unordered_set<const Texture*> staged;
@@ -853,7 +728,6 @@ bool Commit(ImDrawData* drawData, const Target& target, const Resolver& resolve)
                 continue;
             draw.texture = found->second.index;
             draw.own = found->second.own;
-            draw.mip = found->second.mip;
             draw.input = found->second.input;
             draw.premultiplied = found->second.premultiplied;
             draw.indexCount = command.ElemCount;

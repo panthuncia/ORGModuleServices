@@ -45,7 +45,6 @@ int TestNoHost() {
     CHECK(!imgui::MakeUploadPass());
     CHECK(!imgui::MakePass({}));
     CHECK(!imgui::Commit(nullptr, {}, {}));
-    CHECK(!imgui::BindingOf(nullptr, -1).texture);
     CHECK(errors == 0);
     return 0;
 }
