@@ -51,7 +51,8 @@ struct DrawConstants {
     std::uint32_t samplerIndex;
     float scale[2];
     float translate[2];
-    std::uint32_t padding[2];
+    std::uint32_t premultiplied;
+    std::uint32_t padding;
 };
 static_assert(sizeof(DrawConstants) == 48);
 static_assert(std::is_trivially_copyable_v<DrawConstants>);
@@ -100,6 +101,7 @@ struct Draw {
     const Texture* own = nullptr;      // one of the backend's textures (kept by the frame's owners): exempt, or an atlas page
     int mip = -1;
     int input = -1;  // set: one of the pass's inputs
+    bool premultiplied = false;
     std::uint32_t indexCount = 0;
     std::uint32_t indexOffset = 0;   // bytes
     std::uint32_t vertexOffset = 0;  // bytes
@@ -595,6 +597,7 @@ public:
             constants.vertexOffset = draw.vertexOffset;
             constants.indexOffset = draw.indexOffset;
             constants.textureIndex = textureIndex;
+            constants.premultiplied = draw.premultiplied;
             commands.PushConstants(rhi::ShaderStage::AllGraphics, 0, 0, 0, kConstantWords, reinterpret_cast<const std::uint32_t*>(&constants));
             commands.Draw(draw.indexCount, 1, 0, 0);
         }
@@ -746,6 +749,7 @@ bool Commit(ImDrawData* drawData, const Target& target, const Resolver& resolve)
         const Texture* own = nullptr;
         int mip = -1;
         int input = -1;
+        bool premultiplied = false;
     };
     std::unordered_map<std::uint64_t, Resolved> resolved;
     for (const ImDrawList* list : drawData->CmdLists)
@@ -762,7 +766,7 @@ bool Commit(ImDrawData* drawData, const Target& target, const Resolver& resolve)
             } else if (resolve) {
                 binding = resolve(id);
             }
-            resolved.emplace(id, Resolved{ binding.index, binding.texture.get(), binding.mip, binding.input });
+            resolved.emplace(id, Resolved{ binding.index, binding.texture.get(), binding.mip, binding.input, binding.premultiplied });
             if (binding.owner)
                 frame->owners.push_back(std::move(binding.owner));
         }
@@ -851,6 +855,7 @@ bool Commit(ImDrawData* drawData, const Target& target, const Resolver& resolve)
             draw.own = found->second.own;
             draw.mip = found->second.mip;
             draw.input = found->second.input;
+            draw.premultiplied = found->second.premultiplied;
             draw.indexCount = command.ElemCount;
             draw.indexOffset = static_cast<std::uint32_t>(indexBase + std::uint64_t(globalIndex + command.IdxOffset) * sizeof(ImDrawIdx));
             draw.vertexOffset = static_cast<std::uint32_t>(std::uint64_t(globalVertex + command.VtxOffset) * sizeof(ImDrawVert));

@@ -54,6 +54,7 @@ struct Binding {
     std::shared_ptr<Texture> texture;  // set: one of this backend's textures, read through the passes' declarations
     int mip = -1;                      // with texture: the level, or -1 for the whole chain
     int input = -1;                    // set: one of the textures the draw pass declares (MakePass), and nothing else is
+    bool premultiplied = false;        // its colour is multiplied by its alpha already
 };
 
 // Turns an ImTextureID the backend does not own into a binding; kNoIndex skips the draws that use it.
