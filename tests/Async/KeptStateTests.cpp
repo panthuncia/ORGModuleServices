@@ -446,6 +446,25 @@ void TestConcurrentDisjointWrites() {
     }
 }
 
+void TestWholeShrinks() {
+    org::async::KeptWholeArray<std::uint32_t> whole;
+    whole.BeginBuild(0);
+    whole.Mutable().resize(10000, 3);
+    whole.Resync();
+    // The large storage becomes a spare, as a view holds it.
+    auto large = whole.View();
+    whole.BeginBuild(~0ull);
+    whole.Mutable().resize(100);
+    whole.Mutable().shrink_to_fit();
+    const auto allocations = whole.CopyStats().chunkAllocations;
+    large.Reset();
+    const auto small = whole.View();
+    whole.BeginBuild(~0ull);
+    whole.Set(5, 4);
+    assert(whole.CopyStats().chunkAllocations == allocations + 1 && whole.Get().capacity() < 200);
+    assert((*small.elements)[5] == 3 && whole.Get()[5] == 4 && whole.Size() == 100);
+}
+
 // Views of elements of one's own (not a kept array's) adopt the vector as one chunk; a whole array's views are one chunk too.
 void TestAdoptedAndWhole() {
     auto flat = std::make_shared<std::vector<std::uint32_t>>(std::vector<std::uint32_t>{1, 2, 3, 4, 5});
@@ -531,6 +550,7 @@ int main() {
     TestSpareReuse();
     TestConcurrentDisjointWrites();
     TestAdoptedAndWhole();
+    TestWholeShrinks();
     TestReferenceDrivenSlotRetirement();
     TestPooledHolders<org::async::kKeptChunkBySize>();
     TestPooledHolders<16>();
