@@ -63,6 +63,8 @@ struct VersionedBufferBuildInput {
     // The host's identity of the version (BasicRenderer: its catalog owner, usage and variant), copied to the version and handed
     // to the producer's wrap hook. Opaque to MS.
     std::shared_ptr<const void> tag;
+    // Producer thread, optional: runs once the version is made and before it is frozen. Must not throw.
+    std::function<void(const PublishedBufferVersion& version)> built;
     std::shared_ptr<const PublishedBufferVersion> previous;
     std::shared_ptr<BackingPool> backingPool;  // required
     std::vector<BufferWrite> writes;

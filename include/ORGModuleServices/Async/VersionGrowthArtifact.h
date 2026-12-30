@@ -1,14 +1,14 @@
 #pragma once
 
+#include <ORGModuleServices/Async/ArtifactPosts.h>
 #include <ORGModuleServices/Async/StateGraph.h>
 
-#include <atomic>
 #include <cstdint>
 #include <exception>
 #include <functional>
 #include <memory>
 #include <string>
-#include <vector>
+#include <utility>
 
 namespace org::async {
 
@@ -57,75 +57,20 @@ void RegisterVersionGrowthProducer(StateGraph<Binding>& graph, typename Binding:
     graph.RegisterProducer(kind, std::move(registration));
 }
 
+/** @brief One poster's growths on a graph. */
 template <class Binding>
-class VersionGrowthPosts;
-template <class Binding>
-bool PostVersionGrowth(StateGraph<Binding>& graph, VersionGrowthPosts<Binding>& posts, VersionGrowthWork work);
+using VersionGrowthPosts = ArtifactPosts<Binding>;
 
-/**
- * @brief One poster's growths on a graph: the address ids it hands out and the waits it keeps. One thread posts; it drops the
- * waits that finished at its next post.
- */
+/** @brief Posts a growth (ArtifactPosts::Post). False when the graph refused it: `done` does not run. The posting thread only. */
 template <class Binding>
-class VersionGrowthPosts {
-public:
-    VersionGrowthPosts(typename Binding::ArtifactKind kind, typename Binding::TaskLane doneLane, typename Binding::TaskDomain doneDomain)
-        : m_kind(kind), m_doneLane(doneLane), m_doneDomain(doneDomain) {}
-    VersionGrowthPosts(const VersionGrowthPosts&) = delete;
-    VersionGrowthPosts& operator=(const VersionGrowthPosts&) = delete;
-
-private:
-    template <class B>
-    friend bool PostVersionGrowth(StateGraph<B>& graph, VersionGrowthPosts<B>& posts, VersionGrowthWork work);
-    struct Wait {
-        typename StateGraph<Binding>::ArtifactAwaiter awaiter;
-        std::atomic<bool> finished = false;
-    };
-    typename Binding::ArtifactKind m_kind;
-    typename Binding::TaskLane m_doneLane;
-    typename Binding::TaskDomain m_doneDomain;
-    std::vector<std::shared_ptr<Wait>> m_waits;
-    std::uint64_t m_ids = 0;
-};
-
-/**
- * @brief Posts a growth (lock-free: the request and its wait are posted to the graph's drain), each at an address of its own,
- * released once `done` ran. False when the graph refused it (shutting down): `done` does not run. The posting thread only.
- */
-template <class Binding>
-bool PostVersionGrowth(StateGraph<Binding>& graph, VersionGrowthPosts<Binding>& posts, VersionGrowthWork work) {
-    using Graph = StateGraph<Binding>;
-    using Wait = typename VersionGrowthPosts<Binding>::Wait;
-    std::erase_if(posts.m_waits, [](const auto& wait) { return wait->finished.load(std::memory_order_acquire); });
+bool PostVersionGrowth(StateGraph<Binding>& graph, ArtifactPosts<Binding>& posts, VersionGrowthWork work) {
     auto done = std::move(work.done);
-    const typename Graph::ArtifactKey key{posts.m_kind, ++posts.m_ids, 0};
-    typename Graph::ArtifactIntent intent;
-    intent.key = key;
-    intent.desiredRevision = 1;
-    intent.input = ArtifactPayload::Make(std::make_shared<const VersionGrowthWork>(std::move(work)));
-    intent.requestFingerprint = key.primaryID;  // an input needs one: each growth is its own
-    const auto request = graph.PostRequest(std::move(intent), false);
-    if (!request) return false;
-    auto wait = std::make_shared<Wait>();
-    // The done lane runs exactly one of these, once; the address is released after (nothing else requests it).
-    auto finish = [&graph, key, done, weak = std::weak_ptr<Wait>(wait)](std::shared_ptr<const void> value, std::string error) {
-        done(std::move(value), std::move(error));
-        graph.Release(key);
-        if (const auto held = weak.lock()) held->finished.store(true, std::memory_order_release);
-    };
-    wait->awaiter = graph.AwaitExact(request.Handle(), ArtifactReadiness::GpuReady, posts.m_doneLane, posts.m_doneDomain,
-        [finish](const typename Graph::ArtifactSnapshot& snapshot) {
-            const auto produced = snapshot.payload.template Get<VersionGrowthWork::Produced>();
-            if (produced && produced->ready && produced->ready->Failed())
-                finish(nullptr, produced->ready->Failure());
-            else
-                finish(produced ? produced->value : nullptr, produced ? std::string() : std::string("no version"));
-        },
-        [finish](const typename Graph::ArtifactTermination& termination) {
-            finish(nullptr, termination.error.empty() ? std::string("the growth ended without a version") : termination.error);
+    return posts.Post(graph, ArtifactPayload::Make(std::make_shared<const VersionGrowthWork>(std::move(work))),
+        [done = std::move(done)](const ArtifactPayload& payload, std::string error) {
+            const auto produced = payload.Get<VersionGrowthWork::Produced>();
+            if (!produced && error.empty()) error = "no version";
+            done(produced ? produced->value : nullptr, std::move(error));
         });
-    posts.m_waits.push_back(std::move(wait));
-    return true;
 }
 
 } // namespace org::async

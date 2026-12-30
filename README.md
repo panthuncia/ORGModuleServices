@@ -18,7 +18,7 @@ Provided services:
   a recording binds through `ProgramEnvironment` (`Programs/ProgramBuild.h`).
 - Staged graph builds off the owner thread (`StagedBuilds`): rebuild requests are built on a scheduler lane and staged at frame boundaries, and staged sets attach as one. Extensions defer work to a build's staging, attach or failure (`BuildContext.h`). Immutable build inputs with a serial, and which one is built and which attached (`BuildInputs.h`).
 - Header-only async primitives: serialized task pumps, leased immutable array slots, and a bounded single-producer/single-consumer publication exchange.
-- Header-only containers in `Async/`: a latest-wins mailbox for any number of producers (`LatestSlot`), one that puts values nobody took together in order (`JoiningSlot`), the hand-over of three slots reused in place between one writer and one reader (`TripleSlots`), a lossless single-producer log with several consumer cursors (`PublicationLog`), generational slot tables freed after their last reference (`SlotTable`), counted sets of the keys in use that tell which came and went (`CountedSet`), the newest value of a shared_ptr that any thread publishes and reads with no lock (`PublishedValue`, over `PinnedVersions.h`), pooled snapshots that readers hold and the owner brings up to date by replay, with spare catch-ups on a worker (`ReplayPool`), and kept arrays: copy-on-write chunked arrays with change journals, so each mirroring buffer is sent only what it lacks (`KeptState.h`).
+- Header-only containers in `Async/`: a latest-wins mailbox for any number of producers (`LatestSlot`), one that puts values nobody took together in order (`JoiningSlot`), a gate that opens once and runs what waits for it (`OnceGate`), the hand-over of three slots reused in place between one writer and one reader (`TripleSlots`), a lossless single-producer log with several consumer cursors (`PublicationLog`), generational slot tables freed after their last reference (`SlotTable`), counted sets of the keys in use that tell which came and went (`CountedSet`), the newest value of a shared_ptr that any thread publishes and reads with no lock (`PublishedValue`, over `PinnedVersions.h`), pooled snapshots that readers hold and the owner brings up to date by replay, with spare catch-ups on a worker (`ReplayPool`), and kept arrays: copy-on-write chunked arrays with change journals, so each mirroring buffer is sent only what it lacks (`KeptState.h`).
 - A host frame clock with the host's slot count (`Async/FrameClock.h`), a starvation rule for work asked for with no new input (`Async/StarvationWatch.h`), and a violation policy that makes rule violations fatal or counted (`ViolationPolicy.h`).
 - Ownership-based deferred reclamation (`RetirementChain.h`): batches return once every publication that may name them is gone, and `Retired<T>` hands the last drop of a publication to another thread. It queues through OpenRenderGraph's `EventQueue`.
 - GPU passes in `Passes/` with their shaders in `shaders/`: prefix sum, sort scatter, a min or max HZB (FidelityFX SPD), UAV clears, mip generation and multisample resolve. `shaders/FullscreenVS.hlsl` is the fullscreen-triangle vertex shader (`RasterProgram::kFullscreenVertexShader`).
@@ -314,6 +314,8 @@ per-frame payloads, and growable-set growth uses it too; BasicRenderer uses it t
 - **`BackingLease`**: copyable (each copy counts); the last one released, on any thread, returns the backing lock-free through a
   Treiber return stack the acquirer drains. `Bind(safeAt)` (any thread, max-merged): not reused before the clock reaches `safeAt`,
   so a frame binds the point that retires with it and the backing stays immutable for the GPU after the last lease goes.
+- **`PublishedWords.h`**: a structured buffer of words published whole when they change, each version in a pooled backing of its own.
+  `Publish(uploads, words)` returns the version to hold and its SRV index. Several may share a pool.
 - **`GraphHostBackings.h`**: default pool hooks for a graph host (`GraphHostBackingHooks`: allocate without an ECS entity, retire on
   the host's cleanup lane) and the pool defaults `PerFrameSpares(framesInFlight)`, `PerFrameCopies(asked, framesInFlight)` and
   `BackingShrinkPolicy(BackingShrink)`.
@@ -332,6 +334,8 @@ per-frame payloads, and growable-set growth uses it too; BasicRenderer uses it t
   runs `BuildVersionedBuffer` as graph work (modelled on `RegisterVersionGrowthProducer`): ready with its uploads, suspended
   (`Capacity`) until the pool's availability wakes the graph. Hooks: `decorate` (seeds `hostState` before the version is frozen)
   and `wrap` (the artifact payload; BasicRenderer: a `RendererStateFragmentArtifact`).
+- **`Async/ArtifactPosts.h`**: one poster's requests that are each made once, at an address of their own. `PostVersionGrowth` and
+  `PostVersionedBuffer` post through it.
 - **`Async/VersionedBufferPosts.h`**: `PostVersionedBuffer` posts one version of that producer (lock-free, without a `wrap` hook) at
   an address of its own, and runs the poster's `done` on its lane at GPU readiness with the version or why there is none.
 - **`Async/WindowGates.h`**: a resource's window made as graph work, a newer revision replacing an unstarted one, and gates that run a
