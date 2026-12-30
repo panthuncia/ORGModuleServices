@@ -37,7 +37,7 @@ namespace org::services {
  * The host adds its own steps through Hooks: logging, fatal errors, timing readouts and its work around the Present call.
  * Pacing presents queued on another thread stays the host's: it waits on Timeline() for PaceValue().
  *
- * One thread at a time: the host serializes every call (its present lock). Lost() may be read from any thread.
+ * One thread at a time: the host serializes every call (its present lock). Lost(), MarkLost() and NoteOutputChanged() are for any thread.
  */
 class Presenter {
 public:
@@ -158,8 +158,13 @@ public:
     /** @brief Whether the window can show anything: not minimized and with a client area. */
     bool WindowDrawable() const;
 
-    /** @brief Whether HDR10 (ST.2084) can be shown: the output takes it and the source is 10-bit (the copy is bit for bit). */
-    bool Hdr10Usable(bool tenBitSource);
+    /**
+     * @brief Whether HDR10 (ST.2084) can be shown: the output takes it and the format is 10-bit (the copy is bit for bit). Read when the
+     * swap chain is made and when the output changed. False once the output refused HDR10, even if it still offers it, until it changes.
+     */
+    bool TakesHdr10() const noexcept { return m_takesHdr10; }
+    /** @brief The window is on another monitor, or a display's mode changed: TakesHdr10 follows with the next call. Any thread. */
+    void NoteOutputChanged() noexcept { m_outputChanged.store(true, std::memory_order_release); }
 
     /** @brief Stops presenting for good. Any thread. */
     void MarkLost() noexcept { m_lost.store(true, std::memory_order_relaxed); }
@@ -167,7 +172,7 @@ public:
 
     /** @brief Null after a Replace that dropped the old swap chain and could not make the new one yet. */
     rhi::SwapchainPtr& Swapchain() noexcept { return m_swapchain; }
-    /** @brief How often the swap chain was resized, remade or replaced: a change means that the output may have changed too. */
+    /** @brief How often the swap chain was resized, remade or replaced. */
     uint64_t Remakes() const noexcept { return m_remakes; }
     /** @brief The swap chain's size and image count as last made. */
     uint32_t Width() const noexcept { return m_width; }
@@ -193,6 +198,9 @@ private:
     void EndTimer(rhi::CommandList& list, uint32_t slot);
     void ReadTimer(uint32_t slot);
     Outcome Recreate();
+    Outcome Remake(uint32_t bufferCount, uint32_t width, uint32_t height);
+    Outcome Make(const rhi::SwapchainDesc& desc, std::optional<bool> layerVsync, const std::function<void()>& tornDown, rhi::Result* created);
+    Outcome ReadOutput(Outcome outcome);
     Outcome NotMade(rhi::Result result, rhi::SwapchainColorSpace colorSpace) const;
     Outcome Show(Resource* source, std::shared_ptr<const void> keepAlive, uint32_t width, uint32_t height, bool vsync);
     Outcome Copy(Resource& source, std::shared_ptr<const void> keepAlive, uint32_t width, uint32_t height, uint32_t slot, rhi::ResourceHandle target, bool vsync);
@@ -209,6 +217,12 @@ private:
     // The next present remakes the swap chain (a mode change, a failed Present, a resize deferred for the window).
     bool m_recreate = false;
     uint64_t m_remakes = 0;
+    bool m_takesHdr10 = false;
+    // The output refused HDR10 although it may still offer it. Without this a host would switch back and forth.
+    bool m_hdr10Refused = false;
+    // m_remakes when the output was last read: with new images it may be another one.
+    uint64_t m_outputReadAt = 0;
+    std::atomic<bool> m_outputChanged = true;
     std::atomic<bool> m_lost = false;
     rhi::TimelinePtr m_timeline;
     uint64_t m_presentValue = 0;

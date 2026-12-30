@@ -51,6 +51,7 @@ std::unique_ptr<Presenter> Presenter::Create(Desc desc) {
         return nullptr;
     }
     if (presenter->m_desc.timeCopies) presenter->MakeTimer();
+    (void)presenter->ReadOutput(Outcome::Done);
     return presenter;
 }
 
@@ -128,11 +129,28 @@ bool Presenter::WindowDrawable() const {
 #endif
 }
 
-bool Presenter::Hdr10Usable(bool tenBitSource) {
-    return m_swapchain && m_swapchain->IsColorSpaceSupported(rhi::SwapchainColorSpace::Hdr10St2084) && tenBitSource;
+// Brings TakesHdr10 up to date after a call that ended with `outcome`, which it returns.
+Presenter::Outcome Presenter::ReadOutput(Outcome outcome) {
+    if (outcome == Outcome::ColorSpaceLost) {
+        m_hdr10Refused = true;
+        m_takesHdr10 = false;
+        return outcome;
+    }
+    if (!m_swapchain || !WindowDrawable()) return outcome;
+    const bool changed = m_outputChanged.exchange(false, std::memory_order_acq_rel);
+    if (!changed && m_remakes == m_outputReadAt) return outcome;
+    m_outputReadAt = m_remakes;
+    constexpr auto kHdr10 = rhi::SwapchainColorSpace::Hdr10St2084;
+    if (changed || m_swapchain->ColorSpace() == kHdr10) m_hdr10Refused = false;
+    m_takesHdr10 = !m_hdr10Refused && m_format == rhi::Format::R10G10B10A2_UNorm && m_swapchain->IsColorSpaceSupported(kHdr10);
+    return outcome;
 }
 
 Presenter::Outcome Presenter::Resize(uint32_t bufferCount, uint32_t width, uint32_t height) {
+    return ReadOutput(Remake(bufferCount, width, height));
+}
+
+Presenter::Outcome Presenter::Remake(uint32_t bufferCount, uint32_t width, uint32_t height) {
     BT_ZONE_SCOPE("OMS.Present.Resize");
     if (Lost()) return Outcome::Lost;
     m_bufferCount = bufferCount;
@@ -167,7 +185,7 @@ Presenter::Outcome Presenter::Resize(uint32_t bufferCount, uint32_t width, uint3
 Presenter::Outcome Presenter::Recreate() {
     uint32_t width = m_width, height = m_height;
     (void)ClientSize(m_desc.window, width, height);
-    return Resize(m_bufferCount, width, height);
+    return Remake(m_bufferCount, width, height);
 }
 
 // What a create or a resize that failed with `result` means for the host.
@@ -195,6 +213,10 @@ Presenter::Outcome Presenter::NotMade(rhi::Result result, rhi::SwapchainColorSpa
 }
 
 Presenter::Outcome Presenter::Replace(const rhi::SwapchainDesc& desc, std::optional<bool> layerVsync, const std::function<void()>& tornDown, rhi::Result* created) {
+    return ReadOutput(Make(desc, layerVsync, tornDown, created));
+}
+
+Presenter::Outcome Presenter::Make(const rhi::SwapchainDesc& desc, std::optional<bool> layerVsync, const std::function<void()>& tornDown, rhi::Result* created) {
     if (Lost()) return Outcome::Lost;
     // Asked before the old swap chain goes: a minimized Vulkan window can have no new one.
     if (!WindowDrawable()) {
@@ -238,7 +260,7 @@ Presenter::Outcome Presenter::Present(Resource* source, std::shared_ptr<const vo
     if (Lost()) return Outcome::Lost;
     const Outcome outcome = Show(source, std::move(keepAlive), width, height, vsync);
     if (outcome != Outcome::Done) Hold();
-    return outcome;
+    return ReadOutput(outcome);
 }
 
 void Presenter::Hold() {
