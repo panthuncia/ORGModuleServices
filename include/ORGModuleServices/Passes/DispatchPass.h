@@ -21,6 +21,9 @@ namespace org::services {
 
 // A compute pass that is one dispatch, described instead of written as a class: which declared view goes in which root
 // constant, and what a run dispatches. Constants is the shader's constant block at b0, a plain struct of 32-bit words.
+//
+// Use it when the kernel, the constants or the group counts come from the graph's preparation. Use PassList.h when a host has
+// them only when it writes a run's values, or wants several passes described together.
 
 // The constants that take a declared view's bindless index.
 template<class Constants>

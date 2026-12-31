@@ -40,6 +40,7 @@ add_library(ORGModuleServices STATIC
     src/JournaledBufferSet.cpp
     src/Passes/GenerateMipsPass.cpp
     src/Passes/HzbPass.cpp
+    src/Passes/LatchCopyPass.cpp
     src/Passes/PrefixSumPass.cpp
     src/Passes/ResolveMultisamplePass.cpp
     src/Passes/UavClearPass.cpp
@@ -405,15 +406,18 @@ if(TARGET ORGShaderSlots AND ORG_MODULE_SERVICES_DXC_INCLUDE_DIR)
 endif()
 
 # ORGModuleServices::Host (Host/): the services a graph host application builds on, reached through HostHooks: published graph
-# resources, the image registry, build requests kept to the adoption point, GPU work outside the graphs and per-Present GPU
-# timings. ORG and std only.
+# resources, the image registry, build requests kept to the adoption point, GPU work outside the graphs, per-Present GPU timings,
+# samplers and views outside the graphs, and passes made from descriptions (Passes/PassList.h). ORG and std only.
 add_library(ORGModuleHost STATIC
     src/Host/BuildRequests.cpp
     src/Host/ExternalWork.cpp
     src/Host/HostHooks.cpp
     src/Host/ImageRegistry.cpp
     src/Host/PresentTimings.cpp
-    src/Host/PublishedGraphResources.cpp)
+    src/Host/PublishedGraphResources.cpp
+    src/Passes/ListedPasses.cpp
+    src/Passes/PassList.cpp
+    src/Passes/PassResource.cpp)
 add_library(ORGModuleServices::Host ALIAS ORGModuleHost)
 set_target_properties(ORGModuleHost PROPERTIES EXPORT_NAME Host)
 target_compile_features(ORGModuleHost PUBLIC cxx_std_20)
@@ -425,6 +429,20 @@ if(ORG_MODULE_SERVICES_BUILD_TESTS)
     target_link_libraries(ORGHostTests PRIVATE ORGModuleServices::Host)
     target_compile_options(ORGHostTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
     add_test(NAME ORGHostTests COMMAND ORGHostTests)
+    if(WIN32)
+        # Passes made from descriptions: what a list refuses, where it puts constants and gate entries, and a pass of several
+        # dispatches in a graph host, on WARP (D3D12). Exit code 77: the last part was skipped (no DXC, or no shader model 6.6).
+        add_executable(ORGPassListTests tests/Passes/PassListTests.cpp)
+        target_link_libraries(ORGPassListTests PRIVATE ORGModuleServices::Host d3d12 dxgi)
+        target_include_directories(ORGPassListTests PRIVATE "${OpenRenderGraph_SOURCE_DIR}/tests")
+        target_compile_definitions(ORGPassListTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
+            ORG_SERVICES_TEST_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/Passes")
+        if(MSVC)
+            target_compile_options(ORGPassListTests PRIVATE /utf-8)
+        endif()
+        add_test(NAME ORGPassListTests COMMAND ORGPassListTests)
+        set_tests_properties(ORGPassListTests PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    endif()
 endif()
 
 install(TARGETS ORGModuleServices ORGShaderStore EXPORT ORGModuleServicesTargets
