@@ -411,6 +411,7 @@ endif()
 add_library(ORGModuleHost STATIC
     src/Host/BuildRequests.cpp
     src/Host/ExternalWork.cpp
+    src/Host/HostDescriptors.cpp
     src/Host/HostHooks.cpp
     src/Host/ImageRegistry.cpp
     src/Host/PresentTimings.cpp
