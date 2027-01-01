@@ -184,7 +184,8 @@ pass of the effects those presets run lowers and compiles with DXC.
 
 ## Not supported
 
-- Encrypted (`KIEFX`) presets: only FX11 reads their compiled `fx_5_0` binary.
+- Encrypted (`KIEFX`) presets. An encrypted file never gives out its source, only the effect compiled to D3D11 bytecode
+  (DXBC). Running it would take a translation from that bytecode to SPIR-V, and this library translates from source only.
 - Geometry, hull, domain and compute shaders, stream output, UAVs, `shared` variables and effect pools, `interface`, MSAA
   textures: parsed and reported.
 - Arrays of textures and samplers, and `string` arguments: reported by the lowering or by DXC.
