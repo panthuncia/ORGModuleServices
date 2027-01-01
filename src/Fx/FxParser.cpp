@@ -551,6 +551,7 @@ public:
         while (!AtEnd()) {
             ParseGlobal();
         }
+        KeepUnsetStages();
         ResolveEntries();
         BuildChains();
         ComputeLayouts();
@@ -2411,6 +2412,19 @@ private:
 
     // Post-processing
 
+    /** @brief A pass draws with the vertex and pixel shader of the pass before it where it sets none: FX11 leaves such a stage as it is. */
+    void KeepUnsetStages() {
+        for (auto& t : fx.techniques) {
+            for (std::size_t p = 1; p < t.passes.size(); ++p) {
+                for (const auto stage : { Stage::Vertex, Stage::Pixel }) {
+                    if (auto& b = t.passes[p].shaders[static_cast<std::size_t>(stage)]; !b.set) {
+                        b = t.passes[p - 1].shaders[static_cast<std::size_t>(stage)];
+                    }
+                }
+            }
+        }
+    }
+
     void ResolveEntries() {
         for (auto& t : fx.techniques) {
             for (auto& p : t.passes) {
@@ -2625,7 +2639,7 @@ private:
                     }
                 }
                 if (!p.shaders[static_cast<std::size_t>(Stage::Vertex)].set || !p.shaders[static_cast<std::size_t>(Stage::Pixel)].set) {
-                    Diag(Severity::Warning, p.line, std::format("technique '{}' pass '{}' does not set both a vertex and a pixel shader", t.name, p.name));
+                    Diag(Severity::Warning, p.line, std::format("technique '{}' pass '{}' has no vertex or no pixel shader, its own or an earlier pass's", t.name, p.name));
                 }
             }
         }

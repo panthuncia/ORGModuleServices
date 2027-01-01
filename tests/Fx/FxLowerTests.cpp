@@ -324,7 +324,28 @@ RasterizerState Raster { ScissorEnable = FALSE; };
 
 }  // namespace
 
+void TestUnsetStages() {
+    const auto text = kCommon + "technique11 T { pass P { SetVertexShader(V); SetPixelShader(Y[0]); } pass Q { SetPixelShader(Y[1]); } pass R { SetVertexShader(V); } }"
+                                "technique11 U { pass P { SetPixelShader(Y[0]); } }";
+    const auto desc = fx::Parse(text);
+    CHECK(FirstError(desc.diagnostics).empty());
+    const auto effect = fx::LowerEffect(text, desc);
+    const auto texture = [&](std::uint32_t a_pass) {
+        const auto& arguments = Pixel(desc.techniques[0].passes[a_pass]).arguments;
+        return arguments.empty() ? std::string() : arguments[0].text;
+    };
+    CHECK(texture(1) == "TB");
+    CHECK(texture(2) == "TB");
+    for (std::uint32_t p = 0; p < 3; ++p) {
+        CHECK(fx::LowerPass(effect, desc, 0, p).ok);
+        CHECK(fx::LayoutPass(effect, desc, 0, p, {}).ok);
+    }
+    // Nothing set a vertex shader before it.
+    CHECK(!fx::LowerPass(effect, desc, 1, 0).ok);
+}
+
 int main() {
+    TestUnsetStages();
     TestIndices();
     TestInitializers();
     TestDefaultArguments();

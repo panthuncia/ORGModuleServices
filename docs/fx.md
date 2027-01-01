@@ -64,6 +64,8 @@ After parsing, the model gains:
 
 - **Technique chains**, by ENB's rule: a technique whose name is a base name plus digits joins the base's chain when the
   base came first; a named fxgroup is one chain.
+- **Unset stages**: a pass that sets no vertex or pixel shader gets the one of the pass before it in its technique, which FX11 leaves
+  bound. A first pass needs both; what an earlier technique or the host bound does not count.
 - **Entry resolution**: each pass stage resolves its entry by name and argument count among overloads and maps the arguments
   onto the `uniform` parameters; mismatches are diagnostics.
 - **Constant buffer layout**: FXC's packing (16-byte rows, no straddling, arrays and structs start rows) for `$Globals` and
