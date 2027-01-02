@@ -1,7 +1,6 @@
 #include <ORGModuleServices/Memory/SlabRanges.h>
 
 #include <algorithm>
-#include <iterator>
 #include <stdexcept>
 #include <utility>
 
@@ -15,6 +14,14 @@ SlabPool::Desc OneGroup(SlabPool::Desc a_desc, std::uint32_t a_unitBytes) {
     a_desc.drainBelow = 0.0f;
     a_desc.reopens = false;
     return a_desc;
+}
+
+// Space comes in slabs, each as free units, so there is none past a top to grow into.
+constexpr std::uint32_t kTop = org::buffers::kNoRange;
+
+void AddFree(org::buffers::FreeRuns& a_free, std::uint32_t a_first, std::uint32_t a_units) {
+    std::uint32_t top = kTop;
+    if (!org::buffers::ReturnRange(a_free, top, a_first, a_units, org::buffers::TopShrink::Keep)) throw std::logic_error("SlabRanges: a range was freed twice");
 }
 }  // namespace
 
@@ -33,25 +40,22 @@ SlabRanges::SlabRanges(SlabPool::Desc a_desc, std::uint32_t a_unitBytes, std::sh
     , m_open(m_pool.SlabCount()) {}
 
 std::optional<std::uint32_t> SlabRanges::Allocate(std::uint32_t a_units) {
-    for (auto it = m_free.begin(); it != m_free.end(); ++it) {
-        if (it->second < a_units) continue;
-        const std::uint32_t first = it->first;
-        const std::uint32_t left = it->second - a_units;
-        m_free.erase(it);
-        if (left != 0) m_free[first + a_units] = left;
-        m_used += a_units;
-        Count(first, a_units, true);
-        return first;
+    std::uint32_t top = kTop;
+    const std::uint32_t first = org::buffers::AllocateRange(m_free, top, a_units, 0);
+    if (first == org::buffers::kNoRange) {
+        m_missing = std::max(m_missing, a_units);
+        return {};
     }
-    m_missing = std::max(m_missing, a_units);
-    return {};
+    m_used += a_units;
+    Count(first, a_units, true);
+    return first;
 }
 
 void SlabRanges::Free(std::uint32_t a_first, std::uint32_t a_units) {
     if (a_units == 0) return;
+    AddFree(m_free, a_first, a_units);
     m_used -= a_units;
     Count(a_first, a_units, false);
-    AddFree(a_first, a_units);
 }
 
 bool SlabRanges::Update(std::uint64_t a_tick) {
@@ -70,36 +74,14 @@ bool SlabRanges::Update(std::uint64_t a_tick) {
         m_open[slab] = open;
         const std::uint32_t first = slab * m_unitsPerSlab;
         if (open) {
-            AddFree(first, m_unitsPerSlab);
+            AddFree(m_free, first, m_unitsPerSlab);
             arrived = true;
             continue;
         }
-        // It closed, so it was empty: all of it is within one free range.
-        const auto range = std::prev(m_free.upper_bound(first));
-        const std::uint32_t before = first - range->first;
-        const std::uint32_t after = range->second - before - m_unitsPerSlab;
-        if (before != 0) range->second = before;
-        else m_free.erase(range);
-        if (after != 0) m_free[first + m_unitsPerSlab] = after;
+        // It closed, so it was empty: all of it is free.
+        if (!org::buffers::TakeRange(m_free, first, m_unitsPerSlab)) throw std::logic_error("SlabRanges: a slab closed that holds ranges");
     }
     return arrived;
-}
-
-void SlabRanges::AddFree(std::uint32_t a_first, std::uint32_t a_units) {
-    auto next = m_free.lower_bound(a_first);
-    if (next != m_free.begin()) {
-        const auto previous = std::prev(next);
-        if (previous->first + previous->second == a_first) {
-            a_first = previous->first;
-            a_units += previous->second;
-            m_free.erase(previous);
-        }
-    }
-    if (next != m_free.end() && a_first + a_units == next->first) {
-        a_units += next->second;
-        m_free.erase(next);
-    }
-    m_free[a_first] = a_units;
 }
 
 void SlabRanges::Count(std::uint32_t a_first, std::uint32_t a_units, bool a_taken) {

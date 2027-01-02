@@ -70,4 +70,27 @@ inline bool ReturnRange(FreeRuns& a_free, std::uint32_t& a_top, std::uint32_t a_
     return true;
 }
 
+// Takes a given range out of the free runs, for a host that gives the space behind it away. False, changing nothing, unless all of
+// it is free. A zero count returns true and changes nothing.
+inline bool TakeRange(FreeRuns& a_free, std::uint32_t a_first, std::uint32_t a_count)
+{
+    if (!a_count)
+        return true;
+    auto run = a_free.upper_bound(a_first);
+    if (run == a_free.begin())
+        return false;
+    --run;
+    const std::uint32_t before = a_first - run->first;
+    if (run->second < before || run->second - before < a_count)
+        return false;
+    const std::uint32_t after = run->second - before - a_count;
+    if (after)
+        a_free.emplace_hint(std::next(run), a_first + a_count, after);
+    if (before)
+        run->second = before;
+    else
+        a_free.erase(run);
+    return true;
+}
+
 }  // namespace org::buffers

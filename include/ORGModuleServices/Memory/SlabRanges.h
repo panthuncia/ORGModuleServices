@@ -1,12 +1,12 @@
 #pragma once
 
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
+#include <ORGModuleServices/Buffers/RangeAllocator.h>
 #include <ORGModuleServices/Memory/SlabPool.h>
 
 namespace org::services::memory {
@@ -43,15 +43,14 @@ public:
     std::optional<std::string> Report(double a_seconds) { return m_pool.Report(std::uint64_t{ m_used } * m_unitBytes, 0, a_seconds); }
 
 private:
-    void AddFree(std::uint32_t a_first, std::uint32_t a_units);
     void Count(std::uint32_t a_first, std::uint32_t a_units, bool a_taken);
 
     std::uint32_t m_unitBytes;
     std::uint32_t m_unitsPerSlab;
     SlabPool m_pool;
-    std::map<std::uint32_t, std::uint32_t> m_free;  // first -> count, joined
-    std::vector<std::uint32_t> m_live;              // per slab
-    std::vector<bool> m_open;                       // per slab: its units are in m_free or taken
+    org::buffers::FreeRuns m_free;      // in slabs with memory
+    std::vector<std::uint32_t> m_live;  // per slab
+    std::vector<bool> m_open;           // per slab: its units are in m_free or taken
     std::uint32_t m_used = 0;
     std::uint32_t m_missing = 0;  // units of the largest range that found no place since the last Update
 };

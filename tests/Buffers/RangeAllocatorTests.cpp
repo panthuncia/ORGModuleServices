@@ -30,6 +30,15 @@ int main() {
     // A run that joins one after it.
     assert(AllocateRange(kept, end, 5) == 0);
     assert(ReturnRange(kept, end, 3, 2, TopShrink::Keep) && ReturnRange(kept, end, 0, 3, TopShrink::Keep) && kept.size() == 1 && kept.at(0) == 5);
+
+    // A given range out of the free ones: inside a run, at both ends of one, and a whole one.
+    FreeRuns runs{ { 10, 10 }, { 30, 5 } };
+    assert(TakeRange(runs, 13, 4) && runs == (FreeRuns{ { 10, 3 }, { 17, 3 }, { 30, 5 } }));
+    assert(TakeRange(runs, 10, 1) && TakeRange(runs, 19, 1) && runs == (FreeRuns{ { 11, 2 }, { 17, 2 }, { 30, 5 } }));
+    assert(TakeRange(runs, 30, 5) && runs == (FreeRuns{ { 11, 2 }, { 17, 2 } }));
+    // Not free, or not all of it.
+    assert(!TakeRange(runs, 5, 1) && !TakeRange(runs, 12, 2) && !TakeRange(runs, 13, 1) && !TakeRange(runs, 30, 1) && TakeRange(runs, 0, 0));
+    assert(runs == (FreeRuns{ { 11, 2 }, { 17, 2 } }));
     std::puts("range allocator: ok");
     return 0;
 }
