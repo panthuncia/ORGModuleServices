@@ -161,7 +161,7 @@ void Ranges() {
     std::mt19937 random(11);
     std::uint64_t tick = 0;
     std::uint32_t used = 0, refused = 0, most = 0;
-    const auto next = [&] { ranges.Update(++tick, false), Settle(ranges.Buffer()); };
+    const auto next = [&] { ranges.Update(++tick), Settle(ranges.Buffer()); };
     CHECK(!ranges.Allocate(5) && ranges.Buffer().Figures().mappedBytes == 0);
     // Fills up, breathes, then empties.
     for (std::uint32_t step = 0; step < 6000; ++step) {

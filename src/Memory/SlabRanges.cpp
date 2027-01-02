@@ -54,15 +54,15 @@ void SlabRanges::Free(std::uint32_t a_first, std::uint32_t a_units) {
     AddFree(a_first, a_units);
 }
 
-bool SlabRanges::Update(std::uint64_t a_tick, bool a_memoryShort) {
+bool SlabRanges::Update(std::uint64_t a_tick) {
     // A range found no place although the free ones may add up to it: then a whole slab more than those.
     const std::uint64_t capacity = m_pool.Figures(0).capacity;
     const std::uint64_t free = capacity > m_used ? capacity - m_used : 0;
     const std::uint64_t ahead = m_used != 0 ? m_unitsPerSlab / 4 : 0;
     const std::uint64_t room = m_missing != 0 ? std::max(free + 1, ahead) : ahead;
     m_missing = 0;
-    // The CPU's own counts are never old.
-    m_pool.Update({ &room, 1 }, a_tick, a_tick, a_memoryShort);
+    // The CPU's own counts are never old. Never short of memory: the pool would then close a slab that holds ranges, which can't move.
+    m_pool.Update({ &room, 1 }, a_tick, a_tick, false);
     bool arrived = false;
     for (std::uint32_t slab = 0; slab < m_pool.SlabCount(); ++slab) {
         const bool open = m_pool.StateOf(slab) == SlabPool::State::Open;

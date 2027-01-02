@@ -16,7 +16,7 @@ namespace org::services::memory {
  *
  * Ranges are in units of the owner's. Allocate takes the lowest place with memory. When there is none it has more slabs asked for, and
  * the owner tries again in a later frame. A quarter of a slab is kept free ahead of demand. A slab that holds nothing goes back when
- * the others have that. Nothing is ever moved, so slabs only go when their owner frees what is in them.
+ * the others have that. Nothing is ever moved, so slabs only go when their owner frees what is in them, also when memory is short.
  *
  * One thread at a time calls it. Update's cost follows the slabs, the others' the free ranges.
  */
@@ -32,7 +32,7 @@ public:
     /** @brief The owner calls it once no frame reads the range any more. */
     void Free(std::uint32_t a_first, std::uint32_t a_units);
     /** @brief Once per frame. @return Whether memory arrived. */
-    bool Update(std::uint64_t a_tick, bool a_memoryShort);
+    bool Update(std::uint64_t a_tick);
 
     /** @brief The longest range that is sure to find a place: a slab. */
     std::uint32_t MostUnits() const { return m_unitsPerSlab; }
