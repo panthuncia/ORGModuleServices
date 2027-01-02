@@ -169,8 +169,8 @@ void Order() {
     }
     CHECK(texturesGave);
     CHECK(world.Idle(2.0) == 0);
-    // Then what is left goes to the textures: in the end 92 % of 4,000 less 3,500 in use.
-    CHECK(world.texturesHeld > 150 * kMiB && world.texturesHeld < 200 * kMiB);
+    // Then what is left goes to the textures: in the end 4,000 less the reserve of 384 (BudgetTarget::Reserve) and 3,500 in use.
+    CHECK(world.texturesHeld > 90 * kMiB && world.texturesHeld < 136 * kMiB);
 }
 
 // A little too much: one step is enough and no second follows while the caches are still at it, however slow they are.
@@ -275,6 +275,7 @@ void Registrations() {
 
 // When memory counts as short, and how fast the age follows. The target is 92 %, the aim 90 %.
 void Shortness() {
+    constexpr std::uint64_t kMiB = 10ull << 20;  // a budget of 10,000 MiB: on a small one the reserve is the lower limit
     const auto update = [](memory::MemoryShares& shares, std::uint64_t mib, double seconds) { shares.Update(mib * kMiB, 1000 * kMiB, seconds); return shares.Short(); };
     memory::BudgetTarget target;
     target.SetPercent(memory::BudgetTarget::kHighestPercent);

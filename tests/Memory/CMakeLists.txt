@@ -36,3 +36,16 @@ if(TARGET OpenRenderGraph)
     target_compile_options(ORGSlabPoolTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
     add_test(NAME ORGSlabPoolTests COMMAND ORGSlabPoolTests)
 endif()
+
+# When empty allocator blocks go, against an allocator made up in the test (CPU only: BlockTrim's source, and nothing of OpenRenderGraph is linked).
+if(TARGET OpenRenderGraph)
+    add_executable(ORGBlockTrimTests BlockTrimTests.cpp "${_memory_root}/src/Memory/BlockTrim.cpp" "${_memory_root}/src/Memory/BudgetTarget.cpp")
+    target_compile_features(ORGBlockTrimTests PRIVATE cxx_std_20)
+    target_include_directories(ORGBlockTrimTests PRIVATE "${_memory_root}/include" $<TARGET_PROPERTY:OpenRenderGraph,INTERFACE_INCLUDE_DIRECTORIES>
+        $<TARGET_PROPERTY:BasicRHI,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_compile_definitions(ORGBlockTrimTests PRIVATE $<TARGET_PROPERTY:OpenRenderGraph,INTERFACE_COMPILE_DEFINITIONS>
+        $<TARGET_PROPERTY:BasicRHI,INTERFACE_COMPILE_DEFINITIONS>)
+    target_link_libraries(ORGBlockTrimTests PRIVATE ${OPENRENDERGRAPH_SPDLOG_TARGET})
+    target_compile_options(ORGBlockTrimTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+    add_test(NAME ORGBlockTrimTests COMMAND ORGBlockTrimTests)
+endif()
