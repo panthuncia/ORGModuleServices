@@ -26,8 +26,8 @@ struct BackingHome;
 /**
  * @brief The GPU's progress as a host retires it: a monotonic point (a host frame number, a renderer frame count) that only moves
  * forward. Every point at or below Completed() has retired: nothing the GPU does any more reads what a lease bound at such a point
- * guarded. Replaces BasicRenderer's process-global NotifyVersionedGpuBufferFrameRetirement: one clock per host (CS: one for DCLF,
- * advanced from the graph host's completed-frame callback; BasicRenderer: one per renderer).
+ * guarded. Replaces BasicRenderer's process-global NotifyVersionedGpuBufferFrameRetirement: one clock per host (a graph
+ * host's: a point is its SubmissionsMade, and its retired callback advances the clock; BasicRenderer: one per renderer).
  *
  * Lock-free: Advance publishes the point atomically and runs the waiters it reached, popped from a Treiber stack. Any thread.
  * Held by shared_ptr (pools and leases keep it).

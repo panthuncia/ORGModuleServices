@@ -16,19 +16,23 @@ Provided services:
   the shader compiler into live pipeline slots, and `ProgramService`, which builds them several at once on a scheduler
   and gates on them without waiting. The host gives the shader root, the backend, its defines and the pipeline version
   a recording binds through `ProgramEnvironment` (`Programs/ProgramBuild.h`).
-- Staged graph builds off the owner thread (`StagedBuilds`): rebuild requests are built on a scheduler lane, attached or staged at frame boundaries, and staged sets attach as one. Extensions defer work to a build's staging, attach or failure (`BuildContext.h`). Immutable build inputs with a serial, and which one is built and which attached (`BuildInputs.h`).
+- Staged graph builds off the owner thread (`StagedBuilds`): rebuild requests are built on a scheduler lane and staged at frame boundaries, and staged sets attach as one. Extensions defer work to a build's staging, attach or failure (`BuildContext.h`). Immutable build inputs with a serial, and which one is built and which attached (`BuildInputs.h`).
 - Header-only async primitives: serialized task pumps, leased immutable array slots, and a bounded single-producer/single-consumer publication exchange.
-- Header-only containers in `Async/`: a latest-wins mailbox for any number of producers (`LatestSlot`), a lossless single-producer log with several consumer cursors (`PublicationLog`), generational slot tables freed after their last reference (`SlotTable`), the newest value of a shared_ptr that any thread publishes and reads with no lock (`PublishedValue`, over `PinnedVersions.h`), pooled snapshots that readers hold and the owner brings up to date by replay, with spare catch-ups on a worker (`ReplayPool`), and kept arrays: copy-on-write chunked arrays with change journals, so each mirroring buffer is sent only what it lacks (`KeptState.h`).
+- Header-only containers in `Async/`: a latest-wins mailbox for any number of producers (`LatestSlot`), a gate that opens once and runs what waits for it (`OnceGate`), the hand-over of three slots reused in place between one writer and one reader (`TripleSlots`), a lossless single-producer log with several consumer cursors (`PublicationLog`), generational slot tables freed after their last reference (`SlotTable`), counted sets of the keys in use that tell which came and went (`CountedSet`), the newest value of a shared_ptr that any thread publishes and reads with no lock (`PublishedValue`, over `PinnedVersions.h`), pooled snapshots that readers hold and the owner brings up to date by replay, with spare catch-ups on a worker (`ReplayPool`), and kept arrays: copy-on-write chunked arrays with change journals, so each mirroring buffer is sent only what it lacks (`KeptState.h`).
 - A host frame clock with the host's slot count (`Async/FrameClock.h`), a starvation rule for work asked for with no new input (`Async/StarvationWatch.h`), and a violation policy that makes rule violations fatal or counted (`ViolationPolicy.h`).
 - Ownership-based deferred reclamation (`RetirementChain.h`): batches return once every publication that may name them is gone, and `Retired<T>` hands the last drop of a publication to another thread. It queues through OpenRenderGraph's `EventQueue`.
 - GPU passes in `Passes/` with their shaders in `shaders/`: prefix sum, sort scatter, a min or max HZB (FidelityFX SPD), UAV clears, mip generation and multisample resolve. `shaders/FullscreenVS.hlsl` is the fullscreen-triangle vertex shader (`RasterProgram::kFullscreenVertexShader`).
+- Compute passes that are one dispatch, described instead of written as a class (`Passes/DispatchPass.h`): which declared view goes in which root constant, and per run the kernel, the constants, and the group counts or their place in the latch region. Tests: `tests/Passes/DispatchPassTests.cpp`.
+- Passes made from descriptions (`Passes/PassList.h`, in `ORGModuleServices::Host`): fullscreen draws, dispatches, texture copies, clears, and custom passes from three lambdas. A pass lists its push block entry by entry (`Bind`), which is also what it declares. Its `prepare` (`Passes/PassRuns.h`) decides in each run whether it works, and with which constants and group counts. The list owns the latch and the run gate that carry them, so recordings are kept. `Finish` gives the host the passes, the resources to register and one function to call per run; `PassListHost` is what it needs from the host. Use `Passes/DispatchPass.h` for a dispatch whose kernel or constants come from the graph's preparation. Tests: `tests/Passes/PassListTests.cpp`.
+- A copy of latched values into buffers (`Passes/LatchCopyPass.h`), and compile-time checks that a constants struct has the same layout in C++ and HLSL (`Passes/ConstantLayout.h`; `Packed` needs a compiler with structured binding packs).
 - Bucketed GPU-culled draws (`Passes/BucketPlan.h`, `Passes/BucketedDraws.h`): slots grouped into buckets by pipeline, sticky power-of-two ranges, and one counted indirect draw per bucket. A view's cull shape as plain data (`Cpu/CullShape.h`) and its sphere tests in `shaders/ViewCull.hlsli` (planes, projected frustum, sphere, paraboloid, least projected size). Tests: `tests/Passes/BucketsTests.cpp`.
 - The FX compiler (`Fx/`, target `ORGModuleServices::Fx`, [docs/fx.md](docs/fx.md)): parses FX11-style `.fx` effects, keeps their uniform values as FXC lays them out (`Values`), and lowers each pass to HLSL for BasicRHI's bindless ABI. Needs the host's tree-sitter runtime and a tree-sitter-hlsl checkout; `ORG_MODULE_SERVICES_FX=OFF` leaves it out. Tests: `tests/Fx`.
 - FlickerScope's CPU half (`FlickerScope/`, target `ORGModuleServices::FlickerScope`, [docs/flicker-scope.md](docs/flicker-scope.md)): the gates that turn a detect pass's flagged cells into flicker events, and a worker that writes each instance's events, crops and summary. std only; `ORG_MODULE_SERVICES_FLICKER_SCOPE=OFF` leaves it out. Tests: `tests/FlickerScope`.
 - A video memory budget (`Memory/`, [docs/memory-budget.md](docs/memory-budget.md)): one target every consumer of the budget reads, with hysteresis (`BudgetTarget`), a trim that gives OpenRenderGraph's allocator's empty blocks back while use is over it (`BlockTrim`), the rules for a cache whose memory comes and goes in slabs (`SlabDrain`, `SlabPool`, `SlabRanges`), and the device's heaps and live allocations by owner (`DeviceHeaps`). Tests: `tests/Memory`.
 - A present tail (`Presenter.h`): copies a graph resource into the swap chain's current image through an external client and presents it, with present slots on a timeline, D3D12's frame latency wait, mode-change and device-lost handling, HDR10 selection and an optional GPU timer around the copy. The host's own steps go in as hooks.
+- The keys earlier sessions used, kept in a text file, so a host can build what it will need at its start (`KeyList.h`). Tests: `tests/Services`.
 - Pipeline cache saves while the process runs (`PipelineCacheSaver.h`, [docs/pipeline-cache-saver.md](docs/pipeline-cache-saver.md)): BasicRHI's on-disk cache, saved when pipelines stop coming, during long bursts and on request. Tests: `tests/Services`.
-- Graph host services (`Host/`, target `ORGModuleServices::Host`), reached through the host application's `HostHooks` (its graph host, render owner, fatal and log): resources published to every epoch's graph (`PublishedGraphResources`), one live graph resource per image (`ImageRegistry`), build requests kept to the frame's adoption point (`BuildRequests`), external work submitted in order behind the queued epochs (`InOrderSubmit`) and GPU timings per Present (`PresentTimings`). Tests: `tests/Host`.
+- Graph host services (`Host/`, target `ORGModuleServices::Host`), reached through the host application's `HostHooks` (its graph host, render owner, fatal and log): resources published to every epoch's graph (`PublishedGraphResources`), one live graph resource per image (`ImageRegistry`), build requests kept to the frame's adoption point (`BuildRequests`), GPU work outside the graphs, submitted now or in order behind the queued epochs (`ExternalWork`), samplers and shader resource views made outside a graph (`HostDescriptors`) and GPU timings per Present (`PresentTimings`). Tests: `tests/Host`.
 - Texel encoding for textures born with a value (`TexelEncoding.h`), and buffer chains that build a host's per-publication buffers as `VersionedBufferBuild` versions (`BufferChains.h`).
 - Shared graph contracts: classified scheduler dispatch/cancellation, immutable artifact payloads and leases, readiness milestones, backend-opaque GPU submission prerequisites, and host-defined artifact policy.
 - Host-kind-parameterized artifact identities, exact dependency recipes, snapshots and typed handles; validated host-provided scheduler queue layouts.
@@ -208,7 +212,8 @@ state-graph work -> the next sealed set. A recording made against a sealed set b
   mode. `LatchRegistration` is an `org::LatchBlock` with its frame slots and a policy. The handle is valid at once.
 - **Build and Seal** (the producer's alone, one thread). `Begin()` takes in registrations and a settled batch; the `Build` collects
   requirements: `Require(handle, units)` (max-merged), `RequireNewer(handle, serial)` (a relayout at the same size) and
-  `Require(latch, bytes, layoutKey)`, with `Units`, `Asked` and `Serial` to read what the set holds. `Seal(build)` names the newest
+  `Require(latch, bytes, layoutKey)`, with `Units`, `Asked` and `Serial` to read what the set holds, and `BytesAfter` for a buffer
+  sized from others (what they hold once this build's growth is ready). `Seal(build)` names the newest
   ready versions when they meet every requirement; while nothing changed it returns the very same `NamedVersions` (shared pointer,
   `Serial()` and `RevisionFragment`), so recordings stay reused. Otherwise it posts one batch for every unmet buffer through the
   hooks' `post` and is pending until the batch settles (the hooks' `wake`). A requirement it cannot meet is never sealed: no caps,
@@ -226,8 +231,8 @@ state-graph work -> the next sealed set. A recording made against a sealed set b
   version it did not fill is written whole (or from the Capture stamp), then recorded. No adoption callback resets anything.
 - **With the graph.** `Async/VersionGrowthArtifact.h`: `RegisterVersionGrowthProducer` registers the host's version-growth artifact
   kind; `PostVersionGrowth` posts a batch (lock-free) as an exact request whose producer makes the versions and queues their fills on
-  the dedicated uploader (`GrowVersions`), ready once those copies completed. A sealed set's `RevisionFragment` goes in a
-  `RevisionAssembler` slot, so a revision's recordings require exactly the set they were made against.
+  the dedicated uploader (`GrowVersions`), ready once those copies completed. A revision's recordings belong to exactly the sealed set they were
+  made against.
 - **Pooled versions.** Growth allocates from a `BackingPool` (below): `GrowableRegistration::pool`, else the set's
   `GrowableBufferSetHooks::pool` (Register throws when both are null: no fresh buffers). `VersionedBufferGrowth` leases a backing of
   the policy's class (`BufferExtent::CapacityClassFor`, made like the registration's buffer through `BackingRequest::like`), wraps it
@@ -284,8 +289,9 @@ per-frame payloads, and growable-set growth uses it too; BasicRenderer uses it t
 
 - **`RetirementClock`** (`BackingPool.h`; shared_ptr, lock-free, any thread): a host's monotonic completed point (a host frame, a
   renderer frame count). `Advance(completed)` publishes it atomically and runs the waiters it reached (a Treiber stack);
-  `Completed()`, `Reached(point)`; `Subscribe(point, wake)` is a one-shot wake. One clock per host (advanced, for example, from the
-  graph host's completed-frame callback; BasicRenderer: one per renderer). It replaces BasicRenderer's process-global
+  `Completed()`, `Reached(point)`; `Subscribe(point, wake)` is a one-shot wake. One clock per host. With a graph host, a point is its
+  `SubmissionsMade()` and the retired callback advances the clock. Its frame numbers don't serve: an async epoch's ticket is
+  numbered when prepared, not when submitted. BasicRenderer has one clock per renderer. It replaces BasicRenderer's process-global
   `NotifyVersionedGpuBufferFrameRetirement`.
 - **`Backing`**: fixed `buffer`, `generation`, `capacityClass`, `byteCapacity`, `address`, `srvIndex`, `stride`, flags and
   compatibility; atomics `contentEpoch` (the write position its contents hold; 0: nothing), `safeAt`, `leases`, `retired`,
@@ -313,14 +319,8 @@ per-frame payloads, and growable-set growth uses it too; BasicRenderer uses it t
 - **`BackingLease`**: copyable (each copy counts); the last one released, on any thread, returns the backing lock-free through a
   Treiber return stack the acquirer drains. `Bind(safeAt)` (any thread, max-merged): not reused before the clock reaches `safeAt`,
   so a frame binds the point that retires with it and the backing stays immutable for the GPU after the last lease goes.
-- **`RetirementJoin`** (`RetirementJoin.h`; std and ORG's `EventQueue` only): one `RetirementClock` over two sources, a graph
-  host's submissions and a CPU pipeline's frame timeline, read through a `Source` interface. `SubmittedPoint()` (submitting thread)
-  notes a point that counts both; it retires once both passed it. The host calls `NoteGraphSubmissionsRetired` (its retired
-  callback), `NoteCpuFrameOpened`/`NoteCpuFrameSignalled`/`SealCpuFrames` (the CPU frames) and `Poll` (any thread, one run at a
-  time, nobody waits). Before the first CPU frame the points are the host's submission counts.
-- **`GraphHostRetirement`** (`GraphHostRetirement.h`): the join with a graph host as its source (`GraphHostAccess`, a callback that
-  returns the host or null), the host's chosen CPU frame timeline (`SetCpuFrameTimeline`), and the GPU points behind the points:
-  `SubmittedGpuPoint`, `SealedGpuPoint` and `Sealed(point)`.
+- **`PublishedWords.h`**: a structured buffer of words published whole when they change, each version in a pooled backing of its own.
+  `Publish(uploads, words)` returns the version to hold and its SRV index. Several may share a pool.
 - **`GraphHostBackings.h`**: default pool hooks for a graph host (`GraphHostBackingHooks`: allocate without an ECS entity, retire on
   the host's cleanup lane) and the pool defaults `PerFrameSpares(framesInFlight)`, `PerFrameCopies(asked, framesInFlight)` and
   `BackingShrinkPolicy(BackingShrink)`.
@@ -339,6 +339,8 @@ per-frame payloads, and growable-set growth uses it too; BasicRenderer uses it t
   runs `BuildVersionedBuffer` as graph work (modelled on `RegisterVersionGrowthProducer`): ready with its uploads, suspended
   (`Capacity`) until the pool's availability wakes the graph. Hooks: `decorate` (seeds `hostState` before the version is frozen)
   and `wrap` (the artifact payload; BasicRenderer: a `RendererStateFragmentArtifact`).
+- **`Async/ArtifactPosts.h`**: one poster's requests that are each made once, at an address of their own. `PostVersionGrowth` and
+  `PostVersionedBuffer` post through it.
 - **`Async/VersionedBufferPosts.h`**: `PostVersionedBuffer` posts one version of that producer (lock-free, without a `wrap` hook) at
   an address of its own, and runs the poster's `done` on its lane at GPU readiness with the version or why there is none.
 - **`Async/WindowGates.h`**: a resource's window made as graph work, a newer revision replacing an unstarted one, and gates that run a
@@ -350,7 +352,7 @@ per-frame payloads, and growable-set growth uses it too; BasicRenderer uses it t
   handles read from the descriptor heap (`ORG_BINDLESS`). Its C++ side is OpenRenderGraph's `Render/ShaderBindings.h`.
 
 The buffer tests are in `tests/Buffers`. `ORGBufferPoolTests` needs only these headers (the clock and pool, and the public
-headers' self-containment). `ORGRetirementTests` (the join, the recording pools and the pool defaults) also needs
+headers' self-containment). `ORGRetirementTests` (the recording pools and the pool defaults) also needs
 OpenRenderGraph's header-only `EventQueue.h` (`ORG_RETIREMENT_TEST_ORG_INCLUDE`). `ORGBufferBuildTests` (`BuildVersionedBuffer` through a recording upload service) also needs
 OpenRenderGraph's third-party headers (e.g. a host's vcpkg tree) and the Vulkan SDK; it is skipped without them.
 

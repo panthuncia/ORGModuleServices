@@ -48,6 +48,8 @@ std::string UndeclaredOutput(const std::string& source) {
     for (int i = 0; i != 8; ++i) {
         const auto name = "OrgFxOut" + std::to_string(i);
         if (source.find(name + " = ") != std::string::npos && source.find(name + " : ") == std::string::npos) return name;
+        const auto reg = "OrgFxReg" + std::to_string(i);
+        if (source.find(reg + ".") != std::string::npos && source.find(reg + " : ") == std::string::npos) return reg;
     }
     return {};
 }

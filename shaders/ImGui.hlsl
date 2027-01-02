@@ -13,7 +13,8 @@ cbuffer DrawConstants : register(b0)
 	uint SamplerIndex;   // SamplerState: linear, clamped, the top mip only
 	float2 Scale;        // ImGui's display rectangle to clip space
 	float2 Translate;
-	uint2 Padding;
+	uint Premultiplied;  // 1: the texture's colour is multiplied by its alpha already
+	uint Padding;
 }
 
 // ImDrawVert: float2 pos, float2 uv, uint col (RGBA8, red in the low byte).
@@ -47,5 +48,9 @@ float4 PSMain(VSOutput input) : SV_Target0
 {
 	Texture2D<float4> texture = ResourceDescriptorHeap[TextureIndex];
 	SamplerState linearClamp = SamplerDescriptorHeap[SamplerIndex];
-	return input.Colour * texture.Sample(linearClamp, input.TexCoord);
+	float4 colour = texture.Sample(linearClamp, input.TexCoord);
+	// The pipeline blends with the source's alpha.
+	if (Premultiplied)
+		colour.rgb = colour.a > 0.0f ? saturate(colour.rgb / colour.a) : 0.0f;
+	return input.Colour * colour;
 }

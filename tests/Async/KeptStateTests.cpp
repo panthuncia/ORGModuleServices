@@ -1,3 +1,4 @@
+#include <ORGModuleServices/Async/CountedSet.h>
 #include <ORGModuleServices/Async/KeptState.h>
 #include <ORGModuleServices/Async/SlotTable.h>
 
@@ -445,6 +446,25 @@ void TestConcurrentDisjointWrites() {
     }
 }
 
+void TestWholeShrinks() {
+    org::async::KeptWholeArray<std::uint32_t> whole;
+    whole.BeginBuild(0);
+    whole.Mutable().resize(10000, 3);
+    whole.Resync();
+    // The large storage becomes a spare, as a view holds it.
+    auto large = whole.View();
+    whole.BeginBuild(~0ull);
+    whole.Mutable().resize(100);
+    whole.Mutable().shrink_to_fit();
+    const auto allocations = whole.CopyStats().chunkAllocations;
+    large.Reset();
+    const auto small = whole.View();
+    whole.BeginBuild(~0ull);
+    whole.Set(5, 4);
+    assert(whole.CopyStats().chunkAllocations == allocations + 1 && whole.Get().capacity() < 200);
+    assert((*small.elements)[5] == 3 && whole.Get()[5] == 4 && whole.Size() == 100);
+}
+
 // Views of elements of one's own (not a kept array's) adopt the vector as one chunk; a whole array's views are one chunk too.
 void TestAdoptedAndWhole() {
     auto flat = std::make_shared<std::vector<std::uint32_t>>(std::vector<std::uint32_t>{1, 2, 3, 4, 5});
@@ -471,9 +491,55 @@ void TestAdoptedAndWhole() {
     assert(&(*view.elements)[0] != whole.Get().data() && (*view.elements)[9999] == 3 && whole.Get()[9999] == 4);
     assert(whole.CopyStats().bytesCopied == 10000 * sizeof(std::uint32_t));
 }
+
+void TestCountedSet() {
+    org::async::CountedSet<int> set;
+    using Changes = std::set<std::pair<int, bool>>;
+    const auto take = [&] {
+        Changes changes;
+        const bool any = set.Take([&](int a_key, bool a_present) { assert(changes.emplace(a_key, a_present).second); });
+        assert(any == !changes.empty());
+        return changes;
+    };
+    const auto keys = [&] {
+        std::set<int> present;
+        set.ForEach([&](int a_key) { assert(present.insert(a_key).second); });
+        return present;
+    };
+    set.Add(1);
+    set.Add(1);
+    set.Add(2);
+    assert((take() == Changes{{1, true}, {2, true}}) && (keys() == std::set<int>{1, 2}));
+    // A key stays while anyone names it.
+    set.Release(1);
+    assert(take().empty() && (keys() == std::set<int>{1, 2}));
+    set.Release(1);
+    set.Release(7);  // never added
+    assert((take() == Changes{{1, false}}) && (keys() == std::set<int>{2}));
+    // Between two takes only the difference counts.
+    set.Release(2);
+    set.Add(2);
+    set.Add(3);
+    set.Release(3);
+    assert(take().empty() && (keys() == std::set<int>{2}));
+    set.ReleaseAll();
+    set.Add(4);
+    set.Add(2);
+    assert((take() == Changes{{4, true}}) && (keys() == std::set<int>{2, 4}));
+    set.ReleaseAll();
+    assert((take() == Changes{{2, false}, {4, false}}) && keys().empty());
+    // After a reset the same keys come anew.
+    set.Add(5);
+    assert((take() == Changes{{5, true}}));
+    set.Reset();
+    assert(take().empty() && keys().empty());
+    set.Add(5);
+    assert((take() == Changes{{5, true}}));
+}
 }  // namespace
 
 int main() {
+    TestCountedSet();
     TestUploadedEpochs<org::async::kKeptChunkBySize>();
     TestUploadedEpochs<kSmallChunk>();
     TestUploadedEpochs<org::async::kKeptWhole>();
@@ -484,6 +550,7 @@ int main() {
     TestSpareReuse();
     TestConcurrentDisjointWrites();
     TestAdoptedAndWhole();
+    TestWholeShrinks();
     TestReferenceDrivenSlotRetirement();
     TestPooledHolders<org::async::kKeptChunkBySize>();
     TestPooledHolders<16>();

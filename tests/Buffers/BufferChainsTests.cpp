@@ -58,7 +58,6 @@ struct Source final : BufferChainSource {
 
 struct Posted {
     VersionedBufferBuildInput input;
-    BufferChainBuilt built;
     BufferChainDone done;
 };
 
@@ -85,9 +84,9 @@ struct Harness {
             hooks.telemetry = std::move(telemetry);
             return BackingPool::Create(std::move(hooks), clock, {.name = chain ? "tailed" : "plain"});
         };
-        desc.post = [this](VersionedBufferBuildInput input, BufferChainBuilt built, BufferChainDone done) {
+        desc.post = [this](VersionedBufferBuildInput input, BufferChainDone done) {
             if (!accept) return false;
-            posted.push_back({std::move(input), std::move(built), std::move(done)});
+            posted.push_back({std::move(input), std::move(done)});
             return true;
         };
         desc.wake = [this] { ++wakes; };
@@ -116,7 +115,7 @@ struct Harness {
         version->elementCount = build.input.elementCount;
         version->lease = std::move(lease);
         version->uploadedBytes = bytes;
-        build.built(*version);
+        build.input.built(*version);
         build.done(version, {});
         return version;
     }

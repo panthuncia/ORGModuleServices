@@ -90,14 +90,6 @@ std::pair<uint64_t, uint64_t> PipelinePins::PinsNow(org::GraphHost& host, uint32
     return { attached, staged };
 }
 
-uint64_t PipelinePins::BuildPin(org::GraphHost& host, uint32_t epoch, uint64_t build) {
-    if (build != 0 && build == host.StagedGeneration(epoch))
-        return PinsNow(host, epoch).second;
-    if (build == host.BuildGeneration(epoch))
-        return PinsNow(host, epoch).first;
-    return 0;
-}
-
 bool PipelinePins::EveryEpochAt(org::GraphHost& host, uint64_t generation, std::string& why) {
     for (size_t i = 0; i < host.GraphCount(); ++i) {
         const auto epoch = host.EpochAt(i);

@@ -9,11 +9,13 @@
 // global's offset and size with the shader's reflection. A mismatch counts as an error.
 //
 // With --dxc it also lowers every pass (FxLower.h) and compiles both wrappers with that dxc.exe, with the flags a runtime uses
-// (BasicRHI's SPIR-V ABI, -HV 2018). Sources go to --out (default: a folder in %TEMP%), so a failure can be read.
+// (BasicRHI's SPIR-V ABI, -HV 2018), to SPIR-V and to DXIL. Both listings must be free of undefined values that code computes
+// with: DXC makes one, without a message, where FXC had a zero. Sources and listings go to --out (default: a folder in %TEMP%),
+// so a failure can be read. --no-rewrite leaves the text as the preset has it, to compare.
 //
 // With --fx5 it also compiles each file with FXC's fx_5_0 profile, FX11's own parser: a file it refuses counts as an error.
 //
-// Usage: fx-parse-check [-v] [--fx5] [--dxc <dxc.exe>] [--out <folder>] [--expect-rewrites <n>] <preset folder or .fx file>...
+// Usage: fx-parse-check [-v] [--fx5] [--dxc <dxc.exe>] [--out <folder>] [--expect-rewrites <n>] [--no-rewrite] <preset folder or .fx file>...
 //   A folder is scanned for *.fx (not recursively). -v lists every global, technique and pass.
 //   Exit code 0 when every readable file parsed (and, with --dxc, lowered and compiled) without errors, 1 otherwise.
 //
@@ -37,6 +39,8 @@
 #include <format>
 #include <fstream>
 #include <map>
+#include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -249,12 +253,14 @@ struct Totals {
     std::size_t lowered = 0;
     std::size_t compiled = 0;
     std::size_t compileFailures = 0;
+    std::size_t undefined = 0;  // stages whose code computes with an undefined value
     std::size_t rewrites = 0;
 };
 
 struct Options {
     bool verbose = false;
     bool fx5 = false;  // --fx5: FXC must accept the file as an effect
+    bool rewrite = true;  // --no-rewrite: compile the preset's own text
     std::filesystem::path dxc;
     std::filesystem::path out;
     int expectRewrites = -1;  // --expect-rewrites: fail unless the DXC rewrites over every file total this
@@ -289,6 +295,47 @@ int Run(const std::string& a_command, std::string& a_output) {
         a_output += buffer;
     }
     return _pclose(pipe);
+}
+
+/**
+ * @brief The first line of a DXC listing that computes with an undefined value, or nothing. DXIL also writes undef for an
+ * operand an operation does not have (a 2D sample's third coordinate), so only operations whose operands are all values count.
+ * SPIR-V also fills the lanes of a vector nobody reads with an undefined value, so building a vector from one does not count
+ * there. The DXIL listing has no vectors: it shows the case where such a lane is read.
+ */
+std::string UndefinedUse(const std::filesystem::path& a_listing, bool a_spirv) {
+    static constexpr std::string_view kValueCalls[] = { "@dx.op.storeOutput", "@dx.op.unary", "@dx.op.binary", "@dx.op.tertiary", "@dx.op.dot", "@dx.op.isSpecialFloat" };
+    static constexpr std::string_view kVectorBuilding[] = { " OpCompositeConstruct ", " OpCompositeInsert ", " OpVectorShuffle " };
+    std::ifstream file(a_listing);
+    std::set<std::string> undefined;  // SPIR-V ids
+    for (std::string line; std::getline(file, line);) {
+        if (a_spirv) {
+            std::istringstream words(line);
+            std::string first, word;
+            words >> first;
+            if (line.find("OpUndef") != std::string::npos) {
+                undefined.insert(first);
+                continue;
+            }
+            if (first == "OpName" || std::ranges::any_of(kVectorBuilding, [&](std::string_view name) { return line.find(name) != std::string::npos; })) {
+                continue;
+            }
+            while (words >> word) {
+                if (undefined.contains(word)) {
+                    return line;
+                }
+            }
+            continue;
+        }
+        const auto undef = line.find("undef");
+        if (undef == std::string::npos || !line.starts_with("  ") || line.find(" = insertvalue ") != std::string::npos) {
+            continue;
+        }
+        if (line.find("call ") == std::string::npos || std::ranges::any_of(kValueCalls, [&](std::string_view name) { return line.find(name) != std::string::npos; })) {
+            return line;
+        }
+    }
+    return {};
 }
 
 /** @brief Lowers every pass and compiles its wrappers with DXC. @return Whether every pass compiled. */
@@ -328,13 +375,20 @@ bool LowerAndCompile(const Fx::EffectDesc& a_fx, const std::string& a_text, cons
             const auto source = folder / std::format("{}_{}.hlsl", technique.name.empty() ? std::format("technique{}", t) : technique.name, p);
             std::ofstream(source, std::ios::binary) << pass.source;
             bool ok = true;
-            for (const auto& [target, entry] : { std::pair{ "vs_6_6", Fx::kVertexEntry }, std::pair{ "ps_6_6", Fx::kPixelEntry } }) {
-                const auto spv = source.string() + "." + target + ".spv";
-                const auto command = std::format(
-                    "\"{}\" -spirv -fvk-use-dx-layout -fvk-use-dx-position-w -fspv-target-env=vulkan1.3 -fvk-bind-resource-heap 1000000 0 "
-                    "-fvk-bind-sampler-heap 1000001 0 -fvk-bind-counter-heap 1000002 0 -fspv-use-unknown-image-format -HV 2018 "
-                    "-DBASICRHI_SHADER_API_VULKAN=1 -DCS_ORG_BINDLESS=1 -T {} -E {} -Fo \"{}\" \"{}\"",
-                    a_options.dxc.string(), target, entry, spv, source.string());
+            struct Stage {
+                const char* target;
+                const char* entry;
+                bool spirv;
+            };
+            static constexpr Stage kStages[] = { { "vs_6_6", Fx::kVertexEntry, true }, { "ps_6_6", Fx::kPixelEntry, true }, { "vs_6_6", Fx::kVertexEntry, false },
+                { "ps_6_6", Fx::kPixelEntry, false } };
+            for (const auto& [target, entry, spirv] : kStages) {
+                const auto listing = source.string() + "." + target + (spirv ? ".spvasm" : ".dxil.txt");
+                const auto command = std::format("\"{}\" {} -HV 2018 -DCS_ORG_BINDLESS=1 -T {} -E {} -Fc \"{}\" \"{}\"", a_options.dxc.string(),
+                    spirv ? "-spirv -fvk-use-dx-layout -fvk-use-dx-position-w -fspv-target-env=vulkan1.3 -fvk-bind-resource-heap 1000000 0 "
+                            "-fvk-bind-sampler-heap 1000001 0 -fvk-bind-counter-heap 1000002 0 -fspv-use-unknown-image-format -DBASICRHI_SHADER_API_VULKAN=1" :
+                            "",
+                    target, entry, listing, source.string());
                 std::string output;
                 if (Run(command, output) != 0) {
                     ok = false;
@@ -355,6 +409,11 @@ bool LowerAndCompile(const Fx::EffectDesc& a_fx, const std::string& a_text, cons
                         source.string().c_str());
                 } else {
                     ++a_totals.compiled;
+                    if (const auto use = UndefinedUse(listing, spirv); !use.empty()) {
+                        ok = false;
+                        ++a_totals.undefined;
+                        std::printf("   undefined value in %s %s/%u: %s\n     listing: %s\n", target, technique.name.c_str(), p, use.c_str(), listing.c_str());
+                    }
                 }
             }
             done[hash] = ok;
@@ -418,11 +477,12 @@ void Report(const std::filesystem::path& a_file, const Options& a_options, Total
     }
 
     // As ORGFxRuntime: the DXC rewrites run before the parse, and FXC's layout check below reads the rewritten text.
-    auto rewrite = Fx::RewriteForDxc(text);
+    auto rewrite = a_options.rewrite ? Fx::RewriteForDxc(text) : Fx::DxcRewrite{ .text = text };
     text = std::move(rewrite.text);
     a_totals.rewrites += rewrite.Count();
     if (rewrite.Count() || !rewrite.diagnostics.empty()) {
-        std::printf("   DXC rewrites: %u local-class method(s), %u initializer(s)\n", rewrite.capturesRewritten, rewrite.initializersRewritten);
+        std::printf("   DXC rewrites: %u local-class method(s), %u initializer(s), %u value(s) started at zero\n", rewrite.capturesRewritten, rewrite.initializersRewritten,
+            rewrite.valuesZeroed);
     }
     for (const auto& d : rewrite.diagnostics) {
         std::printf("     rewrite (line %u): %s\n", d.line, d.message.c_str());
@@ -567,6 +627,10 @@ int main(int a_argc, char** a_argv) {
             options.fx5 = true;
             continue;
         }
+        if (arg == "--no-rewrite") {
+            options.rewrite = false;
+            continue;
+        }
         if (arg == "--expect-rewrites" && i + 1 < a_argc) {
             options.expectRewrites = std::atoi(a_argv[++i]);
             continue;
@@ -591,7 +655,7 @@ int main(int a_argc, char** a_argv) {
         }
     }
     if (files.empty()) {
-        std::printf("usage: fx-parse-check [-v] [--fx5] [--dxc <dxc.exe>] [--out <folder>] [--expect-rewrites <n>] <preset folder or .fx file>...\n");
+        std::printf("usage: fx-parse-check [-v] [--fx5] [--dxc <dxc.exe>] [--out <folder>] [--expect-rewrites <n>] [--no-rewrite] <preset folder or .fx file>...\n");
         return 2;
     }
     if (!options.dxc.empty() && options.out.empty()) {
@@ -605,7 +669,8 @@ int main(int a_argc, char** a_argv) {
         totals.files, totals.clean, totals.failed, totals.encrypted, totals.techniques, totals.passes, totals.resolvedStages, totals.stages, totals.uiVariables, totals.errors, totals.warnings,
         totals.layoutMismatches);
     if (!options.dxc.empty()) {
-        std::printf("Lowering: %zu pass(es) lowered, %zu stage(s) compiled by DXC, %zu unique source(s) failed. Sources in %s\n", totals.lowered, totals.compiled, totals.compileFailures,
+        std::printf("Lowering: %zu pass(es) lowered, %zu stage(s) compiled by DXC, %zu unique source(s) failed, %zu stage(s) with undefined values. Sources in %s\n", totals.lowered, totals.compiled,
+            totals.compileFailures, totals.undefined,
             options.out.string().c_str());
     }
     std::printf("DXC rewrites: %zu\n", totals.rewrites);

@@ -899,6 +899,8 @@ public:
             elements = std::make_shared<std::vector<T>>(*elements);
             return *elements;
         }
+        // An array that shrank gives back the storage of its larger copies.
+        std::erase_if(spare, [&](const auto& a_spare) { return a_spare.use_count() == 1 && a_spare->capacity() / 2 > elements->size(); });
         // Reuse storage only after every view released it, and copy the whole array so a build never writes an outstanding view.
         std::shared_ptr<std::vector<T>> next;
         for (auto it = spare.begin(); it != spare.end(); ++it) {

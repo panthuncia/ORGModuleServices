@@ -1,10 +1,12 @@
 // The program service without a device: slots, the setup join, Collect's gating and failures, fixed handles, and the
 // environment's defines and fingerprints.
+#include <ORGModuleServices/Async/TbbScheduler.h>
 #include <ORGModuleServices/Programs/ProgramBuild.h>
 #include <ORGModuleServices/Programs/ProgramService.h>
 
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstddef>
 #include <filesystem>
 #include <memory>
@@ -62,7 +64,7 @@ void TestSlots() {
     auto failing = service.Queue("failing", [&]() -> std::shared_ptr<const void> { ++ran; return nullptr; }, false);
     assert(service.Pending());
     service.JoinSetup("the test");
-    assert(ran.load() == 3 && !service.Pending());
+    assert(ran.load() == 3 && !service.Pending() && service.PendingCount() == 0);
     assert(gating->collected && quiet->collected && !failing->collected);
     assert(errors.size() == 1 && errors[0].find("failing could not be built") == 0);
     const org::services::FixedProgram<int> fixed(gating);
@@ -75,15 +77,41 @@ void TestSlots() {
     // A gating build holds Collect false until it is done.
     std::atomic_bool release{ false };
     auto held = service.Queue("held", [&] { while (!release.load()) std::this_thread::yield(); return Value(3); }, true);
-    assert(!service.Collect());
+    assert(!service.Collect() && service.PendingCount() == 1);
     release = true;
     held->done.wait(false);
+    assert(service.PendingCount() == 0);
     assert(service.Collect() && held->collected);
     // After Stop the pool refuses, which is reported once.
     service.Stop();
     auto refused = service.Queue("refused", [] { return Value(4); }, true);
     assert(refused->done.load() && errors.size() == 3 && errors[2].find("refused the build of refused") != std::string::npos);
-    assert(service.Collect() && errors.size() == 3);
+    assert(service.Collect() && errors.size() == 3 && service.PendingCount() == 0);
+}
+
+// A build that Stop drops from the queue no longer counts.
+void TestStopDropsQueued() {
+    org::async::TbbScheduler scheduler({ .workers = 1 });
+    ProgramService service({ .scheduler = &scheduler, .laneName = "stopped programs" });
+    std::atomic_bool started{ false }, release{ false };
+    std::vector<std::shared_ptr<org::services::ProgramSlot>> slots;
+    for (int i = 0; i < 8; ++i)
+        slots.push_back(service.Queue("held", [&] {
+            started = true;
+            while (!release.load())
+                std::this_thread::yield();
+            return Value(1);
+        }, false));
+    while (!started.load())
+        std::this_thread::yield();
+    std::jthread releaser([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        release = true;
+    });
+    service.Stop();
+    for (const auto& slot : slots)
+        assert(slot->done.load());
+    assert(service.PendingCount() == 0);
 }
 
 } // namespace
@@ -91,4 +119,5 @@ void TestSlots() {
 int main() {
     TestEnvironment();
     TestSlots();
+    TestStopDropsQueued();
 }

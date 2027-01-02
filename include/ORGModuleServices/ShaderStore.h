@@ -153,6 +153,22 @@ enum class ShaderStoreMiss : uint8_t {
     Count,
 };
 
+// One artifact on disk, for a host that reads it again when it needs it instead of keeping its bytes in memory. It names the
+// record itself and keeps its pack file open, so RemoveArtifact, Clear and the end of the store do not take it away.
+// Cheap to copy. Any thread may read it.
+class ShaderStoreArtifact {
+public:
+    // Whether it names an artifact.
+    explicit operator bool() const noexcept { return record_ != nullptr; }
+    // Reads the file and decompresses. False if nothing is named, the read fails or the bytes fail their check.
+    bool Read(std::vector<std::byte>& binary) const;
+
+private:
+    friend class ShaderStore;
+    struct Record;
+    std::shared_ptr<const Record> record_;
+};
+
 struct ShaderStoreResult {
     ShaderStoreOutcome outcome{ ShaderStoreOutcome::Failed };
     ShaderStoreMiss miss{ ShaderStoreMiss::None };
@@ -160,6 +176,7 @@ struct ShaderStoreResult {
     std::string changedFile;  // The first changed file, for ShaderStoreMiss::DependencyChanged.
     ShaderStoreHash compileKey;
     std::vector<std::byte> binary;
+    ShaderStoreArtifact saved;  // Where binary is on disk. Names nothing when it was not saved.
     std::string diagnostics;
 };
 
@@ -307,6 +324,7 @@ public:
     void ClearIndex();
 
 private:
+    friend class ShaderStoreArtifact;
     struct Impl;
     std::shared_ptr<Impl> impl_;  // shared with a periodic save while it runs
 };

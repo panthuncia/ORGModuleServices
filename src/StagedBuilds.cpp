@@ -1,7 +1,10 @@
 #include <ORGModuleServices/StagedBuilds.h>
 
 #include <OpenRenderGraph/GraphHost.h>
+#include <OpenRenderGraph/MemoryGate.h>
 #include <Resources/ResourceIdentifier.h>
+
+#include <rhi_freed_memory.h>
 
 #include <algorithm>
 #include <atomic>
@@ -9,6 +12,7 @@
 #include <format>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -58,6 +62,13 @@ struct StagedBuilds::Impl {
         std::unique_ptr<org::GraphHost::EpochGraph> graph;
         BuildContext context;
         std::string error;  // a throw out of BuildEpochGraph itself
+        std::uint64_t freedBefore = 0;  // rhi::FreedMemoryBytes() from before the build
+    };
+
+    // An epoch whose last build the device refused memory. It is built again once some came free; its graph runs on meanwhile.
+    struct Starved {
+        org::memory::MemoryPatience patience{ org::memory::Need::Must };
+        std::optional<org::memory::Shortage> shortage;
     };
 
     struct Group {
@@ -66,7 +77,6 @@ struct StagedBuilds::Impl {
     };
 
     Desc desc;
-    std::unordered_set<std::uint32_t> staged;
     std::unordered_set<std::uint32_t> laneOnly;
     // Owner thread. Run by AttachStaged.
     std::unordered_map<std::uint32_t, std::vector<std::function<void()>>> stagedAttach;
@@ -85,6 +95,7 @@ struct StagedBuilds::Impl {
     std::map<std::uint64_t, Group> groups;
     std::unordered_set<std::uint32_t> inFlight;
     std::unordered_map<std::uint32_t, std::uint64_t> failedAt;  // the request count its last build failed at
+    std::unordered_map<std::uint32_t, Starved> starved;
     std::unordered_map<std::uint32_t, std::uint32_t> supersededInARow;
     std::unordered_map<std::uint32_t, std::uint32_t> rejectedInARow;
     std::uint64_t groupSerial = 0;
@@ -103,7 +114,7 @@ struct StagedBuilds::Impl {
     org::async::JobLane<Job> lane;
 
     explicit Impl(Desc a_desc) :
-        desc(std::move(a_desc)), staged(desc.staged.begin(), desc.staged.end()), laneOnly(desc.laneOnly.begin(), desc.laneOnly.end()),
+        desc(std::move(a_desc)), laneOnly(desc.laneOnly.begin(), desc.laneOnly.end()),
         lane(*desc.scheduler, desc.lane, [this](Job& job) { RunJob(std::move(job)); }) {}
 
     template <class... Args>
@@ -139,6 +150,7 @@ struct StagedBuilds::Impl {
         done->context.input = done->job.input;
         std::scoped_lock lock(buildMutex);
         BuildScope scope(done->context);
+        done->freedBefore = rhi::FreedMemoryBytes();
         try {
             done->graph = desc.host->BuildEpochGraph(done->job.epoch, done->job.reason);
             // The host's diagnostics read the graph on the build thread, before the attach takes it.
@@ -232,6 +244,8 @@ struct StagedBuilds::Impl {
         } else if (!host.RebuildRequested(epoch)) {
             return false;
         }
+        if (const auto starving = starved.find(epoch); starving != starved.end() && !starving->second.patience.Due(rhi::FreedMemoryBytes(), Clock::now()))
+            return false;
         const auto failed = failedAt.find(epoch);
         return failed == failedAt.end() || failed->second != host.RebuildRequests(epoch);
     }
@@ -302,16 +316,42 @@ struct StagedBuilds::Impl {
         desc.host->RequestRebuild(epoch, std::format("its last build was rejected at the {}", at));
     }
 
+    // Asks for a build that was refused memory again, for when some came free. False when it was refused too long.
+    bool Starve(Done& done) {
+        const auto epoch = done.job.epoch;
+        const auto bytes = done.graph->RefusedBytes();
+        const auto now = Clock::now();
+        auto& starving = starved[epoch];
+        const bool first = !starving.shortage;
+        if (!starving.patience.Refused(done.freedBefore, bytes, now))
+            return false;
+        starving.shortage.reset();
+        starving.shortage.emplace(bytes);
+        if (first)
+            Log(BuildLogLevel::Warning, "[ORG] build manager: no memory to build {}: built again once some came free{} ({}). Free: {}", Label(epoch),
+                desc.host->Graph(epoch) ? ", its previous graph keeps running" : "", done.graph->Error(), org::memory::DescribeFree());
+        desc.host->RequestRebuild(epoch, "its last build found no memory");
+        return true;
+    }
+
     // Attaches one finished build or drops it. Returns whether it was attached or staged.
     bool Finish(Done& done) {
         auto& host = *desc.host;
         const auto epoch = done.job.epoch;
         if (!done.graph || !done.graph->Built()) {
+            const bool refused = done.graph && done.graph->RefusedBytes();
+            if (refused && Starve(done))
+                return false;
+            starved.erase(epoch);
             // The host refuses it and keeps the names it looked up: registering one asks for the epoch again.
             if (done.graph)
                 (void)host.AttachEpochGraph(done.graph);
-            Fail(done, done.graph ? done.graph->Error() : done.error);
+            Fail(done, done.graph ? done.graph->Error() + (refused ? ". Free: " + org::memory::DescribeFree() : std::string()) : done.error);
             return false;
+        }
+        if (const auto starving = starved.find(epoch); starving != starved.end()) {
+            Log(BuildLogLevel::Info, "[ORG] build manager: {} has its memory after {} ms", Label(epoch), starving->second.patience.Waited(Clock::now()).count());
+            starved.erase(starving);
         }
         // Read now, since an attach takes the graph.
         const double buildMs = done.graph->BuildMilliseconds();
@@ -326,53 +366,36 @@ struct StagedBuilds::Impl {
             return false;
         }
         const auto begin = Clock::now();
-        // A staged epoch is recorded by the host's thread first, and AttachStaged attaches it later.
+        // The host's thread records the graph first, and AttachStaged attaches it later.
         // The host attaches an epoch's first build at once, since it has no graph to keep.
-        if (staged.contains(epoch)) {
-            const auto stagedResult = host.StageEpochGraph(done.graph);
-            if (stagedResult.staged) {
-                supersededInARow.erase(epoch);
-                rejectedInARow.erase(epoch);
-                failedAt.erase(epoch);
-                for (auto& fn : done.context.staged)
-                    if (fn)
-                        fn();
-                stagedAttach[epoch] = std::move(done.context.attached);
-                Log(BuildLogLevel::Info,
-                    "[ORG] build manager: {} staged as build {}: built in {:.2f} ms off the render thread, staged in {:.3f} ms, {} frames after "
-                    "it was asked for; it attaches with a frame revision; why: {}",
-                    Label(epoch), stagedResult.generation, buildMs, MillisecondsSince(begin), frames - done.job.frame, done.job.reason);
-                return true;
-            }
-            if (!stagedResult.attached) {
-                ++window.rejected;
-                NoteRefusal(BuildRefusalSite::Staging, stagedResult.refusal);
-                Log(BuildLogLevel::Info, "[ORG] build manager: {}'s build rejected at its staging ({}); built again", Label(epoch),
-                    stagedResult.reason);
-                Rejected(done, stagedResult.refusal, "staging", stagedResult.reason);
-                return false;
-            }
+        const auto stagedResult = host.StageEpochGraph(done.graph);
+        if (stagedResult.staged) {
+            supersededInARow.erase(epoch);
+            rejectedInARow.erase(epoch);
+            failedAt.erase(epoch);
+            for (auto& fn : done.context.staged)
+                if (fn)
+                    fn();
+            stagedAttach[epoch] = std::move(done.context.attached);
+            Log(BuildLogLevel::Info,
+                "[ORG] build manager: {} staged as build {}: built in {:.2f} ms off the render thread, staged in {:.3f} ms, {} frames after "
+                "it was asked for; it attaches with a frame revision; why: {}",
+                Label(epoch), stagedResult.generation, buildMs, MillisecondsSince(begin), frames - done.job.frame, done.job.reason);
+            return true;
         }
-        const auto result = done.graph ? host.AttachEpochGraph(done.graph) : org::GraphHost::AttachResult{true, {}};
-        const double attachMs = MillisecondsSince(begin);
-        if (!result.attached) {
+        if (!stagedResult.attached) {
             ++window.rejected;
-            NoteRefusal(BuildRefusalSite::Attach, result.refusal);
-            // If no other build answered meanwhile, ask again so the next poll builds against the host as it is now.
-            const bool replaced = host.BuildGeneration(epoch) != done.job.generation;
-            Log(BuildLogLevel::Info, "[ORG] build manager: {}'s build rejected at the attach ({}){}", Label(epoch), result.reason,
-                replaced ? "; another build replaced the graph meanwhile" : "; built again");
-            if (replaced)
-                rejectedInARow.erase(epoch);
-            else
-                Rejected(done, result.refusal, "attach", result.reason);
+            NoteRefusal(BuildRefusalSite::Staging, stagedResult.refusal);
+            Log(BuildLogLevel::Info, "[ORG] build manager: {}'s build rejected at its staging ({}); built again", Label(epoch),
+                stagedResult.reason);
+            Rejected(done, stagedResult.refusal, "staging", stagedResult.reason);
             return false;
         }
+        const double attachMs = MillisecondsSince(begin);
         supersededInARow.erase(epoch);
         rejectedInARow.erase(epoch);
         failedAt.erase(epoch);
-        if (done.graph)
-            NoteAttached(epoch);
+        NoteAttached(epoch);
         ++window.attached;
         window.attachMs += attachMs;
         window.attachMaxMs = (std::max)(window.attachMaxMs, attachMs);
@@ -498,6 +521,7 @@ struct StagedBuilds::Impl {
         finished.clear();
         groups.clear();
         inFlight.clear();
+        starved.clear();
         changes.clear();
     }
 
@@ -516,6 +540,8 @@ struct StagedBuilds::Impl {
         std::vector<std::uint32_t> changedEpochs;
         call.changed = m.AttachFinished(changedEpochs);
         m.RequestStale();
+        // One that a build elsewhere answered, or nobody asks for any more, wants no memory.
+        std::erase_if(m.starved, [&](const auto& entry) { return !m.inFlight.contains(entry.first) && !m.desc.host->RebuildRequested(entry.first); });
         if (m.changes.empty())
             m.Dispatch();
         // The listener hears of every poll, since any may stage its epochs.
@@ -526,9 +552,9 @@ struct StagedBuilds::Impl {
 
 StagedBuilds::StagedBuilds(Desc desc) : impl_(std::make_unique<Impl>(std::move(desc))) {
     impl_->Log(BuildLogLevel::Info,
-        "[ORG] build manager: structural builds run on a lane of their own and are attached at frame boundaries; {} staged and attached "
-        "with a frame revision or a fragment, {} of them never built at a submission",
-        impl_->staged.size(), impl_->laneOnly.size());
+        "[ORG] build manager: structural builds run on a lane of their own, are staged at frame boundaries and attached "
+        "with a frame revision or a fragment; {} epochs are never built at a submission",
+        impl_->laneOnly.size());
 }
 
 StagedBuilds::~StagedBuilds() { Shutdown(); }
@@ -596,14 +622,6 @@ bool StagedBuilds::Poll(std::string_view point) {
 }
 
 bool StagedBuilds::Settled() const { return impl_->Settled(); }
-
-bool StagedBuilds::UnstagedRebuildRequested() const {
-    auto& host = *impl_->desc.host;
-    for (std::size_t i = 0; i < host.GraphCount(); ++i)
-        if (const auto epoch = host.EpochAt(i); host.RebuildRequested(epoch) && !impl_->staged.contains(epoch))
-            return true;
-    return false;
-}
 
 bool StagedBuilds::BuildSetupGraphs(std::string_view caller) {
     auto& m = *impl_;

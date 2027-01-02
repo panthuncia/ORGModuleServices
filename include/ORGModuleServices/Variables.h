@@ -334,6 +334,11 @@ public:
     /** @brief Any thread. The variable's newest serial. */
     [[nodiscard]] std::uint64_t Serial(VariableIndex index) const { return Slot(index, "Serial").Load()->serial; }
 
+    /** @brief Any thread. The name the variable was declared with. The view is valid for as long as the set. */
+    [[nodiscard]] std::string_view Name(VariableIndex index) const { return Slot(index, "Name").name; }
+    /** @brief Any thread. The traits the variable was declared with. */
+    [[nodiscard]] const VariableTraits& Traits(VariableIndex index) const { return Slot(index, "Traits").traits; }
+
     /** @brief Any thread. The index of the variable declared with this name, or kNoVariable. */
     [[nodiscard]] VariableIndex Find(std::string_view name) const {
         std::lock_guard lock(m_declareMutex);
@@ -439,14 +444,15 @@ private:
 
 /**
  * @brief Throws std::invalid_argument when a dependency of `what` (a texture description) has `sizes = false`, or is not
- * declared in `snapshot`. A host calls it where it declares a texture.
+ * declared in `variables`, a VariableSet or a VariableSnapshot. A host calls it where it declares a texture.
  */
-inline void RequireSizes(const VariableSnapshot& snapshot, std::span<const VariableIndex> deps, std::string_view what) {
+template <class Variables>
+void RequireSizes(const Variables& variables, std::span<const VariableIndex> deps, std::string_view what) {
     for (const VariableIndex dep : deps) {
-        if (dep >= snapshot.Size())
+        if (dep >= variables.Size())
             throw std::invalid_argument(std::string(what) + " depends on an undeclared variable");
-        if (!snapshot.Traits(dep).sizes)
-            throw std::invalid_argument(std::string(what) + " depends on constant '" + std::string(snapshot.Name(dep)) +
+        if (!variables.Traits(dep).sizes)
+            throw std::invalid_argument(std::string(what) + " depends on constant '" + std::string(variables.Name(dep)) +
                                         "', which may not size a texture");
     }
 }

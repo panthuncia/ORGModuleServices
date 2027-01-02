@@ -801,6 +801,37 @@ void TestClearKeepsOrDropsArtifacts() {
     Boot(fixture, [&](ShaderStore& store) { CHECK(Run(store, fixture).outcome == ShaderStoreOutcome::Compiled); });
 }
 
+void TestSavedArtifactOutlivesTheStore() {
+    Fixture fixture;
+    WriteBasicShaders(fixture);
+    ShaderStoreArtifact compiled, hit;
+    std::vector<std::byte> expected, bytes;
+    CHECK(!compiled && !compiled.Read(bytes));
+    Boot(fixture, [&](ShaderStore& store) {
+        auto result = Run(store, fixture);
+        CHECK(result.outcome == ShaderStoreOutcome::Compiled);
+        compiled = result.saved;
+        expected = result.binary;
+        CHECK(compiled && compiled.Read(bytes) && bytes == expected);
+    });
+    Boot(fixture, [&](ShaderStore& store) {
+        auto result = Run(store, fixture);
+        CHECK(result.outcome == ShaderStoreOutcome::Hit);
+        hit = result.saved;
+        CHECK(hit && hit.Read(bytes) && bytes == expected);
+        store.RemoveArtifact(result.compileKey);
+        CHECK(hit.Read(bytes) && bytes == expected);
+        store.Clear();
+        CHECK(hit.Read(bytes) && bytes == expected);
+    });
+    CHECK(hit.Read(bytes) && bytes == expected);
+    CHECK(compiled.Read(bytes) && bytes == expected);
+    // Nothing on disk: the result names nothing.
+    auto options = fixture.Options();
+    options.persistent = false;
+    Boot(options, [&](ShaderStore& store) { CHECK(!Run(store, fixture).saved); });
+}
+
 void TestConcurrentRequestsCompileOnce() {
     Fixture fixture;
     WriteBasicShaders(fixture);
@@ -2161,6 +2192,7 @@ int main() {
     TestNotPersistentTouchesNoDisk();
     TestSecondInstanceDoesNotSaveTheIndex();
     TestClearKeepsOrDropsArtifacts();
+    TestSavedArtifactOutlivesTheStore();
     TestConcurrentRequestsCompileOnce();
     TestSaverRunsInTheBackground();
     TestRememberedDiagnosticsAreCapped();

@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -43,17 +42,12 @@ inline constexpr std::uint32_t kNoIndex = 0xFFFFFFFFu;
 // "ORGModuleServices/".
 inline constexpr const char* kShader = "ORGModuleServices/ImGui.hlsl";
 
-// A texture made by MakeTexture or for ImGui: a full mip chain, a view of all of it and one per level.
-class Texture;
-
-// What a draw samples: a descriptor-heap index or one of this backend's textures, plus what keeps it alive until the
-// frame retires.
+// What a draw samples: a descriptor-heap index, plus what keeps it alive until the frame retires.
 struct Binding {
     std::uint32_t index = kNoIndex;
     std::shared_ptr<const void> owner;
-    std::shared_ptr<Texture> texture;  // set: one of this backend's textures, read through the passes' declarations
-    int mip = -1;                      // with texture: the level, or -1 for the whole chain
-    int input = -1;                    // set: one of the textures the draw pass declares (MakePass), and nothing else is
+    int input = -1;              // set: one of the textures the draw pass declares (MakePass), and nothing else is
+    bool premultiplied = false;  // its colour is multiplied by its alpha already
 };
 
 // Turns an ImTextureID the backend does not own into a binding; kNoIndex skips the draws that use it.
@@ -90,20 +84,14 @@ enum class LogLevel : std::uint8_t { Info, Warning, Error };
 struct HostDesc {
     // The graph host the passes run in; null while there is none.
     std::function<GraphHost*()> graphHost;
-    // A persistent RGBA8 UNorm texture that shaders read, with a_mips levels, named a_name. A null image fails the call
-    // that needed it.
-    std::function<TextureStorage(std::uint32_t width, std::uint32_t height, std::uint32_t mips, const std::string& name)> createTexture;
-    // A shader resource view in the graph's heap; empty on failure.
-    std::function<OwnedDescriptorBinding(rhi::Resource resource, std::shared_ptr<const void> owner, const rhi::SrvDesc& desc)>
-        createShaderResourceView;
+    // A persistent RGBA8 UNorm texture with one level that shaders read. A null image fails the call that needed it.
+    std::function<TextureStorage(std::uint32_t width, std::uint32_t height, const std::string& name)> createTexture;
     // A sampler in the graph's sampler heap; empty on failure.
     std::function<OwnedDescriptorBinding(const rhi::SamplerDesc& desc)> createSampler;
     // Makes image the next version of an atlas page, adopted with a later frame revision. owner stays alive with it.
     std::function<void(const std::shared_ptr<VersionedTexture>& page, std::shared_ptr<GloballyIndexedResource> image,
         std::shared_ptr<const void> owner)>
         publishPageVersion;
-    // Optional: told of each MakeTexture texture, which shaders read without a declaration.
-    std::function<void(const std::shared_ptr<Resource>& resource)> noteImmutable;
     // A failure a call cannot return, such as a staging region that could not be made. The call then fails.
     std::function<void(std::string_view message)> onError;
     // Optional log.
@@ -131,16 +119,8 @@ bool Installed();
 // Destroys every ImGui texture, so ImGui recreates them next frame, such as after a font reload.
 void InvalidateTextures();
 
-// Whether an ImTextureID is one of this backend's textures (ImGui's, or MakeTexture's).
+// Whether an ImTextureID is one of this backend's textures.
 bool IsOwnTexture(std::uint64_t texture);
-
-// An RGBA8 texture from CPU pixels, one span per level, uploaded with the next Commit. Render thread. Null, logged, on
-// failure.
-std::shared_ptr<Texture> MakeTexture(std::uint32_t width, std::uint32_t height, std::span<const std::span<const std::byte>> levels,
-    const char* name);
-
-// A texture's binding. mip -1 means the whole chain, sampled at its top level.
-Binding BindingOf(const std::shared_ptr<Texture>& texture, int mip);
 
 // Answers texture requests, stages geometry and uploads, and stores the draws for the current run. Inside the pass's
 // epoch. False, logged, when the frame cannot be drawn, so the caller falls back.

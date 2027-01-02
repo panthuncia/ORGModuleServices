@@ -1,10 +1,12 @@
-// The parse and lowering against FX11's rules: shader and state arrays in passes, and the semantics of nested structs. The
+// The parse and lowering against FX11's rules: shader and state arrays in passes, state defaults, and nested structs. The
 // expected signatures are those FXC gives the same structs (vs_5_0's output signature). CPU only.
 
 #include <ORGModuleServices/Fx/FxLower.h>
 #include <ORGModuleServices/Fx/FxParser.h>
 
 #include <algorithm>
+#include <array>
+#include <cfloat>
 #include <cstdio>
 #include <string>
 #include <string_view>
@@ -183,27 +185,52 @@ void Flattens(const std::string& a_members, const std::vector<std::pair<std::str
     }
     Check(std::none_of(pass.diagnostics.begin(), pass.diagnostics.end(), [](const fx::Diagnostic& d) { return d.severity == fx::Severity::Warning; }),
         "every pixel input is linked: " + a_members, a_line);
-    // The outputs without the position, in order: "out <declaration> : <semantic>" and the copy of the member.
-    std::size_t at = 0;
-    // An array covers one location per element.
-    std::size_t location = 0;
-    for (std::size_t i = 0; i < a_expected.size(); ++i) {
-        const auto& [path, declaration] = a_expected[i];
-        const auto found = pass.source.find("[[vk::location(" + std::to_string(location) + ")]] out ", at);
-        const auto end = found == std::string::npos ? found : pass.source.find_first_of(",)", pass.source.find(" : ", found));
-        const auto actual = found == std::string::npos ? std::string{} : pass.source.substr(found, end - found);
-        const auto name = actual.find("OrgFxOut");
-        const auto semantic = actual.find(" : ");
-        const auto type = actual.find("out ");
-        const auto flat = name == std::string::npos ? actual : actual.substr(type + 4, name - type - 4) + actual.substr(semantic + 3);
-        Check(flat == declaration, "'" + path + "' is '" + declaration + "', not '" + flat + "'", a_line);
-        Check(pass.source.find(" = OrgFxResult." + path + ";") != std::string::npos, "the vertex wrapper copies " + path, a_line);
-        Check(pass.source.find("OrgFxArg0." + path) != std::string::npos, "the pixel wrapper fills " + path, a_line);
-        at = end == std::string::npos ? at : end;
-        const auto elements = name == std::string::npos ? name : actual.find('[', name);
-        location += elements != std::string::npos && elements < semantic ? std::stoul(actual.substr(elements + 1)) : 1;
+    // The vertex wrapper's copies of the outputs without the position, in order: "<register> = <member>;  // <declaration>".
+    std::size_t at = pass.source.find("OrgFxResult = ");
+    for (const auto& [path, declaration] : a_expected) {
+        const auto found = pass.source.find("\tOrgFxReg", at);
+        const auto end = pass.source.find('\n', found);
+        const auto copy = found == std::string::npos ? std::string{} : pass.source.substr(found + 1, end - found - 1);
+        const auto expected = " = OrgFxResult." + path + ";  // " + declaration;
+        Check(copy.ends_with(expected), "'" + path + "' is '" + declaration + "': '" + copy + "'", a_line);
+        // The pixel wrapper reads the member from the same place.
+        const auto fill = pass.source.find("OrgFxArg0." + path + " = ");
+        const auto line = fill == std::string::npos ? std::string{} : pass.source.substr(fill, pass.source.find('\n', fill) - fill);
+        Check(!copy.empty() && line.find(copy.substr(0, copy.find(' '))) != std::string::npos, "the pixel wrapper fills " + path + ": '" + line + "'", a_line);
+        at = end;
     }
-    Check(pass.source.find("[[vk::location(" + std::to_string(location) + ")]] out ") == std::string::npos, "no more outputs: " + a_members, a_line);
+    Check(pass.source.find("\tOrgFxReg", at) == std::string::npos, "no more outputs: " + a_members, a_line);
+}
+
+/** @brief A vertex entry that writes a_count outputs of a_type, all read by the pixel entry. */
+fx::LoweredPass LowerOutputs(const std::string& a_type, int a_count) {
+    std::string members;
+    for (int i = 0; i < a_count; ++i) {
+        members += a_type + " m" + std::to_string(i) + " : TEXCOORD" + std::to_string(i) + "; ";
+    }
+    const auto text = "struct O { float4 pos : SV_POSITION; " + members +
+                      "};\nO VS(float4 p : POSITION) { O o = (O)p.x; return o; }\nfloat4 PS(O i) : SV_Target { return i.m0.xxxx; }\n"
+                      "technique11 T { pass P { SetVertexShader(CompileShader(vs_5_0, VS())); SetPixelShader(CompileShader(ps_5_0, PS())); } }";
+    const auto desc = fx::Parse(text);
+    return fx::LowerPass(fx::LowerEffect(text, desc), desc, 0, 0);
+}
+
+void TestPackedOutputs() {
+    const auto count = [](const std::string& a_text, const std::string& a_part) {
+        int found = 0;
+        for (auto at = a_text.find(a_part); at != std::string::npos; at = a_text.find(a_part, at + 1)) {
+            ++found;
+        }
+        return found;
+    };
+    const auto small = LowerOutputs("float", 51);
+    Check(small.ok, "51 float outputs lower: " + FirstError(small.diagnostics), __LINE__);
+    // The last register is in the vertex and the pixel signature.
+    Check(count(small.source, "float3 OrgFxReg12 : ORGFX12") == 2, "51 float outputs take 13 registers", __LINE__);
+    Check(small.source.find("OrgFxReg13") == std::string::npos, "no 14th register", __LINE__);
+    Check(LowerOutputs("float3", 3).source.find("float3 OrgFxReg2 : ORGFX2") != std::string::npos, "two float3 do not share a register", __LINE__);
+    Check(LowerOutputs("float4", 31).ok, "31 float4 outputs lower", __LINE__);
+    Check(!LowerOutputs("float4", 32).ok, "32 float4 outputs are refused", __LINE__);
 }
 
 #define FLATTENS(members, ...) Flattens((members), __VA_ARGS__, __LINE__)
@@ -245,16 +272,89 @@ void TestUnsizedArray() {
     CHECK(after && after->bufferOffset == 40);
 }
 
+/** @brief A state block that leaves its keys out has the values FX11's block constructors give them. */
+void TestStateDefaults() {
+    const auto desc = fx::Parse(R"(
+SamplerState Edge { AddressU = Border; AddressV = Border; };
+SamplerState Set { AddressU = Border; BorderColor = float4(1, 0.5, 0, 1); };
+BlendState Blend { BlendEnable[0] = TRUE; };
+DepthStencilState Depth { StencilEnable = FALSE; };
+RasterizerState Raster { ScissorEnable = FALSE; };
+)");
+    CHECK(FirstError(desc.diagnostics).empty());
+    const auto* edge = desc.FindState("Edge");
+    const auto* set = desc.FindState("Set");
+    const auto* blend = desc.FindState("Blend");
+    const auto* depth = desc.FindState("Depth");
+    const auto* raster = desc.FindState("Raster");
+    CHECK(edge && set && blend && depth && raster);
+    if (!edge || !set || !blend || !depth || !raster) {
+        return;
+    }
+
+    const auto& s = edge->sampler;
+    CHECK(s.addressU == fx::AddressMode::Border && s.addressV == fx::AddressMode::Border && s.addressW == fx::AddressMode::Clamp);
+    CHECK((s.borderColor == std::array<float, 4>{ 0.0f, 0.0f, 0.0f, 0.0f }));
+    CHECK(s.minFilter == fx::FilterMode::Linear && s.magFilter == fx::FilterMode::Linear && s.mipFilter == fx::FilterMode::Linear);
+    CHECK(!s.anisotropic && s.reduction == fx::FilterReduction::Standard && s.maxAnisotropy == 16 && s.mipLodBias == 0.0f);
+    CHECK(s.compare == fx::CompareFunc::Never && s.minLod == -FLT_MAX && s.maxLod == FLT_MAX);
+    CHECK((set->sampler.borderColor == std::array<float, 4>{ 1.0f, 0.5f, 0.0f, 1.0f }));
+
+    CHECK(!blend->blend.alphaToCoverage && blend->blend.independentBlend);
+    CHECK(blend->blend.targets[0].enable && !blend->blend.targets[1].enable);
+    for (const auto& t : blend->blend.targets) {
+        CHECK(t.src == fx::BlendFactor::One && t.dest == fx::BlendFactor::Zero && t.op == fx::BlendOp::Add);
+        CHECK(t.srcAlpha == fx::BlendFactor::One && t.destAlpha == fx::BlendFactor::Zero && t.opAlpha == fx::BlendOp::Add);
+        CHECK(t.writeMask == 0xF);
+    }
+
+    const auto& d = depth->depthStencil;
+    CHECK(d.depthEnable && d.depthWrite && d.depthFunc == fx::CompareFunc::Less);
+    CHECK(!d.stencilEnable && d.stencilReadMask == 0xFF && d.stencilWriteMask == 0xFF);
+    for (const auto* face : { &d.front, &d.back }) {
+        CHECK(face->fail == fx::StencilOp::Keep && face->depthFail == fx::StencilOp::Keep && face->pass == fx::StencilOp::Keep);
+        CHECK(face->func == fx::CompareFunc::Always);
+    }
+
+    const auto& r = raster->rasterizer;
+    CHECK(r.fill == fx::FillMode::Solid && r.cull == fx::CullMode::Back && !r.frontCounterClockwise && r.depthClip);
+    CHECK(r.depthBias == 0 && r.depthBiasClamp == 0.0f && r.slopeScaledDepthBias == 0.0f);
+    CHECK(!r.scissor && !r.multisample && !r.antialiasedLine);
+}
+
 }  // namespace
 
+void TestUnsetStages() {
+    const auto text = kCommon + "technique11 T { pass P { SetVertexShader(V); SetPixelShader(Y[0]); } pass Q { SetPixelShader(Y[1]); } pass R { SetVertexShader(V); } }"
+                                "technique11 U { pass P { SetPixelShader(Y[0]); } }";
+    const auto desc = fx::Parse(text);
+    CHECK(FirstError(desc.diagnostics).empty());
+    const auto effect = fx::LowerEffect(text, desc);
+    const auto texture = [&](std::uint32_t a_pass) {
+        const auto& arguments = Pixel(desc.techniques[0].passes[a_pass]).arguments;
+        return arguments.empty() ? std::string() : arguments[0].text;
+    };
+    CHECK(texture(1) == "TB");
+    CHECK(texture(2) == "TB");
+    for (std::uint32_t p = 0; p < 3; ++p) {
+        CHECK(fx::LowerPass(effect, desc, 0, p).ok);
+        CHECK(fx::LayoutPass(effect, desc, 0, p, {}).ok);
+    }
+    // Nothing set a vertex shader before it.
+    CHECK(!fx::LowerPass(effect, desc, 1, 0).ok);
+}
+
 int main() {
+    TestUnsetStages();
     TestIndices();
     TestInitializers();
     TestDefaultArguments();
     TestUniformIndex();
     TestStateArrays();
     TestNestedStructs();
+    TestPackedOutputs();
     TestUnsizedArray();
+    TestStateDefaults();
     if (failures) {
         return 1;
     }

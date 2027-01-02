@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ORGModuleServices/Async/RevisionAssembly.h>
+#include <ORGModuleServices/Async/RevisionFragment.h>
 #include <ORGModuleServices/Async/VersionGrowthArtifact.h>
 #include <ORGModuleServices/ElasticCapacity.h>
 #include <ORGModuleServices/GrowableBufferTypes.h>
@@ -236,6 +236,11 @@ public:
         [[nodiscard]] std::uint64_t Units(GrowableHandle handle) const;
         /** @brief The most asked of the buffer: this build's requirement, or a growth in flight. */
         [[nodiscard]] std::uint64_t Asked(GrowableHandle handle) const;
+        /**
+         * @brief The buffer's bytes once the growth this build asks for is ready: its present size when that meets the build's
+         * requirement. For a buffer sized from others: asked after them, one batch grows them all.
+         */
+        [[nodiscard]] std::uint64_t BytesAfter(GrowableHandle handle) const;
         /** @brief The newest ready version's serial (0: none). */
         [[nodiscard]] std::uint64_t Serial(GrowableHandle handle) const;
 
@@ -282,6 +287,8 @@ public:
     void RequireNewer(Build& build, const std::shared_ptr<VersionedBuffer>& buffer, std::uint64_t serial);
     /** @brief Producer: Build::Units for a buffer of the set; 0 for a null buffer. */
     [[nodiscard]] std::uint64_t Units(const Build& build, const std::shared_ptr<VersionedBuffer>& buffer);
+    /** @brief Producer: Build::BytesAfter for a buffer of the set; 0 for a null buffer. */
+    [[nodiscard]] std::uint64_t BytesAfter(const Build& build, const std::shared_ptr<VersionedBuffer>& buffer);
     /** @brief Producer: the most asked of a buffer of the set (Build::Asked), at least what it holds; 0 for a null buffer. */
     [[nodiscard]] std::uint64_t MostAsked(const Build& build, const std::shared_ptr<VersionedBuffer>& buffer);
 

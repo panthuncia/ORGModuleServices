@@ -42,7 +42,7 @@ void TrimGroup(rhi::MemorySegmentGroup a_group, const rhi::ma::Budget& a_budget,
 void BlockTrim::AtFrameEnd() {
     const auto now = std::chrono::steady_clock::now();
     const int why = m_checkNow.exchange(0, std::memory_order_acq_rel);
-    if (!why && now < m_next) {
+    if (!why && now < m_next && !m_target.Wanted()) {
         return;
     }
     m_next = now + kInterval;
@@ -52,11 +52,12 @@ void BlockTrim::AtFrameEnd() {
     if (!org::memory::AllocatorBudget(local, system)) {
         return;
     }
+    org::memory::SetLocalReserve(m_target.Reserve(local.budgetBytes));
     // Memory waiting in the deferred free queue is still counted by the driver. It goes soon, so it does not make use over the
     // target; but when it alone pushes use past the limit, the host frees it all.
     const std::uint64_t pending = m_target.PendingFrees();
-    if (m_hooks.onBudget) {
-        m_hooks.onBudget(local.budgetBytes, pending && local.usageBytes > m_target.Limit(local.budgetBytes));
+    if (m_hooks.drainPendingFrees && pending && local.usageBytes > m_target.Limit(local.budgetBytes)) {
+        m_hooks.drainPendingFrees();
     }
     const bool was = m_target.Over();
     const bool over = m_target.Follow(local.usageBytes > pending ? local.usageBytes - pending : 0, local.budgetBytes);

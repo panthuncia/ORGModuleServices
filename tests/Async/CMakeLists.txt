@@ -25,11 +25,22 @@ target_link_libraries(ORGAsyncFrameTests PRIVATE ORGModuleServices::AsyncPrimiti
 target_compile_options(ORGAsyncFrameTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
 add_test(NAME ORGAsyncFrameTests COMMAND ORGAsyncFrameTests)
 
-# Kept arrays, change journals and slot tables (header-only, CPU only).
+# Kept arrays, change journals, slot tables and counted sets (header-only, CPU only).
 add_executable(ORGKeptStateTests KeptStateTests.cpp)
 target_link_libraries(ORGKeptStateTests PRIVATE Threads::Threads ORGModuleServices::AsyncPrimitives)  # the concurrent writes after PrepareWrites
 target_compile_options(ORGKeptStateTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
 add_test(NAME ORGKeptStateTests COMMAND ORGKeptStateTests)
+
+# The mailboxes (header-only, CPU only).
+add_executable(ORGLatestSlotTests LatestSlotTests.cpp)
+target_link_libraries(ORGLatestSlotTests PRIVATE Threads::Threads ORGModuleServices::AsyncPrimitives)
+target_compile_options(ORGLatestSlotTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+add_test(NAME ORGLatestSlotTests COMMAND ORGLatestSlotTests)
+
+add_executable(ORGTripleSlotsTests TripleSlotsTests.cpp)
+target_link_libraries(ORGTripleSlotsTests PRIVATE Threads::Threads ORGModuleServices::AsyncPrimitives)
+target_compile_options(ORGTripleSlotsTests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+add_test(NAME ORGTripleSlotsTests COMMAND ORGTripleSlotsTests)
 
 # Versions that readers pin, paged arrays and the one-consumer inbox (header-only, CPU only).
 add_executable(ORGPinnedVersionsTests PinnedVersionsTests.cpp)

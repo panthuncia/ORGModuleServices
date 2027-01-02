@@ -26,6 +26,16 @@ else()
     set(_oms_sphere_cull_avx2 -mavx2)
     set(_oms_sphere_cull_avx512 -mavx512f -mavx512bw -mavx512vl)
 endif()
+# Clang joins a scalar multiply and add once the instruction set has FMA.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    if(MSVC)
+        set(_oms_sphere_cull_contract /clang:-ffp-contract=off)
+    else()
+        set(_oms_sphere_cull_contract -ffp-contract=off)
+    endif()
+    list(APPEND _oms_sphere_cull_avx2 ${_oms_sphere_cull_contract})
+    list(APPEND _oms_sphere_cull_avx512 ${_oms_sphere_cull_contract})
+endif()
 set_source_files_properties(${_oms_sphere_cull_dir}/SphereCullAvx2.cpp PROPERTIES
     SKIP_PRECOMPILE_HEADERS ON SKIP_UNITY_BUILD_INCLUSION ON COMPILE_OPTIONS "${_oms_sphere_cull_avx2}")
 set_source_files_properties(${_oms_sphere_cull_dir}/SphereCullAvx512.cpp PROPERTIES

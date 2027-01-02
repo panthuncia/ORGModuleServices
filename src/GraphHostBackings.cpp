@@ -1,6 +1,7 @@
 #include <ORGModuleServices/GraphHostBackings.h>
 
 #include <OpenRenderGraph/GraphHost.h>
+#include <OpenRenderGraph/MemoryGate.h>
 
 #include "Render/Runtime/ResourceCleanupQueue.h"
 #include "Resources/BackedResource.h"
@@ -45,7 +46,10 @@ BackingAllocation AllocateGraphHostBacking(const GraphHostAccess& host, const Ba
         if (!request.name.empty()) buffer->SetName(std::string(request.name).c_str());
         // Before Materialize: the group picks the block pool the allocation comes from.
         if (request.flags.perFrame) buffer->SetMemoryGroup(MemoryGroup::PerFrame);
-        buffer->Materialize();
+        (void)org::memory::WithMemory(request.name, org::memory::Need::Must, [&] {
+            buffer->Materialize();
+            return true;
+        });
         allocation.address = request.flags.deviceAddress ? GraphHostDeviceAddress(host, *buffer) : 0;
         assert(allocation.address % 16 == 0);  // row and block offsets keep 16-byte alignment
         allocation.srvIndex = buffer->HasSRV() ? buffer->GetSRVInfo(0).slot.index : 0;
